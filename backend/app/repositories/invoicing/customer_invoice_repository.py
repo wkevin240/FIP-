@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from typing import List, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,7 +42,7 @@ class CustomerInvoiceRepository:
         customer_id: str | None = None,
         status: CustomerInvoiceStatus | None = None,
         due_before: date | None = None,
-    ) -> list[CustomerInvoice]:
+    ) -> List[CustomerInvoice]:
         statement = select(CustomerInvoice).where(CustomerInvoice.organization_id == organization_id)
         if customer_id is not None:
             statement = statement.where(CustomerInvoice.customer_id == customer_id)
@@ -74,7 +75,7 @@ class CustomerInvoiceRepository:
         customer_id: str | None = None,
         status: CustomerInvoiceStatus | None = None,
         due_before: date | None = None,
-    ) -> list[tuple[CustomerInvoice, Decimal]]:
+    ) -> List[Tuple[CustomerInvoice, Decimal]]:
         allocated = (
             select(func.coalesce(func.sum(CustomerReceiptAllocation.amount), 0))
             .where(
