@@ -51,7 +51,7 @@ class SupplierPayment(Base):
     created_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
 
     organization = relationship("Organization")
-    supplier = relationship("Supplier")
+    supplier = relationship("Supplier", viewonly=True)
     creator = relationship("User", foreign_keys=[created_by])
     allocations = relationship("SupplierPaymentAllocation", back_populates="payment")
     reversal = relationship("SupplierPaymentReversal", back_populates="payment", uselist=False)

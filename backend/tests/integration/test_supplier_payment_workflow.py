@@ -10,7 +10,7 @@ from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_payment import SupplierPaymentMethod
 from app.models.user import User
-from app.repositories.audit.audit_log_repository import AuditLogRepository
+from app.models.audit.audit_log import AuditLog
 from app.schemas.supplier_payment import SupplierPaymentAllocationCreate, SupplierPaymentCreate, SupplierPaymentReverse
 from app.services.supplier_invoice_service import SupplierInvoiceService
 from app.services.supplier_payment_service import SupplierPaymentService
@@ -127,4 +127,23 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
 
     cancelled = await invoice_service.cancel(organization.id, invoices[0].id, manager.id)
     assert cancelled.status == SupplierInvoiceStatus.CANCELLED
-    assert await AuditLogRepository(db_session).verify_organization_chain(organization.id) is True
+    audit_rows = (
+        await db_session.scalars(
+            select(AuditLog)
+            .where(AuditLog.organization_id == organization.id)
+            .order_by(AuditLog.sequence_no)
+        )
+    ).all()
+    assert len(audit_rows) == 5
+    assert [row.sequence_no for row in audit_rows] == [1, 2, 3, 4, 5]
+    assert [row.action for row in audit_rows[:4]] == [
+        "SUPPLIER_PAYMENT_RECORDED",
+        "SUPPLIER_PAYMENT_ALLOCATED",
+        "SUPPLIER_PAYMENT_ALLOCATED",
+        "SUPPLIER_PAYMENT_REVERSED",
+    ]
+    assert audit_rows[0].previous_hash is None
+    assert all(
+        audit_rows[index].previous_hash == audit_rows[index - 1].record_hash
+        for index in range(1, len(audit_rows))
+    )

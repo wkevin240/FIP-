@@ -46,36 +46,73 @@ class SupplierPaymentService:
             and Decimal(allocation.amount) == data.amount
         )
 
-    async def _payment_response(self, payment: SupplierPayment) -> dict:
-        reversal = await self.session.scalar(
-            select(SupplierPaymentReversal).where(
-                SupplierPaymentReversal.organization_id == payment.organization_id,
-                SupplierPaymentReversal.payment_id == payment.id,
+    async def _payment_response(self, organization_id: str, payment_id: str) -> dict:
+        allocation_summary = (
+            select(
+                SupplierPaymentAllocation.organization_id.label("organization_id"),
+                SupplierPaymentAllocation.payment_id.label("payment_id"),
+                func.sum(SupplierPaymentAllocation.amount).label("allocated_amount"),
+                func.count(SupplierPaymentAllocation.id).label("allocation_count"),
             )
+            .group_by(
+                SupplierPaymentAllocation.organization_id,
+                SupplierPaymentAllocation.payment_id,
+            )
+            .subquery()
         )
-        if reversal is not None:
+        row = (
+            await self.session.execute(
+                select(
+                    SupplierPayment,
+                    SupplierPaymentReversal.reversed_at,
+                    allocation_summary.c.allocated_amount,
+                    allocation_summary.c.allocation_count,
+                )
+                .outerjoin(
+                    SupplierPaymentReversal,
+                    and_(
+                        SupplierPaymentReversal.organization_id == SupplierPayment.organization_id,
+                        SupplierPaymentReversal.payment_id == SupplierPayment.id,
+                    ),
+                )
+                .outerjoin(
+                    allocation_summary,
+                    and_(
+                        allocation_summary.c.organization_id == SupplierPayment.organization_id,
+                        allocation_summary.c.payment_id == SupplierPayment.id,
+                    ),
+                )
+                .where(
+                    SupplierPayment.organization_id == organization_id,
+                    SupplierPayment.id == payment_id,
+                )
+            )
+        ).one_or_none()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+
+        payment, reversed_at, allocated_raw, count_raw = row
+        if reversed_at is not None:
             allocated = Decimal("0.00")
             allocation_count = 0
             unapplied = Decimal("0.00")
             payment_status = "REVERSED"
         else:
-            allocated_raw = await self.session.scalar(
-                select(func.coalesce(func.sum(SupplierPaymentAllocation.amount), 0)).where(
-                    SupplierPaymentAllocation.organization_id == payment.organization_id,
-                    SupplierPaymentAllocation.payment_id == payment.id,
-                )
-            )
-            allocation_count = int(
-                await self.session.scalar(
-                    select(func.count(SupplierPaymentAllocation.id)).where(
-                        SupplierPaymentAllocation.organization_id == payment.organization_id,
-                        SupplierPaymentAllocation.payment_id == payment.id,
-                    )
-                ) or 0
-            )
             allocated = Decimal(allocated_raw or 0).quantize(CENT)
+            allocation_count = int(count_raw or 0)
             unapplied = (Decimal(payment.amount) - allocated).quantize(CENT)
-            payment_status = "UNAPPLIED" if allocated == 0 else "FULLY_ALLOCATED" if unapplied == 0 else "PARTIALLY_ALLOCATED"
+            if unapplied < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Supplier payment allocations exceed its recorded amount",
+                )
+            payment_status = (
+                "UNAPPLIED"
+                if allocated == 0
+                else "FULLY_ALLOCATED"
+                if unapplied == 0
+                else "PARTIALLY_ALLOCATED"
+            )
         return {
             "id": payment.id,
             "organization_id": payment.organization_id,
@@ -92,19 +129,11 @@ class SupplierPaymentService:
             "allocated_amount": allocated,
             "unapplied_amount": unapplied,
             "allocation_count": allocation_count,
-            "reversed_at": reversal.reversed_at if reversal is not None else None,
+            "reversed_at": reversed_at,
         }
 
     async def get(self, organization_id: str, payment_id: str) -> dict:
-        payment = await self.session.scalar(
-            select(SupplierPayment).where(
-                SupplierPayment.organization_id == organization_id,
-                SupplierPayment.id == payment_id,
-            )
-        )
-        if payment is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
-        return await self._payment_response(payment)
+        return await self._payment_response(organization_id, payment_id)
 
     async def record_payment(self, organization_id: str, actor_id: str, data: SupplierPaymentCreate, idempotency_key: str) -> dict:
         key = idempotency_key.strip()
@@ -119,7 +148,7 @@ class SupplierPaymentService:
         if existing is not None:
             if not self._same_payment(existing, data):
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency-Key was already used with a different payment")
-            return await self._payment_response(existing)
+            return await self._payment_response(organization_id, existing.id)
 
         supplier = await self.supplier_repository.get_for_update(organization_id, data.supplier_id)
         if supplier is None:
@@ -180,7 +209,7 @@ class SupplierPaymentService:
             await self.session.rollback()
             raise
         await self.session.refresh(payment)
-        return await self._payment_response(payment)
+        return await self._payment_response(organization_id, payment.id)
 
     async def allocate(self, organization_id: str, actor_id: str, payment_id: str, data: SupplierPaymentAllocationCreate, idempotency_key: str) -> SupplierPaymentAllocation:
         key = idempotency_key.strip()
