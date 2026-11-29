@@ -110,7 +110,7 @@ Le détail d'un lot expose format_version, opening_balance et closing_balance. L
 
 ## Prochaine étape fonctionnelle
 
-La prévisualisation des reçus candidats est maintenant disponible en lecture seule. La prochaine tranche doit persister les décisions de rapprochement confirmées, avec séparation proposition/confirmation, contraintes d'unicité, traçabilité append-only et procédure compensatoire. Aucun rapprochement ne doit être créé par la seule présence d'un candidat.
+La prévisualisation des reçus candidats reste disponible en lecture seule. Les décisions humaines sont maintenant conservées dans un registre d'événements append-only ; elles ne modifient ni le mouvement bancaire ni le reçu source. La comptabilisation au grand livre demeure une étape distincte et non implémentée.
 
 ## Prévisualiser les reçus clients candidats
 
@@ -145,3 +145,24 @@ annulée à la fin de chaque test ; aucune donnée métier n'est conservée.
 La CI exécute cette suite après les migrations et les tests d'intégrité des
 relevés bancaires. Les tests SQLite du dossier `tests/unit` restent utiles
 pour les cas rapides, mais ne remplacent pas ce contrat PostgreSQL.
+
+
+## Registre persistant des rapprochements reçus / banque
+
+Le workflow persistant utilise les routes suivantes :
+
+- POST `/api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions/{transaction_id}/customer-reconciliation/proposals`
+- POST `.../customer-reconciliation/proposals/{proposal_id}/confirm`
+- POST `.../customer-reconciliation/proposals/{proposal_id}/reject`
+- POST `.../customer-reconciliation/confirmations/{confirmation_event_id}/reversal`
+- GET `.../customer-reconciliation/events`
+
+Chaque écriture exige une clé `idempotency_key` propre à l'acteur et au mouvement. Une proposition n'est acceptée que si la prévisualisation retourne un candidat unique, non ambigu, avec égalité exacte du montant, de la date d'opération et de la devise. Les références seules ne suffisent jamais à proposer une confirmation.
+
+Le registre `bank_reconciliation_events` conserve les événements `PROPOSED`, `CONFIRMED`, `REJECTED` et `REVERSED`, avec une séquence tenant/mouvement, le lien vers l'événement précédent, l'acteur, l'heure UTC, la raison éventuelle et un instantané JSON de la preuve utilisée lors de la proposition. Les octets source restent ceux du lot d'import ; `source_available` est conservé dans l'instantané et un fichier fourni par un opérateur ne devient pas une confirmation indépendante de la banque.
+
+La base PostgreSQL verrouille le mouvement et le reçu, impose la séquence et les transitions autorisées, exige un acteur membre actif du tenant, interdit l'auto-confirmation et l'auto-rejet par le proposant, interdit l'auto-annulation par le confirmateur, et empêche qu'un reçu soit simultanément confirmé contre deux mouvements différents. Les événements ne peuvent être ni modifiés, ni supprimés, ni tronqués. Les événements Audit correspondants sont ajoutés dans la même transaction.
+
+Séparation des rôles actuelle : Accountant peut proposer ; Manager peut confirmer, rejeter et renverser ; Auditor dispose de la lecture seule ; Owner et Admin conservent leurs permissions globales. Le contrôle maker-checker reste aussi appliqué par PostgreSQL pour les accès SQL directs. Après un rejet ou un renversement, une nouvelle proposition peut être enregistrée comme nouvel événement ; aucun historique n'est écrasé.
+
+Ce workflow n'alloue pas le reçu à une facture, ne crée pas de paiement, ne poste aucune écriture et ne modifie pas le grand livre. Le rapprochement signifie uniquement qu'un utilisateur autorisé a confirmé la correspondance opérationnelle entre les deux sources. Il ne certifie pas l'authenticité bancaire du fichier importé.

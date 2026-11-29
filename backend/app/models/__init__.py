@@ -21,6 +21,7 @@ from app.models.accounting.balance_sheet_mapping import BalanceSheetAccountMappi
 from app.models.treasury.bank_account import TreasuryBankAccount
 from app.models.treasury.bank_transaction import BankTransaction
 from app.models.treasury.bank_statement_import import BankStatementImport, BankStatementImportLine
+from app.models.treasury.bank_reconciliation_event import BankReconciliationEvent
 
 __all__ = [
     "Organization",
@@ -47,4 +48,5 @@ __all__ = [
     "BankTransaction",
     "BankStatementImport",
     "BankStatementImportLine",
+    "BankReconciliationEvent",
 ]
