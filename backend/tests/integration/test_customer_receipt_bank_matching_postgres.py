@@ -2164,6 +2164,7 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
 
         suffix = uuid4().hex
         context = await create_bank_context(session, suffix)
+        foreign_context = await create_bank_context(session, f"{suffix}-foreign")
         older_transaction_id = await add_bank_movement(
             session,
             context,
@@ -2290,8 +2291,12 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             unauthenticated = await client.get(path)
             assert unauthenticated.status_code == 401
 
+            foreign_account_path = (
+                "/api/v1/treasury/bank-statements/accounts/"
+                f"{foreign_context['bank_account_id']}/customer-reconciliation/worklist"
+            )
             foreign_account = await client.get(
-                path.replace(context["bank_account_id"], "another-tenant-account"),
+                foreign_account_path,
                 headers=headers,
             )
             assert foreign_account.status_code == 404
