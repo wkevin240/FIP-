@@ -76,6 +76,25 @@ class CustomerInvoiceUpdate(BaseModel):
         return value
 
 
+class CustomerInvoiceAccountingEntryCreate(BaseModel):
+    fiscal_period_id: str = Field(min_length=1)
+    receivable_account_id: str = Field(min_length=1)
+    revenue_account_id: str = Field(min_length=1)
+    tax_account_id: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("fiscal_period_id", "receivable_account_id", "revenue_account_id", "tax_account_id")
+    @classmethod
+    def trim_account_references(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("account and period identifiers must not be blank")
+        return value
+
+
 class CustomerInvoiceResponse(BaseModel):
     id: str
     organization_id: str
