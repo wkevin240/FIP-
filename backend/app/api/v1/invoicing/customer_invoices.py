@@ -43,7 +43,7 @@ async def read_customer_invoices(
     service: CustomerInvoiceService = Depends(get_customer_invoice_service),
 ):
     skip, limit = validate_pagination(skip, limit)
-    return await service.list(
+    return await service.list_with_balance(
         tenant.organization_id,
         skip=skip,
         limit=limit,
@@ -59,7 +59,7 @@ async def read_customer_invoice(
     tenant: CurrentTenant = Depends(require_permission("customer_invoice:read")),
     service: CustomerInvoiceService = Depends(get_customer_invoice_service),
 ):
-    return await service.get(tenant.organization_id, invoice_id)
+    return await service.get_with_balance(tenant.organization_id, invoice_id)
 
 
 @router.patch("/{invoice_id}", response_model=CustomerInvoiceResponse)
@@ -97,5 +97,5 @@ async def issue_customer_invoice(
     tenant: CurrentTenant = Depends(require_permission("customer_invoice:issue")),
     service: CustomerInvoiceService = Depends(get_customer_invoice_service),
 ):
-    return await service.issue(tenant.organization_id, invoice_id, tenant.user_id)
-
+    invoice = await service.issue(tenant.organization_id, invoice_id, tenant.user_id)
+    return await service.get_with_balance(tenant.organization_id, invoice.id)

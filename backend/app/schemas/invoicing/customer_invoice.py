@@ -1,10 +1,13 @@
 import re
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.customer_invoice import CustomerInvoiceStatus
+
+InvoiceSettlementStatus = Literal["NOT_ISSUED", "UNPAID", "PARTIALLY_PAID", "PAID"]
 
 
 class CustomerInvoiceCreate(BaseModel):
@@ -113,5 +116,8 @@ class CustomerInvoiceResponse(BaseModel):
     updated_by: str
     created_at: datetime
     updated_at: datetime
+    allocated_amount: Decimal = Decimal("0.00")
+    outstanding_amount: Decimal | None = None
+    settlement_status: InvoiceSettlementStatus = "NOT_ISSUED"
 
     model_config = ConfigDict(from_attributes=True)

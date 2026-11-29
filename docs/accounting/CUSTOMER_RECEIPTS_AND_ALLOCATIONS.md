@@ -1,12 +1,13 @@
 # Customer receipts and invoice allocations
 
-This increment adds a tenant-scoped record of a customer receipt and an immutable allocation of that receipt to an issued customer invoice.
+This increment adds a tenant-scoped record of a customer receipt, an immutable allocation of that receipt to an issued customer invoice, and a read model that exposes the invoice's allocated and outstanding amounts.
 
 ## Workflow
 
 1. Record a receipt using a source receipt number, customer, date, currency and amount.
 2. Allocate part or all of the receipt to an invoice belonging to the same customer.
-3. Read the receipt to see the allocated amount, unapplied amount, derived allocation status and allocation history.
+3. Read the receipt to see its allocated amount, unapplied amount, derived allocation status and allocation history.
+4. Read the invoice to see its allocated amount, outstanding amount and settlement status.
 
 The receipt number is unique within an organization. Allocation requests require an idempotency key. Repeating the same request with the same key returns the original allocation; reusing the key for a different request is rejected.
 
@@ -19,7 +20,8 @@ The receipt number is unique within an organization. Allocation requests require
 - Receipt and invoice currencies must match; no exchange rate is inferred.
 - Decimal / NUMERIC(20,2) amounts are used throughout.
 - Both receipt-level unapplied amount and invoice-level outstanding amount are protected by row locks in the service and a PostgreSQL trigger.
-- Allocation state is derived from persisted allocations; it is not accepted from API callers or stored as a second mutable status.
+- Invoice settlement status is derived from persisted allocations; it is not accepted from API callers or stored as a second mutable status.
+- Draft invoices return NOT_ISSUED with no outstanding balance. Issued invoices return UNPAID, PARTIALLY_PAID or PAID from their allocation total.
 - Receipt source records, allocations and issued invoice financial fields are append-only at the PostgreSQL boundary.
 - Receipt creation and allocation each append an audit event in the same database transaction.
 
@@ -29,12 +31,13 @@ The receipt number is unique within an organization. Allocation requests require
 - GET /api/v1/customer-receipts lists tenant-scoped receipt summaries.
 - GET /api/v1/customer-receipts/{receipt_id} returns the receipt, allocation totals and allocation history.
 - POST /api/v1/customer-receipts/{receipt_id}/allocations allocates an amount to an issued invoice.
+- GET /api/v1/customer-invoices and GET /api/v1/customer-invoices/{invoice_id} expose allocated amount, outstanding amount and settlement status.
 
 Accountants can record and allocate receipts. Managers and auditors have read-only access.
 
 ## Explicit limitations
 
-A receipt is a source document entered by an authorized user. FIP does not independently confirm that funds cleared a bank, reconcile the receipt to an imported bank transaction, or post a journal entry. Allocations reduce the operational outstanding amount shown by this workflow; they do not by themselves create a ledger posting or prove that the receivable has been settled in accounting.
+A receipt is a source document entered by an authorized user. FIP does not independently confirm that funds cleared a bank, reconcile the receipt to an imported bank transaction, or post a journal entry. Allocations update the operational receivable balance shown on the invoice read model; they do not by themselves create a ledger posting or prove that the receivable has been settled in accounting.
 
 Inactive customers may still have historical issued invoices to settle, so receipt capture does not reject a customer solely because its master record is inactive.
 

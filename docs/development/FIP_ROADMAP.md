@@ -56,7 +56,7 @@ Priority is executable business capability, not empty module scaffolding.
 
 - [x] Customer master data foundation
 - [ ] Customer receivables lifecycle
-- [x] Customer invoice draft / issue boundary and customer receipt allocation source workflow (ledger posting and credit notes remain separate)
+- [x] Customer invoice draft / issue boundary, receipt allocation and invoice balance read model (ledger posting and credit notes remain separate)
 - [ ] Supplier master data and payables lifecycle
 - [ ] Invoice -> accounting entry boundary
 - [ ] Payment -> allocation -> ledger boundary
