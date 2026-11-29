@@ -285,7 +285,6 @@ async def test_bank_statement_schema_constraints_and_triggers_are_deployed():
                 "trg_bank_transaction_source",
                 "trg_bank_statement_import_line_guard",
                 "trg_bank_statement_balance_batch",
-                "trg_bank_statement_balance_line",
                 "trg_bank_import_counts_batch",
                 "trg_bank_import_counts_line",
                 "trg_bank_transactions_immutable",

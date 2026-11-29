@@ -107,11 +107,7 @@ def upgrade() -> None:
             v_amount numeric;
             v_running_balance numeric;
         BEGIN
-            IF TG_TABLE_NAME = 'bank_statement_imports' THEN
-                v_import_id := NEW.id;
-            ELSE
-                v_import_id := NEW.statement_import_id;
-            END IF;
+            v_import_id := NEW.id;
 
             SELECT format_version, opening_balance, closing_balance
               INTO v_format_version, v_opening_balance, v_closing_balance
@@ -166,19 +162,9 @@ def upgrade() -> None:
         EXECUTE FUNCTION fip_validate_bank_statement_balance();
         """
     )
-    op.execute(
-        """
-        CREATE CONSTRAINT TRIGGER trg_bank_statement_balance_line
-        AFTER INSERT ON bank_statement_import_lines
-        DEFERRABLE INITIALLY DEFERRED
-        FOR EACH ROW
-        EXECUTE FUNCTION fip_validate_bank_statement_balance();
-        """
-    )
 
 
 def downgrade() -> None:
-    op.execute("DROP TRIGGER IF EXISTS trg_bank_statement_balance_line ON bank_statement_import_lines")
     op.execute("DROP TRIGGER IF EXISTS trg_bank_statement_balance_batch ON bank_statement_imports")
     op.execute("DROP FUNCTION IF EXISTS fip_validate_bank_statement_balance()")
 
