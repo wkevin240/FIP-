@@ -24,7 +24,7 @@ class BankReconciliationLedgerLinkResponse(BaseModel):
     organization_id: str
     reconciliation_event_id: str
     journal_entry_id: str
-    journal_entry_status: Literal["POSTED", "REVERSED"]
+    journal_entry_status: Literal["DRAFT", "POSTED", "REVERSED"]
     link_sequence: int
     previous_link_id: str | None
     actor_id: str
