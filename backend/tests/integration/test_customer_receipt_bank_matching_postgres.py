@@ -4,6 +4,7 @@ All rows are created inside one transaction and rolled back. The suite exercises
 the real SQLAlchemy repository/service against PostgreSQL, not SQLite substitutes.
 """
 
+import asyncio
 import hashlib
 import os
 from contextlib import asynccontextmanager
@@ -16,7 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError
 from fastapi import HTTPException
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.services.treasury.customer_receipt_matching_service import (
@@ -1423,3 +1424,234 @@ async def test_postgres_ledger_link_api_enforces_authentication_permissions_and_
 
             foreign_read = await client.get(foreign_path, headers=manager_headers)
             assert foreign_read.status_code == 404
+
+
+
+async def cleanup_committed_test_tenant(engine, organization_id: str) -> None:
+    """Remove the short-lived committed tenant used by multi-connection tests.
+
+    The integration fixture must commit setup rows so independent PostgreSQL
+    connections can see them. Cleanup is isolated to the generated tenant and
+    bypasses append-only/FK triggers only on this test-owned connection.
+    """
+    async with engine.begin() as connection:
+        await connection.execute(
+            text("SET LOCAL session_replication_role = 'replica'")
+        )
+        user_ids = (
+            await connection.execute(
+                text(
+                    "SELECT user_id FROM public.organization_memberships "
+                    "WHERE organization_id = :organization_id"
+                ),
+                {"organization_id": organization_id},
+            )
+        ).scalars().all()
+
+        # JournalEntryLine is the only fixture child table without its own
+        # organization_id column; remove it before tenant-scoped parent rows.
+        await connection.execute(
+            text(
+                """
+                DELETE FROM public.journal_entry_lines
+                 WHERE journal_entry_id IN (
+                    SELECT id FROM public.journal_entries
+                     WHERE organization_id = :organization_id
+                 )
+                """
+            ),
+            {"organization_id": organization_id},
+        )
+
+        tenant_tables = (
+            await connection.execute(
+                text(
+                    """
+                    SELECT c.table_name
+                      FROM information_schema.columns AS c
+                      JOIN information_schema.tables AS t
+                        ON t.table_schema = c.table_schema
+                       AND t.table_name = c.table_name
+                     WHERE c.table_schema = 'public'
+                       AND t.table_type = 'BASE TABLE'
+                       AND c.column_name = 'organization_id'
+                       AND c.table_name <> 'organizations'
+                     ORDER BY c.table_name
+                    """
+                )
+            )
+        ).scalars().all()
+        for table_name in tenant_tables:
+            quoted_table = table_name.replace('"', '""')
+            await connection.execute(
+                text(
+                    f'DELETE FROM public."{quoted_table}" '
+                    "WHERE organization_id = :organization_id"
+                ),
+                {"organization_id": organization_id},
+            )
+
+        for user_id in user_ids:
+            await connection.execute(
+                text("DELETE FROM public.users WHERE id = :user_id"),
+                {"user_id": user_id},
+            )
+        await connection.execute(
+            text("DELETE FROM public.organizations WHERE id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_concurrent_duplicate_requests_are_idempotent_across_connections():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=0,
+    )
+    session_factory = async_sessionmaker(
+        engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    organization_id: str | None = None
+
+    try:
+        async with session_factory() as setup_session:
+            suffix = uuid4().hex
+            context = await create_bank_context(setup_session, suffix)
+            _, confirmation, _ = await create_confirmed_receipt_match(
+                setup_session,
+                context,
+                suffix,
+            )
+            linker_id = await add_matching_actor(
+                setup_session,
+                context["organization_id"],
+                f"{suffix}-concurrent-linker",
+                role="ACCOUNTANT",
+            )
+            journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+                setup_session,
+                context,
+                f"{suffix}-concurrent",
+            )
+            await setup_session.commit()
+            organization_id = context["organization_id"]
+
+        transaction_id = f"match-transaction-{suffix}-initial"
+        idempotency_key = f"ledger-link-concurrent-{suffix}"
+        start = asyncio.Event()
+        ready: asyncio.Queue[int] = asyncio.Queue()
+
+        async def concurrent_request() -> tuple[int, dict | Exception]:
+            async with session_factory() as session:
+                backend_pid = int(
+                    await session.scalar(text("SELECT pg_backend_pid()"))
+                )
+                await ready.put(backend_pid)
+                await start.wait()
+                try:
+                    result = await CustomerReceiptLedgerLinkService(
+                        session
+                    ).link_posted_entry(
+                        organization_id,
+                        linker_id,
+                        context["bank_account_id"],
+                        transaction_id,
+                        confirmation["id"],
+                        journal_entry_id,
+                        idempotency_key,
+                    )
+                    return backend_pid, result
+                except Exception as exc:
+                    return backend_pid, exc
+
+        tasks = [
+            asyncio.create_task(concurrent_request()),
+            asyncio.create_task(concurrent_request()),
+        ]
+        backend_pids = [await ready.get(), await ready.get()]
+        start.set()
+        outcomes = await asyncio.gather(*tasks)
+
+        # Both requests hold distinct physical PostgreSQL connections while
+        # waiting at the barrier; this is not a same-session concurrency test.
+        assert len(set(backend_pids)) == 2
+        assert all(not isinstance(result, Exception) for _, result in outcomes)
+
+        first_result = outcomes[0][1]
+        second_result = outcomes[1][1]
+        assert isinstance(first_result, dict)
+        assert isinstance(second_result, dict)
+        assert first_result["id"] == second_result["id"]
+        assert first_result["link_sequence"] == 1
+        assert second_result["link_sequence"] == 1
+
+        async with session_factory() as verify_session:
+            persisted_links = (
+                await verify_session.execute(
+                    text(
+                        """
+                        SELECT id
+                          FROM public.bank_reconciliation_ledger_links
+                         WHERE organization_id = :organization_id
+                           AND reconciliation_event_id = :event_id
+                        """
+                    ),
+                    {
+                        "organization_id": organization_id,
+                        "event_id": confirmation["id"],
+                    },
+                )
+            ).scalars().all()
+            audit_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*)
+                      FROM public.audit_logs
+                     WHERE organization_id = :organization_id
+                       AND action = 'BANK_RECONCILIATION_LEDGER_LINKED'
+                    """
+                ),
+                {"organization_id": organization_id},
+            )
+
+        assert persisted_links == [first_result["id"]]
+        assert audit_count == 1
+
+        # A different idempotency key is a new command, not a replay. The
+        # already-active link must prevent a second accounting association.
+        async with session_factory() as conflict_session:
+            with pytest.raises(HTTPException) as conflict:
+                await CustomerReceiptLedgerLinkService(
+                    conflict_session
+                ).link_posted_entry(
+                    organization_id,
+                    linker_id,
+                    context["bank_account_id"],
+                    transaction_id,
+                    confirmation["id"],
+                    journal_entry_id,
+                    f"{idempotency_key}-different-command",
+                )
+            assert conflict.value.status_code == 409
+    finally:
+        try:
+            if organization_id is not None:
+                await cleanup_committed_test_tenant(engine, organization_id)
+        finally:
+            await engine.dispose()
