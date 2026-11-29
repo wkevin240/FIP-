@@ -748,7 +748,7 @@ async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_a
                 )
         with pytest.raises(DBAPIError):
             async with session.begin_nested():
-                await session.execute(text("TRUNCATE bank_reconciliation_events"))
+                await session.execute(text("TRUNCATE bank_reconciliation_events, bank_reconciliation_ledger_links"))
 
 
 @pytest.mark.asyncio
