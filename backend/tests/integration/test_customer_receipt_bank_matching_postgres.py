@@ -25,6 +25,15 @@ from app.services.treasury.customer_receipt_matching_service import (
 from app.services.treasury.customer_receipt_reconciliation_service import (
     CustomerReceiptReconciliationService,
 )
+from app.schemas.accounting.journal_entry import (
+    JournalEntryCreate,
+    JournalEntryLineCreate,
+    JournalEntryReverse,
+)
+from app.services.accounting.journal_entry_service import JournalEntryService
+from app.services.treasury.customer_receipt_ledger_link_service import (
+    CustomerReceiptLedgerLinkService,
+)
 
 
 @asynccontextmanager
@@ -865,3 +874,380 @@ async def test_postgres_reconciliation_rejects_cross_tenant_receipts_and_actors(
                     actor_id=tenant_b["actor_id"],
                     idempotency_key="cross-tenant-actor",
                 )
+
+
+
+async def create_journal_entry_for_bank_receipt(
+    session: AsyncSession,
+    context: dict[str, str],
+    suffix: str,
+    *,
+    amount: Decimal = Decimal("125.00"),
+    post: bool = True,
+) -> tuple[str, str | None]:
+    fiscal_year_id = f"ledger-link-year-{suffix}"
+    fiscal_period_id = f"ledger-link-period-{suffix}"
+    counterpart_account_id = f"ledger-link-counterpart-{suffix}"
+    bank_ledger_account_id = await session.scalar(
+        text(
+            "SELECT ledger_account_id FROM treasury_bank_accounts "
+            "WHERE organization_id = :organization_id AND id = :bank_account_id"
+        ),
+        {
+            "organization_id": context["organization_id"],
+            "bank_account_id": context["bank_account_id"],
+        },
+    )
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO fiscal_years (
+                id, name, start_date, end_date, organization_id, status,
+                created_at, updated_at
+            ) VALUES (
+                :id, :name, '2026-01-01', '2026-12-31', :organization_id,
+                'OPEN', NOW(), NOW()
+            )
+            """
+        ),
+        {
+            "id": fiscal_year_id,
+            "name": f"FY-{suffix}",
+            "organization_id": context["organization_id"],
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO fiscal_periods (
+                id, name, start_date, end_date, status, fiscal_year_id,
+                organization_id, created_at, updated_at
+            ) VALUES (
+                :id, :name, '2026-11-01', '2026-11-30', 'OPEN',
+                :fiscal_year_id, :organization_id, NOW(), NOW()
+            )
+            """
+        ),
+        {
+            "id": fiscal_period_id,
+            "name": f"November-{suffix}",
+            "fiscal_year_id": fiscal_year_id,
+            "organization_id": context["organization_id"],
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO accounts (
+                id, organization_id, code, name, is_active,
+                account_type, level, path, created_at, updated_at
+            ) VALUES (
+                :id, :organization_id, :code, 'Receipt counterpart account',
+                TRUE, 'LIABILITY', 1, '/RECEIPT/', NOW(), NOW()
+            )
+            """
+        ),
+        {
+            "id": counterpart_account_id,
+            "organization_id": context["organization_id"],
+            "code": f"R{suffix[:10].upper()}",
+        },
+    )
+
+    entry = await JournalEntryService(session).create(
+        context["organization_id"],
+        context["actor_id"],
+        JournalEntryCreate(
+            fiscal_period_id=fiscal_period_id,
+            entry_date=date(2026, 11, 28),
+            reference=f"RCPT-{suffix[:12].upper()}",
+            description=f"Bank receipt posting {suffix}",
+            idempotency_key=f"journal-link-{suffix}",
+            lines=[
+                JournalEntryLineCreate(
+                    account_id=bank_ledger_account_id,
+                    debit=amount,
+                    credit=Decimal("0.00"),
+                ),
+                JournalEntryLineCreate(
+                    account_id=counterpart_account_id,
+                    debit=Decimal("0.00"),
+                    credit=amount,
+                ),
+            ],
+        ),
+    )
+    if not post:
+        return entry.id, None
+
+    poster_id = await add_matching_actor(
+        session,
+        context["organization_id"],
+        f"{suffix}-poster",
+        role="ACCOUNTANT",
+    )
+    await JournalEntryService(session).post(
+        context["organization_id"],
+        entry.id,
+        poster_id,
+    )
+    return entry.id, poster_id
+
+
+async def create_confirmed_receipt_match(
+    session: AsyncSession,
+    context: dict[str, str],
+    suffix: str,
+) -> tuple[str, dict, str]:
+    receipt_id = await add_receipt(
+        session,
+        context,
+        suffix=f"{suffix}-receipt",
+        receipt_number=f"RCPT-LINK-{suffix[:10].upper()}",
+    )
+    confirmer_id = await add_matching_actor(
+        session,
+        context["organization_id"],
+        f"{suffix}-confirmer",
+        role="MANAGER",
+    )
+    transaction_id = f"match-transaction-{context['organization_id'].removeprefix('match-org-')}-initial"
+    reconciliation = CustomerReceiptReconciliationService(session)
+    proposal = await reconciliation.propose(
+        context["organization_id"],
+        context["actor_id"],
+        context["bank_account_id"],
+        transaction_id,
+        receipt_id,
+        f"proposal-ledger-link-{suffix}",
+    )
+    confirmation = await reconciliation.confirm(
+        context["organization_id"],
+        confirmer_id,
+        context["bank_account_id"],
+        transaction_id,
+        proposal["id"],
+        f"confirm-ledger-link-{suffix}",
+    )
+    return receipt_id, confirmation, confirmer_id
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_is_idempotent_append_only_and_replaceable_after_journal_reversal():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, confirmer_id = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-linker",
+            role="ACCOUNTANT",
+        )
+        journal_entry_id, poster_id = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-first"
+        )
+        assert poster_id is not None
+
+        service = CustomerReceiptLedgerLinkService(session)
+        link = await service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-{suffix}-1",
+        )
+        repeated = await service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-{suffix}-1",
+        )
+        assert link["journal_entry_status"] == "POSTED"
+        assert link["link_sequence"] == 1
+        assert repeated["id"] == link["id"]
+        assert link["evidence"]["verification"]["source_sha256_verified"] is True
+        assert link["evidence"]["verification"]["journal_lines_match_ledger_postings"] is True
+
+        with pytest.raises(HTTPException) as same_confirmer_error:
+            await service.link_posted_entry(
+                context["organization_id"],
+                confirmer_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                journal_entry_id,
+                f"ledger-link-{suffix}-same-confirmer",
+            )
+        assert same_confirmer_error.value.status_code == 403
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE bank_reconciliation_ledger_links "
+                        "SET idempotency_key = 'tampered' WHERE id = :link_id"
+                    ),
+                    {"link_id": link["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "DELETE FROM bank_reconciliation_ledger_links WHERE id = :link_id"
+                    ),
+                    {"link_id": link["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(text("TRUNCATE bank_reconciliation_ledger_links"))
+
+        await JournalEntryService(session).reverse(
+            context["organization_id"],
+            journal_entry_id,
+            poster_id,
+            JournalEntryReverse(idempotency_key=f"reverse-ledger-link-{suffix}"),
+        )
+        replacement_entry_id, replacement_poster_id = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-replacement"
+        )
+        assert replacement_poster_id is not None
+        replacement = await service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            replacement_entry_id,
+            f"ledger-link-{suffix}-2",
+        )
+        assert replacement["link_sequence"] == 2
+        assert replacement["previous_link_id"] == link["id"]
+
+        history = await service.list_links(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+        )
+        assert [item["journal_entry_status"] for item in history] == [
+            "REVERSED",
+            "POSTED",
+        ]
+        assert [item["link_sequence"] for item in history] == [1, 2]
+
+        audit_valid, audit_count = await AuditLogRepository(session).inspect_organization_chain(
+            context["organization_id"]
+        )
+        assert audit_valid is True
+        assert audit_count == 9
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_rejects_unposted_and_mismatched_journal_entries_at_service_and_database():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, _ = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-linker",
+            role="ACCOUNTANT",
+        )
+        service = CustomerReceiptLedgerLinkService(session)
+
+        draft_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session,
+            context,
+            f"{suffix}-draft",
+            post=False,
+        )
+        with pytest.raises(HTTPException) as draft_error:
+            await service.link_posted_entry(
+                context["organization_id"],
+                linker_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                draft_entry_id,
+                f"ledger-link-{suffix}-draft",
+            )
+        assert draft_error.value.status_code == 409
+
+        wrong_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session,
+            context,
+            f"{suffix}-wrong-amount",
+            amount=Decimal("124.00"),
+            post=True,
+        )
+        with pytest.raises(HTTPException) as amount_error:
+            await service.link_posted_entry(
+                context["organization_id"],
+                linker_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                wrong_entry_id,
+                f"ledger-link-{suffix}-wrong-amount",
+            )
+        assert amount_error.value.status_code == 409
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO bank_reconciliation_ledger_links (
+                            id, created_at, updated_at, organization_id,
+                            reconciliation_event_id, journal_entry_id,
+                            link_sequence, previous_link_id, actor_id,
+                            idempotency_key, request_hash, linked_at, evidence_json
+                        ) VALUES (
+                            :id, NOW(), NOW(), :organization_id,
+                            :event_id, :journal_entry_id, 1, NULL, :actor_id,
+                            :idempotency_key, :request_hash, :linked_at, '{}'
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"direct-invalid-link-{suffix}",
+                        "organization_id": context["organization_id"],
+                        "event_id": confirmation["id"],
+                        "journal_entry_id": wrong_entry_id,
+                        "actor_id": linker_id,
+                        "idempotency_key": f"direct-invalid-{suffix}",
+                        "request_hash": hashlib.sha256(
+                            f"direct-invalid-{suffix}".encode("utf-8")
+                        ).hexdigest(),
+                        "linked_at": datetime.now(timezone.utc),
+                    },
+                )
+
+        link_count = await session.scalar(
+            text(
+                "SELECT COUNT(*) FROM bank_reconciliation_ledger_links "
+                "WHERE organization_id = :organization_id"
+            ),
+            {"organization_id": context["organization_id"]},
+        )
+        assert link_count == 0
