@@ -1,10 +1,12 @@
+import base64
+import binascii
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, case, desc, select
+from sqlalchemy import and_, case, desc, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -551,4 +553,310 @@ class CustomerReceiptReconciliationService:
                 else None
             ),
             "latest_ledger_link": link_summary,
+        }
+
+    @staticmethod
+    def _encode_worklist_cursor(
+        transaction_date: date,
+        transaction_id: str,
+        *,
+        treasury_bank_account_id: str,
+        status_filter: str | None,
+        start_date: date | None,
+        end_date: date | None,
+    ) -> str:
+        payload = {
+            "v": 1,
+            "account": treasury_bank_account_id,
+            "status": status_filter,
+            "from": start_date.isoformat() if start_date else None,
+            "to": end_date.isoformat() if end_date else None,
+            "date": transaction_date.isoformat(),
+            "id": transaction_id,
+        }
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(encoded).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_worklist_cursor(
+        cursor: str,
+        *,
+        treasury_bank_account_id: str,
+        status_filter: str | None,
+        start_date: date | None,
+        end_date: date | None,
+    ) -> tuple[date, str]:
+        try:
+            if not cursor or len(cursor) > 512:
+                raise ValueError("Invalid cursor length")
+            padded = cursor + ("=" * (-len(cursor) % 4))
+            raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+            payload = json.loads(raw.decode("utf-8"))
+            expected = {
+                "v": 1,
+                "account": treasury_bank_account_id,
+                "status": status_filter,
+                "from": start_date.isoformat() if start_date else None,
+                "to": end_date.isoformat() if end_date else None,
+            }
+            if not isinstance(payload, dict):
+                raise ValueError("Cursor payload must be an object")
+            if any(payload.get(key) != value for key, value in expected.items()):
+                raise ValueError("Cursor does not match the requested worklist")
+            if set(payload) != set(expected) | {"date", "id"}:
+                raise ValueError("Unexpected cursor fields")
+            if not isinstance(payload["id"], str) or not payload["id"].strip():
+                raise ValueError("Invalid transaction identifier")
+            return date.fromisoformat(payload["date"]), payload["id"]
+        except (
+            binascii.Error,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid or incompatible reconciliation worklist cursor",
+            ) from exc
+
+    async def reconciliation_worklist(
+        self,
+        organization_id: str,
+        treasury_bank_account_id: str,
+        *,
+        status_filter: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict:
+        """Return a tenant-scoped, keyset-paginated reconciliation queue in one SQL snapshot."""
+        allowed_statuses = {
+            "UNMATCHED",
+            "PROPOSAL_PENDING",
+            "REJECTED",
+            "CONFIRMED_NOT_LINKED",
+            "LINKED_TO_POSTED_ENTRY",
+            "LINKED_ENTRY_REVERSED",
+            "REVERSED",
+            "INTEGRITY_CONFLICT",
+        }
+        if not 1 <= limit <= 100:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="limit must be between 1 and 100",
+            )
+        if status_filter is not None and status_filter not in allowed_statuses:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Unsupported reconciliation worklist status",
+            )
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="start_date must not be after end_date",
+            )
+
+        bank_account = await self.session.scalar(
+            select(TreasuryBankAccount.id).where(
+                TreasuryBankAccount.organization_id == organization_id,
+                TreasuryBankAccount.id == treasury_bank_account_id,
+            )
+        )
+        if bank_account is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Treasury bank account not found",
+            )
+
+        cursor_position = None
+        if cursor is not None:
+            cursor_position = self._decode_worklist_cursor(
+                cursor,
+                treasury_bank_account_id=treasury_bank_account_id,
+                status_filter=status_filter,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+        latest_event = aliased(BankReconciliationEvent)
+        latest_link = aliased(BankReconciliationLedgerLink)
+        latest_event_id = (
+            select(BankReconciliationEvent.id)
+            .where(
+                BankReconciliationEvent.organization_id == organization_id,
+                BankReconciliationEvent.bank_transaction_id == BankTransaction.id,
+            )
+            .order_by(desc(BankReconciliationEvent.event_sequence))
+            .limit(1)
+            .correlate(BankTransaction)
+            .scalar_subquery()
+        )
+        confirmation_event_id = case(
+            (latest_event.event_type == "CONFIRMED", latest_event.id),
+            (latest_event.event_type == "REVERSED", latest_event.previous_event_id),
+            else_=None,
+        )
+        latest_link_id = (
+            select(BankReconciliationLedgerLink.id)
+            .where(
+                BankReconciliationLedgerLink.organization_id == organization_id,
+                BankReconciliationLedgerLink.reconciliation_event_id
+                == confirmation_event_id,
+            )
+            .order_by(desc(BankReconciliationLedgerLink.link_sequence))
+            .limit(1)
+            .correlate(latest_event)
+            .scalar_subquery()
+        )
+        reconciliation_status = case(
+            (latest_event.id.is_(None), "UNMATCHED"),
+            (latest_event.event_type == "PROPOSED", "PROPOSAL_PENDING"),
+            (latest_event.event_type == "REJECTED", "REJECTED"),
+            (
+                latest_event.event_type == "REVERSED",
+                case(
+                    (latest_link.id.is_(None), "REVERSED"),
+                    (JournalEntry.status == JournalEntryStatus.REVERSED, "REVERSED"),
+                    else_="INTEGRITY_CONFLICT",
+                ),
+            ),
+            (
+                latest_event.event_type == "CONFIRMED",
+                case(
+                    (latest_link.id.is_(None), "CONFIRMED_NOT_LINKED"),
+                    (JournalEntry.status == JournalEntryStatus.POSTED, "LINKED_TO_POSTED_ENTRY"),
+                    (JournalEntry.status == JournalEntryStatus.REVERSED, "LINKED_ENTRY_REVERSED"),
+                    else_="INTEGRITY_CONFLICT",
+                ),
+            ),
+            else_="INTEGRITY_CONFLICT",
+        )
+
+        statement = (
+            select(
+                BankTransaction,
+                TreasuryBankAccount.currency_code,
+                latest_event,
+                latest_link,
+                JournalEntry.status,
+                reconciliation_status.label("reconciliation_status"),
+            )
+            .select_from(BankTransaction)
+            .join(
+                TreasuryBankAccount,
+                and_(
+                    TreasuryBankAccount.organization_id == BankTransaction.organization_id,
+                    TreasuryBankAccount.id == BankTransaction.treasury_bank_account_id,
+                ),
+            )
+            .outerjoin(latest_event, latest_event.id == latest_event_id)
+            .outerjoin(latest_link, latest_link.id == latest_link_id)
+            .outerjoin(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == organization_id,
+                    JournalEntry.id == latest_link.journal_entry_id,
+                ),
+            )
+            .where(
+                BankTransaction.organization_id == organization_id,
+                BankTransaction.treasury_bank_account_id == treasury_bank_account_id,
+            )
+        )
+        if start_date is not None:
+            statement = statement.where(BankTransaction.transaction_date >= start_date)
+        if end_date is not None:
+            statement = statement.where(BankTransaction.transaction_date <= end_date)
+        if status_filter is not None:
+            statement = statement.where(reconciliation_status == status_filter)
+        if cursor_position is not None:
+            cursor_date, cursor_id = cursor_position
+            statement = statement.where(
+                or_(
+                    BankTransaction.transaction_date < cursor_date,
+                    and_(
+                        BankTransaction.transaction_date == cursor_date,
+                        BankTransaction.id < cursor_id,
+                    ),
+                )
+            )
+
+        rows = (
+            await self.session.execute(
+                statement.order_by(
+                    desc(BankTransaction.transaction_date),
+                    desc(BankTransaction.id),
+                ).limit(limit + 1)
+            )
+        ).all()
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        items = []
+        for (
+            transaction,
+            currency_code,
+            event_record,
+            link_record,
+            journal_status,
+            status_value,
+        ) in page_rows:
+            journal_status_value = (
+                journal_status.value
+                if isinstance(journal_status, JournalEntryStatus)
+                else (str(journal_status) if journal_status is not None else None)
+            )
+            blockers = (
+                ["LEDGER_LINK_AND_RECONCILIATION_STATE_INCONSISTENT"]
+                if status_value == "INTEGRITY_CONFLICT"
+                else []
+            )
+            items.append(
+                {
+                    "bank_transaction_id": transaction.id,
+                    "source_import_id": transaction.source_import_id,
+                    "transaction_date": transaction.transaction_date,
+                    "value_date": transaction.value_date,
+                    "amount": transaction.amount,
+                    "currency_code": currency_code,
+                    "description": transaction.description,
+                    "reference": transaction.reference,
+                    "external_id": transaction.external_id,
+                    "status": status_value,
+                    "latest_event_id": event_record.id if event_record else None,
+                    "latest_event_type": event_record.event_type if event_record else None,
+                    "latest_event_at": event_record.occurred_at if event_record else None,
+                    "receipt_id": event_record.receipt_id if event_record else None,
+                    "latest_ledger_link_id": link_record.id if link_record else None,
+                    "journal_entry_id": link_record.journal_entry_id if link_record else None,
+                    "journal_entry_status": journal_status_value,
+                    "blockers": blockers,
+                }
+            )
+
+        next_cursor = None
+        if has_more and page_rows:
+            last_transaction = page_rows[-1][0]
+            next_cursor = self._encode_worklist_cursor(
+                last_transaction.transaction_date,
+                last_transaction.id,
+                treasury_bank_account_id=treasury_bank_account_id,
+                status_filter=status_filter,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+        return {
+            "organization_id": organization_id,
+            "treasury_bank_account_id": treasury_bank_account_id,
+            "limit": limit,
+            "item_count": len(items),
+            "next_cursor": next_cursor,
+            "items": items,
         }
