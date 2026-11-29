@@ -24,7 +24,7 @@ The receipt number is unique within an organization. Allocation requests require
 - Invoice allocation status is derived from persisted allocations; it is not accepted from API callers or stored as a second mutable status.
 - Draft invoices return NOT_ISSUED with no outstanding balance. Issued invoices return UNALLOCATED, PARTIALLY_ALLOCATED or FULLY_ALLOCATED from their allocation total.
 - Receipt source records, allocations, allocation reversals and issued invoice financial fields are append-only at the PostgreSQL boundary.
-- An allocation can be fully reversed once. A reversal stores the original allocation identity, amount, actor, timestamp and mandatory reason; it never edits or deletes the source allocation.
+- An allocation can be fully reversed once by a different actor from the original allocator. A reversal stores the original allocation identity, amount, actor, timestamp and mandatory reason; it never edits or deletes the source allocation.
 - Reversed allocations are excluded from receipt and invoice operational balance calculations, and the PostgreSQL allocation guard releases the corresponding capacity under the same receipt-then-invoice lock order.
 - Receipt creation and allocation each append an audit event in the same database transaction.
 
