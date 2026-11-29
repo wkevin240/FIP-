@@ -295,3 +295,30 @@ chaîne Audit après la course.
 Le tenant de test est temporairement validé pour être visible par les deux
 connexions, puis supprimé par le nettoyage dédié du test PostgreSQL CI. Aucun
 enregistrement métier n'est conservé.
+
+
+## Vue consolidée du cycle de rapprochement
+
+L'endpoint en lecture seule suivant rassemble l'état courant du rapprochement client/bank et sa dernière liaison comptable :
+
+`GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions/{transaction_id}/customer-reconciliation/status`
+
+Il exige la permission `treasury_receipt_matching:read`. La réponse expose le mouvement bancaire (date, montant, devise et références), le dernier événement de rapprochement et, lorsqu'une confirmation est active ou vient d'être renversée, la dernière liaison vers le grand livre avec le statut courant de l'écriture liée.
+
+États exposés :
+
+| État | Signification |
+|---|---|
+| `UNMATCHED` | Aucun événement de rapprochement n'existe pour le mouvement. |
+| `PROPOSAL_PENDING` | La dernière décision est une proposition qui attend un décideur. |
+| `REJECTED` | La dernière proposition a été rejetée. |
+| `CONFIRMED_NOT_LINKED` | La correspondance est confirmée, sans liaison au grand livre. |
+| `LINKED_TO_POSTED_ENTRY` | La confirmation possède une liaison vers une écriture actuellement POSTED. |
+| `LINKED_ENTRY_REVERSED` | La confirmation reste active, mais l'écriture liée a été renversée ; le rapprochement peut alors être renversé ou recevoir un lien de remplacement selon le workflow existant. |
+| `REVERSED` | Le rapprochement a été renversé. Si une liaison comptable existait, son écriture doit déjà être REVERSED. |
+
+Pour un état `REVERSED`, la réponse peut conserver le résumé de la dernière liaison historique afin que l'utilisateur voie quelle écriture a soutenu la confirmation annulée. Ce résumé n'est pas une liaison active. Pour une nouvelle proposition après rejet ou renversement, l'endpoint décrit le dernier événement et ne présente pas une ancienne liaison comme active.
+
+Cette lecture n'écrit ni événement d'audit ni donnée métier : elle projette les registres append-only existants et le statut courant de l'écriture. Elle ne crée aucune correspondance, allocation, écriture ou validation automatique. Les incohérences entre un événement de renversement et le statut de l'écriture liée provoquent une réponse 409 plutôt qu'un état synthétique trompeur.
+
+Le contrat PostgreSQL est exercé via l'API FastAPI réelle : le test couvre l'état sans événement, la confirmation sans lien, le lien vers une écriture POSTED, le renversement de l'écriture puis celui du rapprochement. Il vérifie également la chaîne d'audit après les mutations.
