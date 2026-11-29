@@ -109,6 +109,7 @@ async def insert_import(
     imported_count: int = 1,
     duplicate_count: int = 0,
     source_content: bytes | None = None,
+    source_size_bytes: int | None = None,
     content_hash: str | None = None,
 ) -> None:
     await connection.execute(
@@ -116,8 +117,8 @@ async def insert_import(
         INSERT INTO bank_statement_imports (
             id, organization_id, treasury_bank_account_id, imported_by_user_id,
             idempotency_key, content_hash, source_filename, format_version,
-            row_count, imported_count, duplicate_count, status, source_content
-        ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', 'CSV_V1', $7, $8, $9, 'COMPLETED', $10)
+            row_count, imported_count, duplicate_count, status, source_content, source_size_bytes
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', 'CSV_V1', $7, $8, $9, 'COMPLETED', $10, $11)
         """,
         import_id,
         organization_id,
@@ -129,6 +130,7 @@ async def insert_import(
         imported_count,
         duplicate_count,
         source_content,
+        source_size_bytes,
     )
 
 
@@ -237,7 +239,7 @@ async def test_bank_statement_schema_constraints_and_triggers_are_deployed():
                 "fk_bank_statement_import_lines_org_import": "f",
                 "fk_bank_statement_import_lines_org_transaction": "f",
                 "ck_bank_statement_imports_count_reconciliation": "c",
-                "ck_bank_statement_imports_source_content_size": "c",
+                "ck_bank_statement_imports_source_evidence_integrity": "c",
             }
             for name, kind in required.items():
                 assert name in constraints, f"missing constraint: {name}"
@@ -532,6 +534,7 @@ async def test_original_statement_source_is_persisted_and_database_immutable():
                 import_id=import_id,
                 idempotency_key=f"source-key-{uuid4().hex}",
                 source_content=source_content,
+                source_size_bytes=len(source_content),
                 content_hash=source_hash,
             )
             await insert_transaction(
@@ -566,6 +569,26 @@ async def test_original_statement_source_is_persisted_and_database_immutable():
             )
             assert bytes(stored_content) == source_content
             assert stored_hash == source_hash
+            stored_size = await connection.fetchval(
+                "SELECT source_size_bytes FROM bank_statement_imports WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                import_id,
+            )
+            assert stored_size == len(source_content)
+
+            with pytest.raises(asyncpg.CheckViolationError):
+                async with connection.transaction():
+                    await insert_import(
+                        connection,
+                        organization_id=organization_id,
+                        actor_id=actor_id,
+                        bank_account_id=bank_account_id,
+                        import_id=f"bank-import-invalid-source-{uuid4().hex}",
+                        idempotency_key=f"invalid-source-key-{uuid4().hex}",
+                        source_content=source_content,
+                        source_size_bytes=len(source_content) + 1,
+                        content_hash=source_hash,
+                    )
 
             with pytest.raises(asyncpg.PostgresError):
                 await connection.execute(
