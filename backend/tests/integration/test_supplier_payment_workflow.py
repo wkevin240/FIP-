@@ -1,9 +1,12 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import app.models  # noqa: F401 - register all mapped tables
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import select
 
 from app.models.organization import Organization
 from app.models.supplier import Supplier
@@ -14,6 +17,54 @@ from app.models.audit.audit_log import AuditLog
 from app.schemas.supplier_payment import SupplierPaymentAllocationCreate, SupplierPaymentCreate, SupplierPaymentReverse
 from app.services.supplier_invoice_service import SupplierInvoiceService
 from app.services.supplier_payment_service import SupplierPaymentService
+
+
+@pytest.mark.asyncio
+async def test_record_payment_rechecks_idempotency_after_supplier_lock():
+    payment_date = date(2026, 11, 29)
+    data = SupplierPaymentCreate(
+        supplier_id="supplier-1",
+        payment_reference="BANK-REF-001",
+        payment_date=payment_date,
+        currency_code="XAF",
+        amount=Decimal("125.50"),
+        payment_method=SupplierPaymentMethod.BANK_TRANSFER,
+    )
+    existing = SimpleNamespace(
+        id="existing-payment",
+        supplier_id=data.supplier_id,
+        payment_reference=data.payment_reference,
+        payment_date=data.payment_date,
+        currency_code=data.currency_code,
+        amount=data.amount,
+        payment_method=data.payment_method.value,
+        notes=data.notes,
+    )
+    session = SimpleNamespace(
+        scalar=AsyncMock(side_effect=[None, existing]),
+        add=Mock(),
+    )
+    service = SupplierPaymentService(session)
+    service.supplier_repository.get_for_update = AsyncMock(
+        return_value=SimpleNamespace(is_active=False)
+    )
+    service._payment_response = AsyncMock(
+        return_value={"id": existing.id, "status": "UNAPPLIED"}
+    )
+
+    result = await service.record_payment(
+        "organization-1", "actor-1", data, "payment-idempotency-key"
+    )
+
+    assert result["id"] == existing.id
+    assert session.scalar.await_count == 2
+    service.supplier_repository.get_for_update.assert_awaited_once_with(
+        "organization-1", data.supplier_id
+    )
+    service._payment_response.assert_awaited_once_with(
+        "organization-1", existing.id
+    )
+    session.add.assert_not_called()
 
 
 @pytest.mark.asyncio
