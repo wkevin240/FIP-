@@ -147,6 +147,26 @@ def upgrade() -> None:
             v_total_credit numeric;
             v_non_bank_debit numeric;
         BEGIN
+            -- Match the API lock order: bank transaction before reconciliation event.
+            SELECT * INTO v_event
+              FROM bank_reconciliation_events
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.reconciliation_event_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Reconciliation event is not available in this tenant'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            SELECT * INTO v_transaction
+              FROM bank_transactions
+             WHERE organization_id = NEW.organization_id
+               AND id = v_event.bank_transaction_id
+             FOR UPDATE;
+            IF NOT FOUND OR v_transaction.amount <= 0 THEN
+                RAISE EXCEPTION 'Ledger link requires an incoming bank movement'
+                    USING ERRCODE = '23514';
+            END IF;
+
             SELECT * INTO v_event
               FROM bank_reconciliation_events
              WHERE organization_id = NEW.organization_id
@@ -166,16 +186,6 @@ def upgrade() -> None:
             IF NOT FOUND OR v_latest_event.id <> v_event.id
                OR v_latest_event.event_type <> 'CONFIRMED' THEN
                 RAISE EXCEPTION 'Ledger link requires the latest active reconciliation confirmation'
-                    USING ERRCODE = '23514';
-            END IF;
-
-            SELECT * INTO v_transaction
-              FROM bank_transactions
-             WHERE organization_id = NEW.organization_id
-               AND id = v_event.bank_transaction_id
-             FOR UPDATE;
-            IF NOT FOUND OR v_transaction.amount <= 0 THEN
-                RAISE EXCEPTION 'Ledger link requires an incoming bank movement'
                     USING ERRCODE = '23514';
             END IF;
 
