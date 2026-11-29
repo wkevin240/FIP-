@@ -692,7 +692,13 @@ class CustomerReceiptReconciliationService:
             else_="INTEGRITY_CONFLICT",
         )
 
-        return latest_event, latest_link, latest_event_id, latest_link_id, reconciliation_status
+        return (
+            latest_event,
+            latest_link,
+            latest_event_id,
+            latest_link_id,
+            reconciliation_status,
+        )
 
     async def reconciliation_worklist(
         self,
@@ -756,9 +762,13 @@ class CustomerReceiptReconciliationService:
                 end_date=end_date,
             )
 
-        latest_event, latest_link, latest_event_id, latest_link_id, reconciliation_status = (
-            self._reconciliation_status_components(organization_id)
-        )
+        (
+            latest_event,
+            latest_link,
+            latest_event_id,
+            latest_link_id,
+            reconciliation_status,
+        ) = self._reconciliation_status_components(organization_id)
         statement = (
             select(
                 BankTransaction,
@@ -882,7 +892,7 @@ class CustomerReceiptReconciliationService:
             "next_cursor": next_cursor,
             "items": items,
         }
-async def reconciliation_summary(
+    async def reconciliation_summary(
         self,
         organization_id: str,
         treasury_bank_account_id: str,
