@@ -80,9 +80,12 @@ class BankStatementImportService:
                 raise ValueError("amount must be finite")
             normalized = amount.quantize(Decimal("0.01"))
         except (ArithmeticError, InvalidOperation, ValueError) as exc:
-            raise ValueError(
-                f"CSV line {line_number} contains an invalid {field_name}"
-            ) from exc
+            message = (
+                f"CSV line {line_number} contains an invalid date or amount"
+                if field_name == "amount"
+                else f"CSV line {line_number} contains an invalid {field_name}"
+            )
+            raise ValueError(message) from exc
 
         if normalized != amount or abs(normalized) > cls.MAX_AMOUNT:
             raise ValueError(
@@ -129,7 +132,7 @@ class BankStatementImportService:
             transaction_date = date.fromisoformat(transaction_date_text)
             value_date = date.fromisoformat(value_date_text) if value_date_text else None
         except ValueError as exc:
-            raise ValueError(f"CSV line {line_number} contains an invalid date") from exc
+            raise ValueError(f"CSV line {line_number} contains an invalid date or amount") from exc
 
         amount = cls._parse_money(amount_text, line_number, "amount", allow_zero=False)
         row: dict[str, object] = {
@@ -152,7 +155,7 @@ class BankStatementImportService:
         return row
 
     @classmethod
-    def _parse_rows(
+    def _parse_statement(
         cls,
         content: bytes,
     ) -> tuple[list[dict[str, object]], str, Decimal | None, Decimal | None]:
@@ -199,7 +202,7 @@ class BankStatementImportService:
             return rows, "CSV_V1", None, None
 
         if tuple(headers) != CSV_V2_HEADERS:
-            raise ValueError("CSV header must match the exact CSV_V1 or CSV_V2 contract")
+            raise ValueError("CSV header must be exactly the CSV_V1 or CSV_V2 contract")
 
         rows = []
         seen_external_ids = set()
@@ -270,6 +273,12 @@ class BankStatementImportService:
             raise ValueError("CSV_V2 must contain at least one transaction")
         return rows, "CSV_V2", opening_balance, closing_balance
 
+    @classmethod
+    def _parse_rows(cls, content: bytes) -> list[dict[str, object]]:
+        """Backward-compatible row-only parser used by existing parser callers."""
+        rows, _, _, _ = cls._parse_statement(content)
+        return rows
+
     @staticmethod
     def _ensure_same_request(
         existing: BankStatementImport,
@@ -338,7 +347,7 @@ class BankStatementImportService:
             return await self._serialize_import(organization_id, existing)
 
         try:
-            rows, format_version, opening_balance, closing_balance = self._parse_rows(content)
+            rows, format_version, opening_balance, closing_balance = self._parse_statement(content)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
