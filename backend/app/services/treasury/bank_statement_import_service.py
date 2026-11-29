@@ -15,7 +15,7 @@ from app.models.treasury.bank_transaction import BankTransaction
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.treasury.bank_statement_import_repository import BankStatementImportRepository
 
-CSV_HEADERS = (
+CSV_V1_HEADERS = (
     "external_id",
     "transaction_date",
     "value_date",
@@ -24,9 +24,20 @@ CSV_HEADERS = (
     "reference",
 )
 
+CSV_V2_HEADERS = (
+    "record_type",
+    "external_id",
+    "transaction_date",
+    "value_date",
+    "amount",
+    "running_balance",
+    "description",
+    "reference",
+)
+
 
 class BankStatementImportService:
-    """Imports strict CSV_V1 bank statements without creating accounting entries."""
+    """Imports immutable bank statements and verifies CSV_V2 balance continuity."""
 
     MAX_CONTENT_BYTES = 5 * 1024 * 1024
     MAX_ROWS = 10_000
@@ -47,11 +58,104 @@ class BankStatementImportService:
             "description": row["description"],
             "reference": row["reference"],
         }
+        # Preserve the historical CSV_V1 hash contract. CSV_V2 hashes the
+        # bank-provided running balance so changed evidence is not a duplicate.
+        if row.get("running_balance") is not None:
+            canonical["running_balance"] = format(row["running_balance"], ".2f")
         encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     @classmethod
-    def _parse_rows(cls, content: bytes) -> list[dict[str, object]]:
+    def _parse_money(
+        cls,
+        raw_value: str,
+        line_number: int,
+        field_name: str,
+        *,
+        allow_zero: bool,
+    ) -> Decimal:
+        try:
+            amount = Decimal(raw_value.strip())
+            if not amount.is_finite():
+                raise ValueError("amount must be finite")
+            normalized = amount.quantize(Decimal("0.01"))
+        except (ArithmeticError, InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                f"CSV line {line_number} contains an invalid {field_name}"
+            ) from exc
+
+        if normalized != amount or abs(normalized) > cls.MAX_AMOUNT:
+            raise ValueError(
+                f"CSV line {line_number} {field_name} must fit NUMERIC(20,2) without rounding"
+            )
+        if not allow_zero and normalized == 0:
+            raise ValueError(f"CSV line {line_number} {field_name} must be non-zero")
+        return normalized
+
+    @classmethod
+    def _parse_transaction_fields(
+        cls,
+        fields: list[str],
+        line_number: int,
+        *,
+        offset: int,
+        has_running_balance: bool,
+    ) -> dict[str, object]:
+        external_id = fields[offset].strip()
+        transaction_date_text = fields[offset + 1].strip()
+        value_date_text = fields[offset + 2].strip()
+        amount_text = fields[offset + 3].strip()
+        if has_running_balance:
+            running_balance_text = fields[offset + 4].strip()
+            description = fields[offset + 5].strip()
+            reference = fields[offset + 6].strip() or None
+        else:
+            description = fields[offset + 4].strip()
+            reference = fields[offset + 5].strip() or None
+
+        if not external_id or not description:
+            raise ValueError(f"CSV line {line_number} requires external_id and description")
+        if len(external_id) > 100 or len(description) > 500:
+            raise ValueError(f"CSV line {line_number} exceeds field length limits")
+        if reference is not None and len(reference) > 100:
+            raise ValueError(f"CSV line {line_number} reference exceeds 100 characters")
+        if any(
+            ord(char) < 32 and char not in "\t"
+            for char in external_id + description + (reference or "")
+        ):
+            raise ValueError(f"CSV line {line_number} contains control characters")
+
+        try:
+            transaction_date = date.fromisoformat(transaction_date_text)
+            value_date = date.fromisoformat(value_date_text) if value_date_text else None
+        except ValueError as exc:
+            raise ValueError(f"CSV line {line_number} contains an invalid date") from exc
+
+        amount = cls._parse_money(amount_text, line_number, "amount", allow_zero=False)
+        row: dict[str, object] = {
+            "external_id": external_id,
+            "transaction_date": transaction_date,
+            "value_date": value_date,
+            "amount": amount,
+            "description": description,
+            "reference": reference,
+            "line_number": line_number,
+        }
+        if has_running_balance:
+            row["running_balance"] = cls._parse_money(
+                running_balance_text,
+                line_number,
+                "running_balance",
+                allow_zero=True,
+            )
+        row["row_hash"] = cls._row_hash(row)
+        return row
+
+    @classmethod
+    def _parse_rows(
+        cls,
+        content: bytes,
+    ) -> tuple[list[dict[str, object]], str, Decimal | None, Decimal | None]:
         if not content:
             raise ValueError("Bank statement file must not be empty")
         if len(content) > cls.MAX_CONTENT_BYTES:
@@ -68,76 +172,103 @@ class BankStatementImportService:
             raise ValueError("Bank statement CSV is missing its header") from exc
         except csv.Error as exc:
             raise ValueError("Bank statement CSV is malformed") from exc
-        if tuple(headers) != CSV_HEADERS:
-            raise ValueError(
-                "CSV header must be exactly external_id,transaction_date,value_date,amount,description,reference"
-            )
 
-        rows: list[dict[str, object]] = []
-        seen_external_ids: set[str] = set()
+        if tuple(headers) == CSV_V1_HEADERS:
+            rows: list[dict[str, object]] = []
+            seen_external_ids: set[str] = set()
+            try:
+                for fields in reader:
+                    line_number = reader.line_num
+                    if len(rows) >= cls.MAX_ROWS:
+                        raise ValueError("Bank statement exceeds the 10000 row limit")
+                    if len(fields) != len(CSV_V1_HEADERS):
+                        raise ValueError(f"CSV line {line_number} has an invalid column count")
+                    row = cls._parse_transaction_fields(
+                        fields, line_number, offset=0, has_running_balance=False
+                    )
+                    external_id = str(row["external_id"])
+                    if external_id in seen_external_ids:
+                        raise ValueError(f"CSV contains duplicate external_id {external_id}")
+                    rows.append(row)
+                    seen_external_ids.add(external_id)
+            except csv.Error as exc:
+                raise ValueError("Bank statement CSV is malformed") from exc
+
+            if not rows:
+                raise ValueError("Bank statement CSV must contain at least one transaction")
+            return rows, "CSV_V1", None, None
+
+        if tuple(headers) != CSV_V2_HEADERS:
+            raise ValueError("CSV header must match the exact CSV_V1 or CSV_V2 contract")
+
+        rows = []
+        seen_external_ids = set()
+        opening_balance: Decimal | None = None
+        closing_balance: Decimal | None = None
+        expected_balance: Decimal | None = None
         try:
-            for line_number, fields in enumerate(reader, start=2):
-                if len(rows) >= cls.MAX_ROWS:
-                    raise ValueError("Bank statement exceeds the 10000 row limit")
-                if len(fields) != len(CSV_HEADERS):
+            for fields in reader:
+                line_number = reader.line_num
+                if len(fields) != len(CSV_V2_HEADERS):
                     raise ValueError(f"CSV line {line_number} has an invalid column count")
+                record_type = fields[0].strip()
 
-                external_id = fields[0].strip()
-                transaction_date_text = fields[1].strip()
-                value_date_text = fields[2].strip()
-                amount_text = fields[3].strip()
-                description = fields[4].strip()
-                reference = fields[5].strip() or None
-
-                if not external_id or not description:
-                    raise ValueError(
-                        f"CSV line {line_number} requires external_id and description"
+                if record_type == "OPENING_BALANCE":
+                    if opening_balance is not None or rows or closing_balance is not None:
+                        raise ValueError("CSV_V2 must contain one opening balance as its first record")
+                    if any(value.strip() for index, value in enumerate(fields) if index not in {0, 4}):
+                        raise ValueError(f"CSV line {line_number} has unexpected opening-balance fields")
+                    opening_balance = cls._parse_money(
+                        fields[4], line_number, "opening_balance", allow_zero=True
                     )
-                if external_id in seen_external_ids:
-                    raise ValueError(f"CSV contains duplicate external_id {external_id}")
-                if len(external_id) > 100 or len(description) > 500:
-                    raise ValueError(f"CSV line {line_number} exceeds field length limits")
-                if reference is not None and len(reference) > 100:
-                    raise ValueError(f"CSV line {line_number} reference exceeds 100 characters")
-                if any(ord(char) < 32 and char not in "\t" for char in external_id + description + (reference or "")):
-                    raise ValueError(f"CSV line {line_number} contains control characters")
+                    expected_balance = opening_balance
+                    continue
 
-                try:
-                    transaction_date = date.fromisoformat(transaction_date_text)
-                    value_date = date.fromisoformat(value_date_text) if value_date_text else None
-                    amount = Decimal(amount_text)
-                    if not amount.is_finite():
-                        raise ValueError("amount must be finite")
-                    normalized_amount = amount.quantize(Decimal("0.01"))
-                except (ArithmeticError, InvalidOperation, ValueError) as exc:
-                    raise ValueError(
-                        f"CSV line {line_number} contains an invalid date or amount"
-                    ) from exc
-
-                if amount == 0:
-                    raise ValueError(f"CSV line {line_number} amount must be non-zero")
-                if normalized_amount != amount or abs(normalized_amount) > cls.MAX_AMOUNT:
-                    raise ValueError(
-                        f"CSV line {line_number} amount must fit NUMERIC(20,2) without rounding"
+                if record_type == "TRANSACTION":
+                    if opening_balance is None or closing_balance is not None:
+                        raise ValueError("CSV_V2 transactions must appear between opening and closing balances")
+                    if len(rows) >= cls.MAX_ROWS:
+                        raise ValueError("Bank statement exceeds the 10000 row limit")
+                    row = cls._parse_transaction_fields(
+                        fields, line_number, offset=1, has_running_balance=True
                     )
+                    external_id = str(row["external_id"])
+                    if external_id in seen_external_ids:
+                        raise ValueError(f"CSV contains duplicate external_id {external_id}")
+                    expected_balance = expected_balance + row["amount"]
+                    if row["running_balance"] != expected_balance:
+                        raise ValueError(
+                            f"CSV line {line_number} running_balance does not equal the prior balance plus amount"
+                        )
+                    rows.append(row)
+                    seen_external_ids.add(external_id)
+                    continue
 
-                row: dict[str, object] = {
-                    "external_id": external_id,
-                    "transaction_date": transaction_date,
-                    "value_date": value_date,
-                    "amount": normalized_amount,
-                    "description": description,
-                    "reference": reference,
-                }
-                row["row_hash"] = cls._row_hash(row)
-                rows.append(row)
-                seen_external_ids.add(external_id)
+                if record_type == "CLOSING_BALANCE":
+                    if opening_balance is None or closing_balance is not None:
+                        raise ValueError("CSV_V2 must contain one closing balance after its transactions")
+                    if any(value.strip() for index, value in enumerate(fields) if index not in {0, 4}):
+                        raise ValueError(f"CSV line {line_number} has unexpected closing-balance fields")
+                    closing_balance = cls._parse_money(
+                        fields[4], line_number, "closing_balance", allow_zero=True
+                    )
+                    if closing_balance != expected_balance:
+                        raise ValueError(
+                            f"CSV line {line_number} closing_balance does not match the final running balance"
+                        )
+                    continue
+
+                raise ValueError(f"CSV line {line_number} has an unsupported record_type")
         except csv.Error as exc:
             raise ValueError("Bank statement CSV is malformed") from exc
 
+        if opening_balance is None:
+            raise ValueError("CSV_V2 is missing its opening-balance record")
+        if closing_balance is None:
+            raise ValueError("CSV_V2 is missing its closing-balance record")
         if not rows:
-            raise ValueError("Bank statement CSV must contain at least one transaction")
-        return rows
+            raise ValueError("CSV_V2 must contain at least one transaction")
+        return rows, "CSV_V2", opening_balance, closing_balance
 
     @staticmethod
     def _ensure_same_request(
@@ -171,6 +302,8 @@ class BankStatementImportService:
             "source_available": statement_import.source_size_bytes is not None,
             "source_size_bytes": statement_import.source_size_bytes,
             "format_version": statement_import.format_version,
+            "opening_balance": statement_import.opening_balance,
+            "closing_balance": statement_import.closing_balance,
             "row_count": statement_import.row_count,
             "imported_count": statement_import.imported_count,
             "duplicate_count": statement_import.duplicate_count,
@@ -205,7 +338,7 @@ class BankStatementImportService:
             return await self._serialize_import(organization_id, existing)
 
         try:
-            rows = self._parse_rows(content)
+            rows, format_version, opening_balance, closing_balance = self._parse_rows(content)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -262,7 +395,9 @@ class BankStatementImportService:
                 source_filename=filename,
                 source_content=content,
                 source_size_bytes=len(content),
-                format_version="CSV_V1",
+                format_version=format_version,
+                opening_balance=opening_balance,
+                closing_balance=closing_balance,
                 row_count=len(rows),
                 imported_count=len(rows) - duplicate_count,
                 duplicate_count=duplicate_count,
@@ -283,6 +418,7 @@ class BankStatementImportService:
                         transaction_date=row["transaction_date"],
                         value_date=row["value_date"],
                         amount=row["amount"],
+                        running_balance=row.get("running_balance"),
                         description=row["description"],
                         reference=row["reference"],
                         external_id=external_id,
@@ -300,7 +436,7 @@ class BankStatementImportService:
                 BankStatementImportLine(
                     organization_id=organization_id,
                     statement_import_id=statement_import.id,
-                    line_number=index + 2,
+                    line_number=int(row["line_number"]),
                     external_id=str(row["external_id"]),
                     bank_transaction_id=transaction.id,
                     row_hash=str(row["row_hash"]),
@@ -324,7 +460,9 @@ class BankStatementImportService:
                     "treasury_bank_account_id": bank_account_id,
                     "content_hash": content_hash,
                     "source_filename": filename,
-                    "format_version": "CSV_V1",
+                    "format_version": format_version,
+                    "opening_balance": str(opening_balance) if opening_balance is not None else None,
+                    "closing_balance": str(closing_balance) if closing_balance is not None else None,
                     "row_count": len(rows),
                     "imported_count": len(rows) - duplicate_count,
                     "duplicate_count": duplicate_count,

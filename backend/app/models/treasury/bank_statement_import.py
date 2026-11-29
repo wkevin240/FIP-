@@ -6,6 +6,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    Numeric,
     String,
     UniqueConstraint,
 )
@@ -46,6 +47,20 @@ class BankStatementImport(Base):
             name="ck_bank_statement_imports_completed_only",
         ),
         CheckConstraint(
+            "format_version IN ('CSV_V1', 'CSV_V2')",
+            name="ck_bank_statement_imports_format_version",
+        ),
+        CheckConstraint(
+            "(format_version = 'CSV_V1' AND opening_balance IS NULL AND closing_balance IS NULL) "
+            "OR (format_version = 'CSV_V2' AND opening_balance IS NOT NULL AND closing_balance IS NOT NULL)",
+            name="ck_bank_statement_imports_balance_contract",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "(opening_balance IS NULL OR opening_balance <> 'NaN'::numeric) "
+            "AND (closing_balance IS NULL OR closing_balance <> 'NaN'::numeric)",
+            name="ck_bank_statement_imports_balances_finite",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
             "content_hash ~ '^[0-9a-f]{64}$'",
             name="ck_bank_statement_imports_content_hash_sha256",
         ).ddl_if(dialect="postgresql"),
@@ -80,6 +95,8 @@ class BankStatementImport(Base):
     source_content = deferred(Column(LargeBinary, nullable=True))
     source_size_bytes = Column(Integer, nullable=True)
     format_version = Column(String(32), nullable=False, default="CSV_V1")
+    opening_balance = Column(Numeric(20, 2), nullable=True)
+    closing_balance = Column(Numeric(20, 2), nullable=True)
     row_count = Column(Integer, nullable=False)
     imported_count = Column(Integer, nullable=False)
     duplicate_count = Column(Integer, nullable=False)
