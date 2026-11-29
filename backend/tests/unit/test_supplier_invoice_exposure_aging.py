@@ -15,8 +15,6 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
     invoices = [
         SimpleNamespace(
             id="invoice-1",
-            id="invoice-2",
-            id="invoice-3",
             supplier_id="supplier-1",
             supplier=supplier,
             currency_code="XAF",
@@ -25,6 +23,7 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
             status=SupplierInvoiceStatus.APPROVED,
         ),
         SimpleNamespace(
+            id="invoice-2",
             supplier_id="supplier-1",
             supplier=supplier,
             currency_code="XAF",
@@ -33,6 +32,7 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
             status=SupplierInvoiceStatus.APPROVED,
         ),
         SimpleNamespace(
+            id="invoice-3",
             supplier_id="supplier-1",
             supplier=supplier,
             currency_code="USD",
