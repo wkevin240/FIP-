@@ -32,3 +32,9 @@ Amounts are stored as exact PostgreSQL `NUMERIC(20,2)` values. Currency is carri
 - managers can read, approve and cancel;
 - auditors can read only;
 - unknown roles fail closed through the existing permission service.
+
+## Currency-code contract
+
+The API trims and uppercases currency codes before applying the exact three-character validation. Only three ASCII letters are accepted; the field is a currency identifier, not an exchange-rate or tax rule.
+
+The PostgreSQL migration enforces the same canonical format with a PostgreSQL regular-expression check. The ORM metadata emits that dialect-specific check only for PostgreSQL, so SQLite-backed unit-test schema creation does not receive PostgreSQL's `~` operator. PostgreSQL remains the authoritative persistence boundary for this constraint.
