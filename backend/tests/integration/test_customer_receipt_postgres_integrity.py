@@ -108,6 +108,7 @@ async def insert_reversal(
     amount: str,
     reason: str = "Correction of an erroneous allocation",
     organization_id: str | None = None,
+    reversed_by: str | None = None,
 ) -> None:
     await connection.execute(
         """
@@ -127,7 +128,7 @@ async def insert_reversal(
         f"receipt-customer-{suffix}",
         amount,
         reason,
-        f"receipt-user-{suffix}",
+        reversed_by or f"receipt-issuer-{suffix}",
     )
 
 
@@ -493,6 +494,18 @@ async def test_database_reversal_releases_balances_and_preserves_append_only_his
                 allocation_id="receipt-allocation-to-reverse",
                 amount="60.00",
             )
+            with pytest.raises(asyncpg.PostgresError) as same_actor_error:
+                async with connection.transaction():
+                    await insert_reversal(
+                        connection,
+                        suffix="reversal",
+                        reversal_id="receipt-allocation-reversal-same-actor",
+                        allocation_id="receipt-allocation-to-reverse",
+                        amount="60.00",
+                        reversed_by="receipt-user-reversal",
+                    )
+            assert same_actor_error.value.sqlstate == "23514"
+
             await insert_reversal(
                 connection,
                 suffix="reversal",
