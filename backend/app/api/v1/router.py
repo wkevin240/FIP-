@@ -15,6 +15,7 @@ from app.api.v1.invoicing.customer_invoices import router as customer_invoices_r
 from app.api.v1.invoicing.customer_receipts import router as customer_receipts_router
 from app.api.v1.treasury.bank_accounts import router as treasury_bank_accounts_router
 from app.api.v1.treasury.bank_statement_imports import router as bank_statement_imports_router
+from app.api.v1.treasury.customer_receipt_matching import router as customer_receipt_matching_router
 
 api_router = APIRouter()
 api_router.include_router(accounts_router, prefix="/accounting/accounts", tags=["Accounting - Accounts"])
@@ -39,4 +40,9 @@ api_router.include_router(
     bank_statement_imports_router,
     prefix="/treasury/bank-statements",
     tags=["Treasury - Bank Statements"],
+)
+api_router.include_router(
+    customer_receipt_matching_router,
+    prefix="/treasury/bank-statements",
+    tags=["Treasury - Customer Receipt Matching"],
 )
