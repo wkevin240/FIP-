@@ -57,5 +57,13 @@ class CustomerReceiptAllocationReversal(Base):
     customer_id = Column(String, nullable=False)
     amount = Column(Numeric(20, 2), nullable=False)
     reason = Column(String(500), nullable=False)
-    reversed_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    reversed_by = Column(
+        String,
+        ForeignKey(
+            "users.id",
+            ondelete="RESTRICT",
+            name="fk_customer_receipt_allocation_reversals_reversed_by",
+        ),
+        nullable=False,
+    )
     reversed_at = Column(DateTime(timezone=True), nullable=False)
