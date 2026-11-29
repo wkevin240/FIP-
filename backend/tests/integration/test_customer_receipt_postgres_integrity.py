@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
@@ -15,6 +16,16 @@ async def connect_postgres() -> asyncpg.Connection | None:
         password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
         database=os.getenv("POSTGRES_DB", "fip_db"),
     )
+
+
+@asynccontextmanager
+async def rollback_transaction(connection: asyncpg.Connection):
+    transaction = connection.transaction()
+    await transaction.start()
+    try:
+        yield
+    finally:
+        await transaction.rollback()
 
 
 async def insert_fixture(connection: asyncpg.Connection, suffix: str) -> None:
@@ -184,7 +195,7 @@ async def test_database_rejects_receipt_and_invoice_overallocation():
     if connection is None:
         pytest.skip("PostgreSQL integration environment is not configured")
     try:
-        async with connection.transaction():
+        async with rollback_transaction(connection):
             await insert_fixture(connection, "limits")
 
             await insert_allocation(
@@ -242,7 +253,7 @@ async def test_database_rejects_cross_customer_allocation_and_immutable_mutation
     if connection is None:
         pytest.skip("PostgreSQL integration environment is not configured")
     try:
-        async with connection.transaction():
+        async with rollback_transaction(connection):
             await insert_fixture(connection, "immutability")
             await insert_allocation(
                 connection,
@@ -350,7 +361,7 @@ async def test_database_rejects_draft_invoice_currency_mismatch_and_mutation_dur
     if connection is None:
         pytest.skip("PostgreSQL integration environment is not configured")
     try:
-        async with connection.transaction():
+        async with rollback_transaction(connection):
             await insert_fixture(connection, "state-guards")
             await connection.execute(
                 """
