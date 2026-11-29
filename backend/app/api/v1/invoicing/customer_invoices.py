@@ -7,7 +7,13 @@ from app.api.dependencies import CurrentTenant, require_permission
 from app.core.validation import validate_pagination
 from app.db.session import get_db
 from app.models.customer_invoice import CustomerInvoiceStatus
-from app.schemas.invoicing.customer_invoice import CustomerInvoiceCreate, CustomerInvoiceResponse, CustomerInvoiceUpdate
+from app.schemas.accounting.journal_entry import JournalEntryResponse
+from app.schemas.invoicing.customer_invoice import (
+    CustomerInvoiceAccountingEntryCreate,
+    CustomerInvoiceCreate,
+    CustomerInvoiceResponse,
+    CustomerInvoiceUpdate,
+)
 from app.services.invoicing.customer_invoice_service import CustomerInvoiceService
 
 router = APIRouter()
@@ -64,6 +70,25 @@ async def update_customer_invoice(
     service: CustomerInvoiceService = Depends(get_customer_invoice_service),
 ):
     return await service.update(tenant.organization_id, invoice_id, tenant.user_id, invoice_in)
+
+
+@router.post(
+    "/{invoice_id}/accounting-entry",
+    response_model=JournalEntryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_customer_invoice_accounting_entry(
+    invoice_id: str,
+    mapping: CustomerInvoiceAccountingEntryCreate,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:create")),
+    service: CustomerInvoiceService = Depends(get_customer_invoice_service),
+):
+    return await service.create_accounting_entry(
+        tenant.organization_id,
+        tenant.user_id,
+        invoice_id,
+        mapping,
+    )
 
 
 @router.post("/{invoice_id}/issue", response_model=CustomerInvoiceResponse)
