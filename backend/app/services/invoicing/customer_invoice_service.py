@@ -49,16 +49,16 @@ class CustomerInvoiceService:
         if invoice.status != CustomerInvoiceStatus.ISSUED:
             allocated = Decimal("0.00")
             outstanding = None
-            settlement_status = "NOT_ISSUED"
+            allocation_status = "NOT_ISSUED"
         else:
             allocated = Decimal(allocated_amount)
             outstanding = total - allocated
             if allocated == 0:
-                settlement_status = "UNPAID"
+                allocation_status = "UNALLOCATED"
             elif outstanding == 0:
-                settlement_status = "PAID"
+                allocation_status = "FULLY_ALLOCATED"
             else:
-                settlement_status = "PARTIALLY_PAID"
+                allocation_status = "PARTIALLY_ALLOCATED"
         return {
             "id": invoice.id,
             "organization_id": invoice.organization_id,
@@ -79,7 +79,7 @@ class CustomerInvoiceService:
             "updated_at": invoice.updated_at,
             "allocated_amount": allocated,
             "outstanding_amount": outstanding,
-            "settlement_status": settlement_status,
+            "allocation_status": allocation_status,
         }
 
     async def get(self, organization_id: str, invoice_id: str) -> CustomerInvoice:

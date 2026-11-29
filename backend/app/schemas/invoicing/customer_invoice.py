@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.models.customer_invoice import CustomerInvoiceStatus
 
-InvoiceSettlementStatus = Literal["NOT_ISSUED", "UNPAID", "PARTIALLY_PAID", "PAID"]
+InvoiceAllocationStatus = Literal["NOT_ISSUED", "UNALLOCATED", "PARTIALLY_ALLOCATED", "FULLY_ALLOCATED"]
 
 
 class CustomerInvoiceCreate(BaseModel):
@@ -118,6 +118,6 @@ class CustomerInvoiceResponse(BaseModel):
     updated_at: datetime
     allocated_amount: Decimal = Decimal("0.00")
     outstanding_amount: Decimal | None = None
-    settlement_status: InvoiceSettlementStatus = "NOT_ISSUED"
+    allocation_status: InvoiceAllocationStatus = "NOT_ISSUED"
 
     model_config = ConfigDict(from_attributes=True)

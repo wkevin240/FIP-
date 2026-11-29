@@ -122,7 +122,7 @@ async def test_invoice_balance_is_not_reported_before_issue():
     result = CustomerInvoiceService._balance_payload(invoice, Decimal("0.00"))
     assert result["allocated_amount"] == Decimal("0.00")
     assert result["outstanding_amount"] is None
-    assert result["settlement_status"] == "NOT_ISSUED"
+    assert result["allocation_status"] == "NOT_ISSUED"
 
 
 @pytest.mark.asyncio
@@ -131,7 +131,7 @@ async def test_invoice_balance_reports_partial_settlement():
     result = CustomerInvoiceService._balance_payload(invoice, Decimal("30.00"))
     assert result["allocated_amount"] == Decimal("30.00")
     assert result["outstanding_amount"] == Decimal("89.25")
-    assert result["settlement_status"] == "PARTIALLY_PAID"
+    assert result["allocation_status"] == "PARTIALLY_ALLOCATED"
 
 
 @pytest.mark.asyncio
@@ -140,7 +140,7 @@ async def test_invoice_balance_reports_paid_when_fully_allocated():
     result = CustomerInvoiceService._balance_payload(invoice, Decimal("119.25"))
     assert result["allocated_amount"] == Decimal("119.25")
     assert result["outstanding_amount"] == Decimal("0.00")
-    assert result["settlement_status"] == "PAID"
+    assert result["allocation_status"] == "FULLY_ALLOCATED"
 
 
 @pytest.mark.asyncio
@@ -151,7 +151,7 @@ async def test_get_with_balance_is_tenant_scoped_and_reads_allocations():
     result = await service.get_with_balance("org-1", "invoice-1")
 
     assert result["outstanding_amount"] == Decimal("89.25")
-    assert result["settlement_status"] == "PARTIALLY_PAID"
+    assert result["allocation_status"] == "PARTIALLY_ALLOCATED"
     service.repository.get.assert_awaited_once_with("org-1", "invoice-1")
     service.repository.sum_allocated_for_invoice.assert_awaited_once_with("org-1", "invoice-1")
 
@@ -171,7 +171,7 @@ async def test_list_with_balance_uses_tenant_and_invoice_filters():
         due_before=date(2026, 11, 30),
     )
 
-    assert result[0]["settlement_status"] == "PAID"
+    assert result[0]["settlement_status"] == "FULLY_ALLOCATED"
     assert result[0]["outstanding_amount"] == Decimal("0.00")
     service.repository.list_with_allocated.assert_awaited_once_with(
         "org-1",
