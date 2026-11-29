@@ -560,6 +560,7 @@ class CustomerReceiptReconciliationService:
         transaction_date: date,
         transaction_id: str,
         *,
+        organization_id: str,
         treasury_bank_account_id: str,
         status_filter: str | None,
         start_date: date | None,
@@ -567,6 +568,7 @@ class CustomerReceiptReconciliationService:
     ) -> str:
         payload = {
             "v": 1,
+            "organization": organization_id,
             "account": treasury_bank_account_id,
             "status": status_filter,
             "from": start_date.isoformat() if start_date else None,
@@ -585,6 +587,7 @@ class CustomerReceiptReconciliationService:
     def _decode_worklist_cursor(
         cursor: str,
         *,
+        organization_id: str,
         treasury_bank_account_id: str,
         status_filter: str | None,
         start_date: date | None,
@@ -598,6 +601,7 @@ class CustomerReceiptReconciliationService:
             payload = json.loads(raw.decode("utf-8"))
             expected = {
                 "v": 1,
+                "organization": organization_id,
                 "account": treasury_bank_account_id,
                 "status": status_filter,
                 "from": start_date.isoformat() if start_date else None,
@@ -679,6 +683,7 @@ class CustomerReceiptReconciliationService:
         if cursor is not None:
             cursor_position = self._decode_worklist_cursor(
                 cursor,
+                organization_id=organization_id,
                 treasury_bank_account_id=treasury_bank_account_id,
                 status_filter=status_filter,
                 start_date=start_date,
@@ -846,6 +851,7 @@ class CustomerReceiptReconciliationService:
             next_cursor = self._encode_worklist_cursor(
                 last_transaction.transaction_date,
                 last_transaction.id,
+                organization_id=organization_id,
                 treasury_bank_account_id=treasury_bank_account_id,
                 status_filter=status_filter,
                 start_date=start_date,
