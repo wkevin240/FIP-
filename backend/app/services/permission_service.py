@@ -21,6 +21,7 @@ class PermissionService:
             "customer_receipt:create", "customer_receipt:read", "customer_receipt:allocate", "customer_receipt:reverse_allocation",
             "treasury_receipt_matching:read",
             "treasury_receipt_matching:propose",
+            "treasury_receipt_matching:link_ledger",
             "treasury_bank_account:create", "treasury_bank_account:read",
             "bank_statement:import", "bank_statement:read",
         }),
