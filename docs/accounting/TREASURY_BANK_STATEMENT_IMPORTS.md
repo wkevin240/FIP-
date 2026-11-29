@@ -111,3 +111,24 @@ Le détail d'un lot expose format_version, opening_balance et closing_balance. L
 ## Prochaine étape fonctionnelle
 
 La prochaine tranche pourra proposer des candidats de rapprochement entre les mouvements bancaires importés et les reçus clients. Elle devra rester explicable et non automatique tant qu'un utilisateur n'a pas confirmé la correspondance.
+
+## Prévisualiser les reçus clients candidats
+
+L'endpoint en lecture seule suivant expose les reçus clients qui pourraient correspondre à un mouvement bancaire :
+
+`GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions/{transaction_id}/customer-receipt-candidates?limit=20`
+
+Permission : `treasury_receipt_matching:read`. L'accès est accordé aux rôles Accountant, Manager et Auditor ; Owner et Admin conservent leurs permissions globales.
+
+La recherche est volontairement conservatrice et explicable :
+
+- seuls les mouvements bancaires positifs (crédits) sont éligibles ;
+- un reçu peut être proposé si son montant et sa date de réception correspondent exactement au montant et à la date d'opération du mouvement, dans la devise du compte bancaire ;
+- un reçu peut aussi être signalé lorsque son numéro correspond exactement à la référence bancaire ou à l'identifiant externe, même si le montant, la date ou la devise diffère ; ces écarts sont alors explicitement exposés ;
+- les références ne sont pas recherchées dans le libellé libre ;
+- aucune tolérance de date, conversion de devise, égalité partielle ou rapprochement approximatif n'est supposé ;
+- les candidats multiples, les mouvements concurrents de même montant/date et les listes tronquées sont signalés comme ambigus.
+
+Les statuts `NOT_APPLICABLE`, `NO_CANDIDATE`, `CANDIDATE_FOUND`, `AMBIGUOUS` et `REFERENCE_CONFLICT` décrivent uniquement le résultat de la recherche. Même un candidat unique n'est pas une confirmation bancaire. L'endpoint ne crée aucune association, n'alloue aucun reçu, ne modifie aucun mouvement, ne poste aucune écriture et ne produit aucun événement d'audit de mutation. Une décision humaine et un workflow persistant de rapprochement restent nécessaires.
+
+La réponse expose également le lot source, son format et son hash SHA-256. `source_available` indique si les octets originaux sont conservés ; un hash ou un CSV fourni par un opérateur ne constitue pas, à lui seul, une confirmation indépendante de la banque.
