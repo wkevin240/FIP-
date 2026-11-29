@@ -131,7 +131,9 @@ class CustomerReceiptBankMatchingService:
                     amount=receipt_amount,
                     currency_code=receipt.currency_code,
                     amount_difference=receipt_amount - bank_amount,
-                    date_difference_days=(receipt.receipt_date - transaction.transaction_date).days,
+                    date_difference_days=(
+                        receipt.receipt_date - transaction.transaction_date
+                    ).days,
                     reference_match=reference_match,
                     amount_match=amount_match,
                     date_match=date_match,
