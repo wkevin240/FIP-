@@ -3,10 +3,11 @@ import binascii
 import hashlib
 import json
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from uuid import uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, case, desc, or_, select
+from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -629,6 +630,76 @@ class CustomerReceiptReconciliationService:
                 detail="Invalid or incompatible reconciliation worklist cursor",
             ) from exc
 
+    def _reconciliation_status_components(self, organization_id: str):
+        latest_event = aliased(BankReconciliationEvent)
+        latest_link = aliased(BankReconciliationLedgerLink)
+        latest_event_id = (
+            select(BankReconciliationEvent.id)
+            .where(
+                BankReconciliationEvent.organization_id == organization_id,
+                BankReconciliationEvent.bank_transaction_id == BankTransaction.id,
+            )
+            .order_by(desc(BankReconciliationEvent.event_sequence))
+            .limit(1)
+            .correlate(BankTransaction)
+            .scalar_subquery()
+        )
+        confirmation_event_id = case(
+            (latest_event.event_type == "CONFIRMED", latest_event.id),
+            (latest_event.event_type == "REVERSED", latest_event.previous_event_id),
+            else_=None,
+        )
+        latest_link_id = (
+            select(BankReconciliationLedgerLink.id)
+            .where(
+                BankReconciliationLedgerLink.organization_id == organization_id,
+                BankReconciliationLedgerLink.reconciliation_event_id
+                == confirmation_event_id,
+            )
+            .order_by(desc(BankReconciliationLedgerLink.link_sequence))
+            .limit(1)
+            .correlate(latest_event)
+            .scalar_subquery()
+        )
+        reconciliation_status = case(
+            (
+                BankTransaction.amount <= 0,
+                case(
+                    (latest_event.id.is_(None), "NOT_APPLICABLE"),
+                    else_="INTEGRITY_CONFLICT",
+                ),
+            ),
+            (latest_event.id.is_(None), "UNMATCHED"),
+            (latest_event.event_type == "PROPOSED", "PROPOSAL_PENDING"),
+            (latest_event.event_type == "REJECTED", "REJECTED"),
+            (
+                latest_event.event_type == "REVERSED",
+                case(
+                    (latest_link.id.is_(None), "REVERSED"),
+                    (JournalEntry.status == JournalEntryStatus.REVERSED, "REVERSED"),
+                    else_="INTEGRITY_CONFLICT",
+                ),
+            ),
+            (
+                latest_event.event_type == "CONFIRMED",
+                case(
+                    (latest_link.id.is_(None), "CONFIRMED_NOT_LINKED"),
+                    (JournalEntry.status == JournalEntryStatus.POSTED, "LINKED_TO_POSTED_ENTRY"),
+                    (JournalEntry.status == JournalEntryStatus.REVERSED, "LINKED_ENTRY_REVERSED"),
+                    else_="INTEGRITY_CONFLICT",
+                ),
+            ),
+            else_="INTEGRITY_CONFLICT",
+        )
+
+        return (
+            latest_event,
+            latest_link,
+            latest_event_id,
+            latest_link_id,
+            reconciliation_status,
+        )
+
     async def reconciliation_worklist(
         self,
         organization_id: str,
@@ -691,67 +762,13 @@ class CustomerReceiptReconciliationService:
                 end_date=end_date,
             )
 
-        latest_event = aliased(BankReconciliationEvent)
-        latest_link = aliased(BankReconciliationLedgerLink)
-        latest_event_id = (
-            select(BankReconciliationEvent.id)
-            .where(
-                BankReconciliationEvent.organization_id == organization_id,
-                BankReconciliationEvent.bank_transaction_id == BankTransaction.id,
-            )
-            .order_by(desc(BankReconciliationEvent.event_sequence))
-            .limit(1)
-            .correlate(BankTransaction)
-            .scalar_subquery()
-        )
-        confirmation_event_id = case(
-            (latest_event.event_type == "CONFIRMED", latest_event.id),
-            (latest_event.event_type == "REVERSED", latest_event.previous_event_id),
-            else_=None,
-        )
-        latest_link_id = (
-            select(BankReconciliationLedgerLink.id)
-            .where(
-                BankReconciliationLedgerLink.organization_id == organization_id,
-                BankReconciliationLedgerLink.reconciliation_event_id
-                == confirmation_event_id,
-            )
-            .order_by(desc(BankReconciliationLedgerLink.link_sequence))
-            .limit(1)
-            .correlate(latest_event)
-            .scalar_subquery()
-        )
-        reconciliation_status = case(
-            (
-                BankTransaction.amount <= 0,
-                case(
-                    (latest_event.id.is_(None), "NOT_APPLICABLE"),
-                    else_="INTEGRITY_CONFLICT",
-                ),
-            ),
-            (latest_event.id.is_(None), "UNMATCHED"),
-            (latest_event.event_type == "PROPOSED", "PROPOSAL_PENDING"),
-            (latest_event.event_type == "REJECTED", "REJECTED"),
-            (
-                latest_event.event_type == "REVERSED",
-                case(
-                    (latest_link.id.is_(None), "REVERSED"),
-                    (JournalEntry.status == JournalEntryStatus.REVERSED, "REVERSED"),
-                    else_="INTEGRITY_CONFLICT",
-                ),
-            ),
-            (
-                latest_event.event_type == "CONFIRMED",
-                case(
-                    (latest_link.id.is_(None), "CONFIRMED_NOT_LINKED"),
-                    (JournalEntry.status == JournalEntryStatus.POSTED, "LINKED_TO_POSTED_ENTRY"),
-                    (JournalEntry.status == JournalEntryStatus.REVERSED, "LINKED_ENTRY_REVERSED"),
-                    else_="INTEGRITY_CONFLICT",
-                ),
-            ),
-            else_="INTEGRITY_CONFLICT",
-        )
-
+        (
+            latest_event,
+            latest_link,
+            latest_event_id,
+            latest_link_id,
+            reconciliation_status,
+        ) = self._reconciliation_status_components(organization_id)
         statement = (
             select(
                 BankTransaction,
@@ -874,4 +891,158 @@ class CustomerReceiptReconciliationService:
             "item_count": len(items),
             "next_cursor": next_cursor,
             "items": items,
+        }
+
+    async def reconciliation_summary(
+        self,
+        organization_id: str,
+        treasury_bank_account_id: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> dict:
+        """Return account-wide movement and reconciliation totals from one SQL snapshot."""
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="start_date must not be after end_date",
+            )
+
+        (
+            latest_event,
+            latest_link,
+            latest_event_id,
+            latest_link_id,
+            reconciliation_status,
+        ) = self._reconciliation_status_components(organization_id)
+
+        transaction_conditions = [
+            BankTransaction.organization_id == organization_id,
+            BankTransaction.treasury_bank_account_id == treasury_bank_account_id,
+        ]
+        if start_date is not None:
+            transaction_conditions.append(
+                BankTransaction.transaction_date >= start_date
+            )
+        if end_date is not None:
+            transaction_conditions.append(
+                BankTransaction.transaction_date <= end_date
+            )
+
+        statement = (
+            select(
+                TreasuryBankAccount.currency_code.label("currency_code"),
+                reconciliation_status.label("status"),
+                func.count(BankTransaction.id).label("transaction_count"),
+                func.coalesce(
+                    func.sum(BankTransaction.amount),
+                    Decimal("0.00"),
+                ).label("signed_amount"),
+                func.count(
+                    case((BankTransaction.amount > 0, BankTransaction.id))
+                ).label("inflow_count"),
+                func.count(
+                    case((BankTransaction.amount < 0, BankTransaction.id))
+                ).label("outflow_count"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (BankTransaction.amount > 0, BankTransaction.amount),
+                            else_=Decimal("0.00"),
+                        )
+                    ),
+                    Decimal("0.00"),
+                ).label("inflow_amount"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (BankTransaction.amount < 0, -BankTransaction.amount),
+                            else_=Decimal("0.00"),
+                        )
+                    ),
+                    Decimal("0.00"),
+                ).label("outflow_amount"),
+            )
+            .select_from(TreasuryBankAccount)
+            .outerjoin(BankTransaction, and_(*transaction_conditions))
+            .outerjoin(latest_event, latest_event.id == latest_event_id)
+            .outerjoin(latest_link, latest_link.id == latest_link_id)
+            .outerjoin(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == organization_id,
+                    JournalEntry.id == latest_link.journal_entry_id,
+                ),
+            )
+            .where(
+                TreasuryBankAccount.organization_id == organization_id,
+                TreasuryBankAccount.id == treasury_bank_account_id,
+            )
+            .group_by(TreasuryBankAccount.currency_code, reconciliation_status)
+        )
+        rows = (await self.session.execute(statement)).all()
+        if not rows:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Treasury bank account not found",
+            )
+
+        statuses = (
+            "NOT_APPLICABLE",
+            "UNMATCHED",
+            "PROPOSAL_PENDING",
+            "REJECTED",
+            "CONFIRMED_NOT_LINKED",
+            "LINKED_TO_POSTED_ENTRY",
+            "LINKED_ENTRY_REVERSED",
+            "REVERSED",
+            "INTEGRITY_CONFLICT",
+        )
+        status_totals = {
+            status_name: {
+                "transaction_count": 0,
+                "signed_amount": Decimal("0.00"),
+            }
+            for status_name in statuses
+        }
+        transaction_count = 0
+        inflow_count = 0
+        outflow_count = 0
+        inflow_amount = Decimal("0.00")
+        outflow_amount = Decimal("0.00")
+        net_movement = Decimal("0.00")
+
+        for row in rows:
+            status_name = str(row.status)
+            signed_amount = Decimal(row.signed_amount or 0)
+            status_totals[status_name] = {
+                "transaction_count": int(row.transaction_count),
+                "signed_amount": signed_amount,
+            }
+            transaction_count += int(row.transaction_count)
+            inflow_count += int(row.inflow_count or 0)
+            outflow_count += int(row.outflow_count or 0)
+            inflow_amount += Decimal(row.inflow_amount or 0)
+            outflow_amount += Decimal(row.outflow_amount or 0)
+            net_movement += signed_amount
+
+        return {
+            "organization_id": organization_id,
+            "treasury_bank_account_id": treasury_bank_account_id,
+            "currency_code": rows[0].currency_code,
+            "start_date": start_date,
+            "end_date": end_date,
+            "transaction_count": transaction_count,
+            "inflow_count": inflow_count,
+            "outflow_count": outflow_count,
+            "inflow_amount": inflow_amount,
+            "outflow_amount": outflow_amount,
+            "net_movement": net_movement,
+            "status_totals": [
+                {
+                    "status": status_name,
+                    **status_totals[status_name],
+                }
+                for status_name in statuses
+            ],
         }

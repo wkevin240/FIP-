@@ -50,3 +50,29 @@ class BankReconciliationWorklistResponse(BaseModel):
     items: list[BankReconciliationWorklistItem]
 
     model_config = ConfigDict(extra="forbid")
+
+
+class BankReconciliationWorklistStatusTotal(BaseModel):
+    status: ReconciliationWorklistStatus
+    transaction_count: int
+    signed_amount: Decimal
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class BankReconciliationWorklistSummaryResponse(BaseModel):
+    organization_id: str
+    treasury_bank_account_id: str
+    currency_code: str
+    start_date: date | None
+    end_date: date | None
+    transaction_count: int
+    inflow_count: int
+    outflow_count: int
+    inflow_amount: Decimal
+    outflow_amount: Decimal
+    net_movement: Decimal
+    status_totals: list[BankReconciliationWorklistStatusTotal]
+
+    model_config = ConfigDict(extra="forbid")
+

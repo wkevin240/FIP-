@@ -369,3 +369,37 @@ Le contrat est couvert par un test PostgreSQL passant par FastAPI et JWT :
 pagination sans doublon, filtre d'état, bornes de dates, curseur invalide ou
 réutilisé avec d'autres filtres, authentification, compte hors tenant et
 absence d'effet sur le nombre d'événements Audit.
+
+
+## Synthèse de contrôle du rapprochement client / banque
+
+L'endpoint en lecture seule suivant expose une synthèse à l'échelle du compte,
+indépendante de la pagination de la file de travail :
+
+`GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/customer-reconciliation/summary`
+
+Permission : `treasury_receipt_matching:read`.
+
+Les paramètres facultatifs `start_date` et `end_date` appliquent des bornes
+inclusives sur la date d'opération. La réponse expose le nombre de mouvements,
+le nombre et le montant des entrées et sorties, le mouvement net signé, ainsi
+qu'une ventilation par état de rapprochement. Les montants restent des
+`Decimal` dans la devise du compte ; les sorties sont présentées en valeur
+positive dans `outflow_amount`, tandis que `net_movement` conserve le signe
+des mouvements sources. La ventilation `status_totals[].signed_amount`
+conserve également le signe d'origine.
+
+Tous les états sont retournés, y compris avec des compteurs et montants nuls.
+Les débits sans événement restent `NOT_APPLICABLE` dans le périmètre des
+encaissements clients ; ils contribuent néanmoins aux sorties de trésorerie.
+Les incohérences restent visibles sous `INTEGRITY_CONFLICT` et ne sont pas
+reclassées comme des opérations normales.
+
+La synthèse est calculée dans une seule instruction SQL groupée, à partir du
+même composant de classification que la file paginée. Elle ne dépend donc pas
+de la page consultée et ne mélange pas des comptes ou des devises différents.
+Elle ne crée aucune proposition, décision, allocation, écriture ou entrée
+d'audit. Le test PostgreSQL via FastAPI/JWT vérifie les totaux, la ventilation
+par état, les filtres de dates, le résultat vide, l'isolation tenant,
+l'authentification et l'absence de mutation du journal Audit.
+
