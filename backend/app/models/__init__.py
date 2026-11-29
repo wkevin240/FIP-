@@ -10,6 +10,7 @@ from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_receipt import CustomerReceipt
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
+from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.fiscal_period import FiscalPeriod
@@ -30,6 +31,7 @@ __all__ = [
     "CustomerInvoiceStatus",
     "CustomerReceipt",
     "CustomerReceiptAllocation",
+    "CustomerReceiptAllocationReversal",
     "Account",
     "FiscalYear",
     "FiscalPeriod",

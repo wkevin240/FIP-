@@ -4,7 +4,11 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from app.schemas.invoicing.customer_receipt import CustomerReceiptAllocationCreate, CustomerReceiptCreate
+from app.schemas.invoicing.customer_receipt import (
+    CustomerReceiptAllocationCreate,
+    CustomerReceiptAllocationReversalCreate,
+    CustomerReceiptCreate,
+)
 
 
 def test_receipt_normalizes_currency_and_required_text():
@@ -77,3 +81,14 @@ def test_allocation_requires_positive_amount_and_idempotency_key():
             amount=Decimal("25.00"),
             idempotency_key=" ",
         )
+
+
+def test_allocation_reversal_requires_a_nonblank_reason():
+    reversal = CustomerReceiptAllocationReversalCreate(reason="  Duplicate allocation  ")
+    assert reversal.reason == "Duplicate allocation"
+
+    with pytest.raises(ValidationError):
+        CustomerReceiptAllocationReversalCreate(reason="   ")
+
+    with pytest.raises(ValidationError):
+        CustomerReceiptAllocationReversalCreate(reason="Correction", allocation_id="caller-controlled")

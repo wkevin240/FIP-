@@ -20,6 +20,11 @@ class CustomerReceiptAllocation(Base):
     __table_args__ = (
         UniqueConstraint(
             "organization_id",
+            "id",
+            name="uq_customer_receipt_allocations_organization_id",
+        ),
+        UniqueConstraint(
+            "organization_id",
             "idempotency_key",
             name="uq_customer_receipt_allocations_org_idempotency",
         ),

@@ -8,6 +8,7 @@ This increment adds a tenant-scoped record of a customer receipt, an immutable a
 2. Allocate part or all of the receipt to an invoice belonging to the same customer.
 3. Read the receipt to see its allocated amount, unapplied amount, derived allocation status and allocation history.
 4. Read the invoice to see its allocated amount, outstanding amount and allocation status.
+5. Reverse an erroneous allocation with a mandatory reason; the original allocation and reversal remain in the history.
 
 The receipt number is unique within an organization. Allocation requests require an idempotency key. Repeating the same request with the same key returns the original allocation; reusing the key for a different request is rejected.
 
@@ -22,7 +23,9 @@ The receipt number is unique within an organization. Allocation requests require
 - Both receipt-level unapplied amount and invoice-level outstanding amount are protected by row locks in the service and a PostgreSQL trigger.
 - Invoice allocation status is derived from persisted allocations; it is not accepted from API callers or stored as a second mutable status.
 - Draft invoices return NOT_ISSUED with no outstanding balance. Issued invoices return UNALLOCATED, PARTIALLY_ALLOCATED or FULLY_ALLOCATED from their allocation total.
-- Receipt source records, allocations and issued invoice financial fields are append-only at the PostgreSQL boundary.
+- Receipt source records, allocations, allocation reversals and issued invoice financial fields are append-only at the PostgreSQL boundary.
+- An allocation can be fully reversed once. A reversal stores the original allocation identity, amount, actor, timestamp and mandatory reason; it never edits or deletes the source allocation.
+- Reversed allocations are excluded from receipt and invoice operational balance calculations, and the PostgreSQL allocation guard releases the corresponding capacity under the same receipt-then-invoice lock order.
 - Receipt creation and allocation each append an audit event in the same database transaction.
 
 ## API
@@ -31,6 +34,7 @@ The receipt number is unique within an organization. Allocation requests require
 - GET /api/v1/customer-receipts lists tenant-scoped receipt summaries.
 - GET /api/v1/customer-receipts/{receipt_id} returns the receipt, allocation totals and allocation history.
 - POST /api/v1/customer-receipts/{receipt_id}/allocations allocates an amount to an issued invoice.
+- POST /api/v1/customer-receipts/{receipt_id}/allocations/{allocation_id}/reversal records a full compensating reversal with a reason.
 - GET /api/v1/customer-invoices and GET /api/v1/customer-invoices/{invoice_id} expose allocated amount, outstanding amount and allocation status.
 
 Accountants can record and allocate receipts. Managers and auditors have read-only access.
@@ -41,4 +45,4 @@ A receipt is a source document entered by an authorized user. FIP does not indep
 
 Inactive customers may still have historical issued invoices to settle, so receipt capture does not reject a customer solely because its master record is inactive.
 
-This increment does not calculate taxes, infer OHADA accounts, validate tax treatment, or implement exchange differences. Foreign-currency invoices can only be allocated against receipts in the exact same currency. Receipt reversal, allocation reversal and credit-note workflows are not yet implemented; these immutable records must not be edited or deleted to correct an error.
+This increment does not calculate taxes, infer OHADA accounts, validate tax treatment, or implement exchange differences. Foreign-currency invoices can only be allocated against receipts in the exact same currency. Receipt-level reversal and credit-note workflows are not yet implemented. Allocation reversal is full-only; partial reversal, reversal-of-reversal and allocation re-targeting are deliberately unsupported. A receipt remains an operator-entered source document, not independently verified bank evidence.

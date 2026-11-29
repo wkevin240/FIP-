@@ -7,6 +7,8 @@ from app.db.session import get_db
 from app.schemas.invoicing.customer_receipt import (
     CustomerReceiptAllocationCreate,
     CustomerReceiptAllocationResponse,
+    CustomerReceiptAllocationReversalCreate,
+    CustomerReceiptAllocationReversalResponse,
     CustomerReceiptCreate,
     CustomerReceiptDetailResponse,
     CustomerReceiptResponse,
@@ -71,4 +73,25 @@ async def allocate_customer_receipt(
         tenant.user_id,
         receipt_id,
         allocation_in,
+    )
+
+
+@router.post(
+    "/{receipt_id}/allocations/{allocation_id}/reversal",
+    response_model=CustomerReceiptAllocationReversalResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def reverse_customer_receipt_allocation(
+    receipt_id: str,
+    allocation_id: str,
+    reversal_in: CustomerReceiptAllocationReversalCreate,
+    tenant: CurrentTenant = Depends(require_permission("customer_receipt:reverse_allocation")),
+    service: CustomerReceiptService = Depends(get_customer_receipt_service),
+):
+    return await service.reverse_allocation(
+        tenant.organization_id,
+        tenant.user_id,
+        receipt_id,
+        allocation_id,
+        reversal_in,
     )
