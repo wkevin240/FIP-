@@ -49,6 +49,12 @@ class BankReconciliationLedgerLink(Base):
             name="uq_bank_rec_ledger_links_idempotency",
         ),
         ForeignKeyConstraint(
+            ["organization_id"],
+            ["organizations.id"],
+            name="fk_bank_rec_ledger_links_organization",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
             ["organization_id", "reconciliation_event_id"],
             ["bank_reconciliation_events.organization_id", "bank_reconciliation_events.id"],
             name="fk_bank_rec_ledger_links_org_event",
@@ -100,16 +106,12 @@ class BankReconciliationLedgerLink(Base):
         ),
     )
 
-    organization_id = Column(
-        String,
-        ForeignKey("organizations.id", ondelete="RESTRICT"),
-        nullable=False,
-    )
+    organization_id = Column(String, nullable=False)
     reconciliation_event_id = Column(String, nullable=False)
     journal_entry_id = Column(String, nullable=False)
     link_sequence = Column(Integer, nullable=False)
     previous_link_id = Column(String, nullable=True)
-    actor_id = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    actor_id = Column(String, nullable=False)
     idempotency_key = Column(String(255), nullable=False)
     request_hash = Column(String(64), nullable=False)
     linked_at = Column(DateTime(timezone=True), nullable=False)
