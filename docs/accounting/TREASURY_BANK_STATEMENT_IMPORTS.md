@@ -110,7 +110,7 @@ Le détail d'un lot expose format_version, opening_balance et closing_balance. L
 
 ## Prochaine étape fonctionnelle
 
-La prochaine tranche pourra proposer des candidats de rapprochement entre les mouvements bancaires importés et les reçus clients. Elle devra rester explicable et non automatique tant qu'un utilisateur n'a pas confirmé la correspondance.
+La prévisualisation des reçus candidats est maintenant disponible en lecture seule. La prochaine tranche doit persister les décisions de rapprochement confirmées, avec séparation proposition/confirmation, contraintes d'unicité, traçabilité append-only et procédure compensatoire. Aucun rapprochement ne doit être créé par la seule présence d'un candidat.
 
 ## Prévisualiser les reçus clients candidats
 
@@ -132,3 +132,16 @@ La recherche est volontairement conservatrice et explicable :
 Les statuts `NOT_APPLICABLE`, `NO_CANDIDATE`, `CANDIDATE_FOUND`, `AMBIGUOUS` et `REFERENCE_CONFLICT` décrivent uniquement le résultat de la recherche. Même un candidat unique n'est pas une confirmation bancaire. L'endpoint ne crée aucune association, n'alloue aucun reçu, ne modifie aucun mouvement, ne poste aucune écriture et ne produit aucun événement d'audit de mutation. Une décision humaine et un workflow persistant de rapprochement restent nécessaires.
 
 La réponse expose également le lot source, son format et son hash SHA-256. `source_available` indique si les octets originaux sont conservés ; un hash ou un CSV fourni par un opérateur ne constitue pas, à lui seul, une confirmation indépendante de la banque.
+
+## Contrat PostgreSQL de la prévisualisation
+
+Le service de prévisualisation est également exercé contre PostgreSQL dans
+`backend/tests/integration/test_customer_receipt_bank_matching_postgres.py`.
+La suite vérifie les frontières entre organisations, l'égalité exacte des
+montants/dates/devises, les conflits de référence, les mouvements bancaires
+concurrents et la troncature des candidats. Elle utilise une transaction
+annulée à la fin de chaque test ; aucune donnée métier n'est conservée.
+
+La CI exécute cette suite après les migrations et les tests d'intégrité des
+relevés bancaires. Les tests SQLite du dossier `tests/unit` restent utiles
+pour les cas rapides, mais ne remplacent pas ce contrat PostgreSQL.
