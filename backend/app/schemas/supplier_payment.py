@@ -1,10 +1,18 @@
 import re
 from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.supplier_payment import SupplierPaymentMethod
+
+
+class SupplierPaymentWorklistStatus(str, Enum):
+    UNAPPLIED = "UNAPPLIED"
+    PARTIALLY_ALLOCATED = "PARTIALLY_ALLOCATED"
+    FULLY_ALLOCATED = "FULLY_ALLOCATED"
+    REVERSED = "REVERSED"
 
 
 class SupplierPaymentCreate(BaseModel):
@@ -113,3 +121,33 @@ class SupplierPaymentAllocationResponse(BaseModel):
 
 class SupplierPaymentReconciliationResponse(SupplierPaymentResponse):
     pass
+
+
+class SupplierPaymentWorklistItem(BaseModel):
+    id: str
+    organization_id: str
+    supplier_id: str
+    supplier_code: str
+    supplier_name: str
+    payment_reference: str
+    payment_date: date
+    currency_code: str
+    amount: Decimal
+    payment_method: SupplierPaymentMethod
+    notes: str | None
+    created_by: str
+    created_at: datetime | None
+    status: SupplierPaymentWorklistStatus
+    allocated_amount: Decimal
+    unapplied_amount: Decimal
+    allocation_count: int
+    reversed_at: datetime | None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class SupplierPaymentWorklistResponse(BaseModel):
+    items: list[SupplierPaymentWorklistItem]
+    next_cursor: str | None = None
+
+    model_config = ConfigDict(extra="forbid")

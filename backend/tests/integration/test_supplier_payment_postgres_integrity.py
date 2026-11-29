@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.schemas.supplier_payment import SupplierPaymentCreate
+from app.schemas.supplier_payment import SupplierPaymentCreate, SupplierPaymentWorklistStatus
 from app.models.supplier_payment import SupplierPaymentMethod
 from app.services.supplier_payment_service import SupplierPaymentService
 
@@ -418,6 +418,283 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
             await blocker.execute(
                 "DELETE FROM organizations WHERE id = $1",
                 organization_id,
+            )
+        finally:
+            await blocker.execute("SET session_replication_role = origin")
+            await blocker.close()
+
+
+
+@pytest.mark.asyncio
+async def test_supplier_payment_worklist_keyset_and_filters_on_postgresql():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    database_uri = (
+        f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
+        f":{os.getenv('POSTGRES_PASSWORD', 'fip_password')}@{server}"
+        f":{os.getenv('POSTGRES_PORT', '5432')}/{os.getenv('POSTGRES_DB', 'fip_db')}"
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    suffix = uuid4().hex
+    organization_id = f"payment-worklist-org-{suffix}"
+    other_organization_id = f"payment-worklist-other-org-{suffix}"
+    creator_id = f"payment-worklist-creator-{suffix}"
+    manager_id = f"payment-worklist-manager-{suffix}"
+    other_creator_id = f"payment-worklist-other-creator-{suffix}"
+    supplier_id = f"payment-worklist-supplier-{suffix}"
+    other_supplier_id = f"payment-worklist-other-supplier-{suffix}"
+    invoice_ids = [f"payment-worklist-invoice-{index}-{suffix}" for index in range(1, 4)]
+    payment_ids = [f"payment-worklist-payment-{index}-{suffix}" for index in range(1, 4)]
+    other_payment_id = f"payment-worklist-other-payment-{suffix}"
+    blocker = await _connection(admin=True)
+
+    try:
+        await blocker.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE), ($3, $4, TRUE)",
+            organization_id,
+            f"Payment worklist {suffix}",
+            other_organization_id,
+            f"Other payment worklist {suffix}",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE),
+                   ($3, $4, 'integration-only', TRUE, FALSE),
+                   ($5, $6, 'integration-only', TRUE, FALSE)
+            """,
+            creator_id,
+            f"payment-worklist-creator-{suffix}@example.test",
+            manager_id,
+            f"payment-worklist-manager-{suffix}@example.test",
+            other_creator_id,
+            f"payment-worklist-other-creator-{suffix}@example.test",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES
+                ($1, $2, $3, 'PostgreSQL worklist supplier', TRUE, $4, $4),
+                ($5, $6, $7, 'Other tenant worklist supplier', TRUE, $8, $8)
+            """,
+            supplier_id,
+            organization_id,
+            f"W{suffix[:12].upper()}",
+            creator_id,
+            other_supplier_id,
+            other_organization_id,
+            f"O{suffix[:12].upper()}",
+            other_creator_id,
+        )
+
+        for index, (invoice_id, amount) in enumerate(
+            zip(invoice_ids, ("100.00", "60.00", "40.00"), strict=True),
+            start=1,
+        ):
+            await blocker.execute(
+                """
+                INSERT INTO supplier_invoices (
+                    id, organization_id, supplier_id, invoice_number,
+                    invoice_date, due_date, currency_code, subtotal, tax_amount,
+                    total_amount, status, created_by, updated_by, approved_by, approved_at
+                ) VALUES (
+                    $1, $2, $3, $4, DATE '2026-11-01', DATE '2026-12-01',
+                    'XAF', $5, 0, $5, 'APPROVED', $6, $7, $7, now()
+                )
+                """,
+                invoice_id,
+                organization_id,
+                supplier_id,
+                f"WORKLIST-{suffix[:10]}-{index}",
+                amount,
+                creator_id,
+                manager_id,
+            )
+
+        payment_rows = [
+            (
+                payment_ids[0],
+                "WORKLIST-BANK-100",
+                date(2026, 11, 20),
+                Decimal("100.00"),
+                SupplierPaymentMethod.BANK_TRANSFER.value,
+                f"worklist-payment-key-1-{suffix}",
+                organization_id,
+                supplier_id,
+                creator_id,
+            ),
+            (
+                payment_ids[1],
+                "WORKLIST-CHEQUE-060",
+                date(2026, 11, 19),
+                Decimal("60.00"),
+                SupplierPaymentMethod.CHEQUE.value,
+                f"worklist-payment-key-2-{suffix}",
+                organization_id,
+                supplier_id,
+                creator_id,
+            ),
+            (
+                payment_ids[2],
+                "WORKLIST-BANK-040",
+                date(2026, 11, 18),
+                Decimal("40.00"),
+                SupplierPaymentMethod.BANK_TRANSFER.value,
+                f"worklist-payment-key-3-{suffix}",
+                organization_id,
+                supplier_id,
+                creator_id,
+            ),
+        ]
+        for payment_id, reference, payment_date, amount, method, key, org_id, sup_id, actor_id in payment_rows:
+            await blocker.execute(
+                """
+                INSERT INTO supplier_payments (
+                    id, organization_id, supplier_id, payment_reference, payment_date,
+                    currency_code, amount, payment_method, idempotency_key, created_by
+                ) VALUES ($1, $2, $3, $4, $5, 'XAF', $6, $7, $8, $9)
+                """,
+                payment_id,
+                org_id,
+                sup_id,
+                f"{reference}-{suffix[:8]}",
+                payment_date,
+                amount,
+                method,
+                key,
+                actor_id,
+            )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_payments (
+                id, organization_id, supplier_id, payment_reference, payment_date,
+                currency_code, amount, payment_method, idempotency_key, created_by
+            ) VALUES ($1, $2, $3, $4, DATE '2026-11-21', 'EUR', 999,
+                      'BANK_TRANSFER', $5, $6)
+            """,
+            other_payment_id,
+            other_organization_id,
+            other_supplier_id,
+            f"OTHER-WORKLIST-{suffix[:12]}",
+            f"other-worklist-payment-key-{suffix}",
+            other_creator_id,
+        )
+
+        for index, (payment_id, invoice_id, amount) in enumerate(
+            zip(payment_ids, invoice_ids, ("100.00", "20.00", "40.00"), strict=True),
+            start=1,
+        ):
+            await blocker.execute(
+                """
+                INSERT INTO supplier_payment_allocations (
+                    id, organization_id, payment_id, invoice_id, supplier_id,
+                    amount, idempotency_key, created_by
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                """,
+                f"payment-worklist-allocation-{index}-{suffix}",
+                organization_id,
+                payment_id,
+                invoice_id,
+                supplier_id,
+                amount,
+                f"payment-worklist-allocation-key-{index}-{suffix}",
+                creator_id,
+            )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_payment_reversals (
+                id, organization_id, payment_id, reason, reversed_by, reversed_at
+            ) VALUES ($1, $2, $3, 'Duplicate instruction', $4, now())
+            """,
+            f"payment-worklist-reversal-{suffix}",
+            organization_id,
+            payment_ids[2],
+            manager_id,
+        )
+
+        audit_before = await blocker.fetchval(
+            "SELECT count(*) FROM audit_logs WHERE organization_id = $1",
+            organization_id,
+        )
+        async with sessions() as session:
+            service = SupplierPaymentService(session)
+            first_page = await service.list_payments(organization_id, limit=2)
+            assert [item["id"] for item in first_page["items"]] == payment_ids[:2]
+            assert first_page["items"][0]["status"] == "FULLY_ALLOCATED"
+            assert first_page["items"][1]["status"] == "PARTIALLY_ALLOCATED"
+            assert first_page["items"][1]["unapplied_amount"] == Decimal("40.00")
+            assert first_page["next_cursor"] is not None
+
+            second_page = await service.list_payments(
+                organization_id,
+                limit=2,
+                cursor=first_page["next_cursor"],
+            )
+            assert [item["id"] for item in second_page["items"]] == [payment_ids[2]]
+            assert second_page["items"][0]["status"] == "REVERSED"
+            assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
+            assert second_page["items"][0]["allocation_count"] == 0
+            assert second_page["next_cursor"] is None
+
+            fully_allocated = await service.list_payments(
+                organization_id,
+                status_filter=SupplierPaymentWorklistStatus.FULLY_ALLOCATED,
+            )
+            assert [item["id"] for item in fully_allocated["items"]] == [payment_ids[0]]
+
+            bank_transfers = await service.list_payments(
+                organization_id,
+                payment_method=SupplierPaymentMethod.BANK_TRANSFER.value,
+            )
+            assert {item["id"] for item in bank_transfers["items"]} == {
+                payment_ids[0],
+                payment_ids[2],
+            }
+
+            inclusive_dates = await service.list_payments(
+                organization_id,
+                start_date=date(2026, 11, 19),
+                end_date=date(2026, 11, 20),
+            )
+            assert {item["id"] for item in inclusive_dates["items"]} == set(payment_ids[:2])
+
+            tenant_rows = await service.list_payments(organization_id, limit=100)
+            assert other_payment_id not in {item["id"] for item in tenant_rows["items"]}
+
+        audit_after = await blocker.fetchval(
+            "SELECT count(*) FROM audit_logs WHERE organization_id = $1",
+            organization_id,
+        )
+        assert audit_after == audit_before
+    finally:
+        await engine.dispose()
+        try:
+            await blocker.execute("SET session_replication_role = replica")
+            organization_ids = [organization_id, other_organization_id]
+            for table in (
+                "audit_logs",
+                "supplier_payment_reversals",
+                "supplier_payment_allocations",
+                "supplier_payments",
+                "supplier_invoices",
+                "suppliers",
+            ):
+                await blocker.execute(
+                    f"DELETE FROM {table} WHERE organization_id = ANY($1::text[])",
+                    organization_ids,
+                )
+            await blocker.execute(
+                "DELETE FROM users WHERE id = ANY($1::text[])",
+                [creator_id, manager_id, other_creator_id],
+            )
+            await blocker.execute(
+                "DELETE FROM organizations WHERE id = ANY($1::text[])",
+                organization_ids,
             )
         finally:
             await blocker.execute("SET session_replication_role = origin")

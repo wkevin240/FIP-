@@ -1,19 +1,28 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import base64
+import binascii
+import json
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.audit_context import AuditContext
+from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_payment import SupplierPayment, SupplierPaymentAllocation, SupplierPaymentReversal
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.supplier_repository import SupplierRepository
-from app.schemas.supplier_payment import SupplierPaymentAllocationCreate, SupplierPaymentCreate, SupplierPaymentReverse
+from app.schemas.supplier_payment import (
+    SupplierPaymentAllocationCreate,
+    SupplierPaymentCreate,
+    SupplierPaymentReverse,
+    SupplierPaymentWorklistStatus,
+)
 
 CENT = Decimal("0.01")
 
@@ -134,6 +143,252 @@ class SupplierPaymentService:
 
     async def get(self, organization_id: str, payment_id: str) -> dict:
         return await self._payment_response(organization_id, payment_id)
+
+    @staticmethod
+    def _worklist_cursor_filters(
+        supplier_id: str | None,
+        status_filter: SupplierPaymentWorklistStatus | None,
+        payment_method: str | None,
+        start_date: date | None,
+        end_date: date | None,
+    ) -> dict:
+        return {
+            "supplier_id": supplier_id,
+            "status": status_filter.value if status_filter is not None else None,
+            "payment_method": payment_method,
+            "start_date": start_date.isoformat() if start_date is not None else None,
+            "end_date": end_date.isoformat() if end_date is not None else None,
+        }
+
+    @staticmethod
+    def _encode_worklist_cursor(
+        organization_id: str,
+        filters: dict,
+        payment_date: date,
+        payment_id: str,
+    ) -> str:
+        payload = {
+            "version": 1,
+            "organization_id": organization_id,
+            "filters": filters,
+            "payment_date": payment_date.isoformat(),
+            "payment_id": payment_id,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_worklist_cursor(
+        cursor: str,
+        organization_id: str,
+        filters: dict,
+    ) -> tuple[date, str]:
+        try:
+            padded = cursor + ("=" * (-len(cursor) % 4))
+            payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            if (
+                not isinstance(payload, dict)
+                or payload.get("version") != 1
+                or payload.get("organization_id") != organization_id
+                or payload.get("filters") != filters
+            ):
+                raise ValueError("Cursor scope mismatch")
+            payment_date = date.fromisoformat(payload["payment_date"])
+            payment_id = payload["payment_id"]
+            if not isinstance(payment_id, str) or not payment_id or len(payment_id) > 128:
+                raise ValueError("Invalid cursor payment id")
+            return payment_date, payment_id
+        except (binascii.Error, UnicodeDecodeError, ValueError, TypeError, KeyError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid or incompatible supplier payment cursor",
+            ) from None
+
+    async def list_payments(
+        self,
+        organization_id: str,
+        *,
+        supplier_id: str | None = None,
+        status_filter: SupplierPaymentWorklistStatus | None = None,
+        payment_method: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict:
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="start_date must not be after end_date",
+            )
+        if limit < 1 or limit > 100:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="limit must be between 1 and 100",
+            )
+
+        supplier_filter = supplier_id.strip() if supplier_id is not None else None
+        if supplier_id is not None and not supplier_filter:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="supplier_id must not be blank",
+            )
+        method_filter = (
+            payment_method.value
+            if hasattr(payment_method, "value")
+            else payment_method
+        )
+        filters = self._worklist_cursor_filters(
+            supplier_filter,
+            status_filter,
+            method_filter,
+            start_date,
+            end_date,
+        )
+
+        allocation_summary = (
+            select(
+                SupplierPaymentAllocation.organization_id.label("organization_id"),
+                SupplierPaymentAllocation.payment_id.label("payment_id"),
+                func.sum(SupplierPaymentAllocation.amount).label("allocated_amount"),
+                func.count(SupplierPaymentAllocation.id).label("allocation_count"),
+            )
+            .where(SupplierPaymentAllocation.organization_id == organization_id)
+            .group_by(
+                SupplierPaymentAllocation.organization_id,
+                SupplierPaymentAllocation.payment_id,
+            )
+            .subquery()
+        )
+        allocated_expr = func.coalesce(
+            allocation_summary.c.allocated_amount,
+            Decimal("0.00"),
+        )
+        payment_status_expr = case(
+            (SupplierPaymentReversal.id.is_not(None), "REVERSED"),
+            (allocated_expr == 0, "UNAPPLIED"),
+            (allocated_expr == SupplierPayment.amount, "FULLY_ALLOCATED"),
+            else_="PARTIALLY_ALLOCATED",
+        )
+
+        statement = (
+            select(
+                SupplierPayment,
+                Supplier.code,
+                Supplier.legal_name,
+                SupplierPaymentReversal.reversed_at,
+                allocated_expr.label("allocated_amount"),
+                allocation_summary.c.allocation_count,
+                payment_status_expr.label("payment_status"),
+            )
+            .join(
+                Supplier,
+                and_(
+                    Supplier.organization_id == SupplierPayment.organization_id,
+                    Supplier.id == SupplierPayment.supplier_id,
+                ),
+            )
+            .outerjoin(
+                SupplierPaymentReversal,
+                and_(
+                    SupplierPaymentReversal.organization_id == SupplierPayment.organization_id,
+                    SupplierPaymentReversal.payment_id == SupplierPayment.id,
+                ),
+            )
+            .outerjoin(
+                allocation_summary,
+                and_(
+                    allocation_summary.c.organization_id == SupplierPayment.organization_id,
+                    allocation_summary.c.payment_id == SupplierPayment.id,
+                ),
+            )
+            .where(SupplierPayment.organization_id == organization_id)
+        )
+        if supplier_filter is not None:
+            statement = statement.where(SupplierPayment.supplier_id == supplier_filter)
+        if method_filter is not None:
+            statement = statement.where(SupplierPayment.payment_method == method_filter)
+        if start_date is not None:
+            statement = statement.where(SupplierPayment.payment_date >= start_date)
+        if end_date is not None:
+            statement = statement.where(SupplierPayment.payment_date <= end_date)
+        if status_filter is not None:
+            statement = statement.where(payment_status_expr == status_filter.value)
+        if cursor is not None:
+            cursor_date, cursor_id = self._decode_worklist_cursor(
+                cursor,
+                organization_id,
+                filters,
+            )
+            statement = statement.where(
+                or_(
+                    SupplierPayment.payment_date < cursor_date,
+                    and_(
+                        SupplierPayment.payment_date == cursor_date,
+                        SupplierPayment.id < cursor_id,
+                    ),
+                )
+            )
+
+        statement = statement.order_by(
+            desc(SupplierPayment.payment_date),
+            desc(SupplierPayment.id),
+        ).limit(limit + 1)
+        rows = (await self.session.execute(statement)).all()
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+
+        items = []
+        for payment, supplier_code, supplier_name, reversed_at, allocated_raw, count_raw, payment_status in page_rows:
+            if reversed_at is not None:
+                allocated = Decimal("0.00")
+                unapplied = Decimal("0.00")
+                allocation_count = 0
+                effective_status = "REVERSED"
+            else:
+                allocated = Decimal(allocated_raw or 0).quantize(CENT)
+                unapplied = (Decimal(payment.amount) - allocated).quantize(CENT)
+                allocation_count = int(count_raw or 0)
+                if unapplied < 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Supplier payment allocations exceed its recorded amount",
+                    )
+                effective_status = payment_status
+
+            items.append(
+                {
+                    "id": payment.id,
+                    "organization_id": payment.organization_id,
+                    "supplier_id": payment.supplier_id,
+                    "supplier_code": supplier_code,
+                    "supplier_name": supplier_name,
+                    "payment_reference": payment.payment_reference,
+                    "payment_date": payment.payment_date,
+                    "currency_code": payment.currency_code,
+                    "amount": Decimal(payment.amount).quantize(CENT),
+                    "payment_method": payment.payment_method,
+                    "notes": payment.notes,
+                    "created_by": payment.created_by,
+                    "created_at": payment.created_at,
+                    "status": effective_status,
+                    "allocated_amount": allocated,
+                    "unapplied_amount": unapplied,
+                    "allocation_count": allocation_count,
+                    "reversed_at": reversed_at,
+                }
+            )
+
+        next_cursor = None
+        if has_more and page_rows:
+            last_payment = page_rows[-1][0]
+            next_cursor = self._encode_worklist_cursor(
+                organization_id,
+                filters,
+                last_payment.payment_date,
+                last_payment.id,
+            )
+        return {"items": items, "next_cursor": next_cursor}
 
     async def record_payment(self, organization_id: str, actor_id: str, data: SupplierPaymentCreate, idempotency_key: str) -> dict:
         key = idempotency_key.strip()

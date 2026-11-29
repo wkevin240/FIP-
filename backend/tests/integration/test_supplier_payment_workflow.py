@@ -11,10 +11,20 @@ from sqlalchemy import select
 from app.models.organization import Organization
 from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
-from app.models.supplier_payment import SupplierPaymentMethod
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentMethod,
+    SupplierPaymentReversal,
+)
 from app.models.user import User
 from app.models.audit.audit_log import AuditLog
-from app.schemas.supplier_payment import SupplierPaymentAllocationCreate, SupplierPaymentCreate, SupplierPaymentReverse
+from app.schemas.supplier_payment import (
+    SupplierPaymentAllocationCreate,
+    SupplierPaymentCreate,
+    SupplierPaymentReverse,
+    SupplierPaymentWorklistStatus,
+)
 from app.services.supplier_invoice_service import SupplierInvoiceService
 from app.services.supplier_payment_service import SupplierPaymentService
 
@@ -198,3 +208,266 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
         audit_rows[index].previous_hash == audit_rows[index - 1].record_hash
         for index in range(1, len(audit_rows))
     )
+
+
+
+@pytest.mark.asyncio
+async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_read_only(db_session):
+    now = datetime.now(timezone.utc)
+    organization = Organization(id="worklist-org", name="Worklist Org", is_active=True)
+    other_organization = Organization(id="worklist-other-org", name="Other Worklist Org", is_active=True)
+    creator = User(
+        id="worklist-creator",
+        email="worklist-creator@example.test",
+        hashed_password="not-a-real-password-hash",
+        is_active=True,
+        is_superuser=False,
+    )
+    manager = User(
+        id="worklist-manager",
+        email="worklist-manager@example.test",
+        hashed_password="not-a-real-password-hash",
+        is_active=True,
+        is_superuser=False,
+    )
+    other_creator = User(
+        id="worklist-other-creator",
+        email="worklist-other-creator@example.test",
+        hashed_password="not-a-real-password-hash",
+        is_active=True,
+        is_superuser=False,
+    )
+    supplier = Supplier(
+        id="worklist-supplier",
+        organization_id=organization.id,
+        code="WORKLIST-SUP",
+        legal_name="Worklist supplier",
+        is_active=True,
+        created_by=creator.id,
+        updated_by=creator.id,
+    )
+    other_supplier = Supplier(
+        id="worklist-other-supplier",
+        organization_id=other_organization.id,
+        code="OTHER-WORKLIST-SUP",
+        legal_name="Other tenant supplier",
+        is_active=True,
+        created_by=other_creator.id,
+        updated_by=other_creator.id,
+    )
+    invoices = [
+        SupplierInvoice(
+            id=f"worklist-invoice-{index}",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            invoice_number=f"WORKLIST-INV-{index}",
+            invoice_date=date(2026, 11, 1),
+            due_date=date(2026, 12, 1),
+            currency_code="XAF",
+            subtotal=amount,
+            tax_amount=Decimal("0.00"),
+            total_amount=amount,
+            status=SupplierInvoiceStatus.APPROVED,
+            created_by=creator.id,
+            updated_by=manager.id,
+            approved_by=manager.id,
+            approved_at=now,
+        )
+        for index, amount in enumerate(
+            (Decimal("100.00"), Decimal("60.00"), Decimal("40.00")),
+            start=1,
+        )
+    ]
+    payments = [
+        SupplierPayment(
+            id="worklist-payment-1",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            payment_reference="WORKLIST-PAY-100",
+            payment_date=date(2026, 11, 20),
+            currency_code="XAF",
+            amount=Decimal("100.00"),
+            payment_method=SupplierPaymentMethod.BANK_TRANSFER.value,
+            idempotency_key="worklist-payment-key-1",
+            created_by=creator.id,
+        ),
+        SupplierPayment(
+            id="worklist-payment-2",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            payment_reference="WORKLIST-PAY-060",
+            payment_date=date(2026, 11, 19),
+            currency_code="XAF",
+            amount=Decimal("60.00"),
+            payment_method=SupplierPaymentMethod.CHEQUE.value,
+            idempotency_key="worklist-payment-key-2",
+            created_by=creator.id,
+        ),
+        SupplierPayment(
+            id="worklist-payment-3",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            payment_reference="WORKLIST-PAY-040",
+            payment_date=date(2026, 11, 18),
+            currency_code="XAF",
+            amount=Decimal("40.00"),
+            payment_method=SupplierPaymentMethod.BANK_TRANSFER.value,
+            idempotency_key="worklist-payment-key-3",
+            created_by=creator.id,
+        ),
+        SupplierPayment(
+            id="worklist-other-tenant-payment",
+            organization_id=other_organization.id,
+            supplier_id=other_supplier.id,
+            payment_reference="OTHER-TENANT-PAY",
+            payment_date=date(2026, 11, 21),
+            currency_code="EUR",
+            amount=Decimal("999.00"),
+            payment_method=SupplierPaymentMethod.BANK_TRANSFER.value,
+            idempotency_key="worklist-other-tenant-key",
+            created_by=other_creator.id,
+        ),
+    ]
+    allocations = [
+        SupplierPaymentAllocation(
+            id="worklist-allocation-1",
+            organization_id=organization.id,
+            payment_id=payments[0].id,
+            invoice_id=invoices[0].id,
+            supplier_id=supplier.id,
+            amount=Decimal("100.00"),
+            idempotency_key="worklist-allocation-key-1",
+            created_by=creator.id,
+        ),
+        SupplierPaymentAllocation(
+            id="worklist-allocation-2",
+            organization_id=organization.id,
+            payment_id=payments[1].id,
+            invoice_id=invoices[1].id,
+            supplier_id=supplier.id,
+            amount=Decimal("20.00"),
+            idempotency_key="worklist-allocation-key-2",
+            created_by=creator.id,
+        ),
+        SupplierPaymentAllocation(
+            id="worklist-allocation-3",
+            organization_id=organization.id,
+            payment_id=payments[2].id,
+            invoice_id=invoices[2].id,
+            supplier_id=supplier.id,
+            amount=Decimal("40.00"),
+            idempotency_key="worklist-allocation-key-3",
+            created_by=creator.id,
+        ),
+    ]
+    reversal = SupplierPaymentReversal(
+        id="worklist-reversal-3",
+        organization_id=organization.id,
+        payment_id=payments[2].id,
+        reason="Duplicate instruction",
+        reversed_by=manager.id,
+        reversed_at=now,
+    )
+    db_session.add_all(
+        [
+            organization,
+            other_organization,
+            creator,
+            manager,
+            other_creator,
+            supplier,
+            other_supplier,
+            *invoices,
+            *payments,
+            *allocations,
+            reversal,
+        ]
+    )
+    await db_session.commit()
+
+    audit_before = (
+        await db_session.scalars(
+            select(AuditLog).where(AuditLog.organization_id == organization.id)
+        )
+    ).all()
+    service = SupplierPaymentService(db_session)
+    first_page = await service.list_payments(organization.id, limit=2)
+
+    assert [item["id"] for item in first_page["items"]] == [
+        "worklist-payment-1",
+        "worklist-payment-2",
+    ]
+    assert first_page["items"][0]["status"] == "FULLY_ALLOCATED"
+    assert first_page["items"][0]["allocated_amount"] == Decimal("100.00")
+    assert first_page["items"][0]["unapplied_amount"] == Decimal("0.00")
+    assert first_page["items"][1]["status"] == "PARTIALLY_ALLOCATED"
+    assert first_page["items"][1]["allocated_amount"] == Decimal("20.00")
+    assert first_page["items"][1]["unapplied_amount"] == Decimal("40.00")
+    assert first_page["items"][0]["supplier_name"] == supplier.legal_name
+    assert first_page["next_cursor"] is not None
+
+    second_page = await service.list_payments(
+        organization.id,
+        limit=2,
+        cursor=first_page["next_cursor"],
+    )
+    assert [item["id"] for item in second_page["items"]] == ["worklist-payment-3"]
+    assert second_page["items"][0]["status"] == "REVERSED"
+    assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
+    assert second_page["items"][0]["unapplied_amount"] == Decimal("0.00")
+    assert second_page["items"][0]["allocation_count"] == 0
+    assert second_page["next_cursor"] is None
+
+    fully_allocated = await service.list_payments(
+        organization.id,
+        status_filter=SupplierPaymentWorklistStatus.FULLY_ALLOCATED,
+    )
+    assert [item["id"] for item in fully_allocated["items"]] == ["worklist-payment-1"]
+
+    bank_transfers = await service.list_payments(
+        organization.id,
+        payment_method=SupplierPaymentMethod.BANK_TRANSFER.value,
+    )
+    assert {item["id"] for item in bank_transfers["items"]} == {
+        "worklist-payment-1",
+        "worklist-payment-3",
+    }
+
+    inclusive_dates = await service.list_payments(
+        organization.id,
+        start_date=date(2026, 11, 19),
+        end_date=date(2026, 11, 20),
+    )
+    assert {item["id"] for item in inclusive_dates["items"]} == {
+        "worklist-payment-1",
+        "worklist-payment-2",
+    }
+
+    with pytest.raises(HTTPException) as incompatible_cursor:
+        await service.list_payments(
+            organization.id,
+            status_filter=SupplierPaymentWorklistStatus.FULLY_ALLOCATED,
+            cursor=first_page["next_cursor"],
+        )
+    assert incompatible_cursor.value.status_code == 422
+
+    with pytest.raises(HTTPException) as invalid_dates:
+        await service.list_payments(
+            organization.id,
+            start_date=date(2026, 11, 21),
+            end_date=date(2026, 11, 20),
+        )
+    assert invalid_dates.value.status_code == 422
+
+    all_tenant_ids = {
+        item["id"]
+        for item in (await service.list_payments(organization.id, limit=100))["items"]
+    }
+    assert "worklist-other-tenant-payment" not in all_tenant_ids
+
+    audit_after = (
+        await db_session.scalars(
+            select(AuditLog).where(AuditLog.organization_id == organization.id)
+        )
+    ).all()
+    assert len(audit_after) == len(audit_before)
