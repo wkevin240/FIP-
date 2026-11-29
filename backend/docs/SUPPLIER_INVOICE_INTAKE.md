@@ -67,8 +67,8 @@ bank has settled the payment and it does not create a journal entry.
 - Payments, allocations and reversals are append-only. Corrections are made by
   reversing a payment and recording a new one; existing allocation rows are
   retained as history.
-- Only active suppliers and approved invoices can participate in a payment
-  allocation.
+- A payment can only be recorded for an active supplier. An allocation must
+  target an approved invoice belonging to that same supplier.
 - Supplier, currency and date compatibility is checked before allocation.
 - Payment allocations cannot exceed the payment amount or the invoice's
   remaining approved amount. PostgreSQL repeats these checks in a trigger that

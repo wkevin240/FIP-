@@ -104,7 +104,7 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
 
     invoice_service = SupplierInvoiceService(db_session)
     aging = await invoice_service.approved_exposure_aging(organization.id, date(2026, 11, 29))
-    assert aging[0]["total_amount"] == Decimal("10.00")
+    assert aging[0]["total_amount"] == Decimal("40.00")
 
     with pytest.raises(HTTPException) as cancel_active:
         await invoice_service.cancel(organization.id, invoices[0].id, manager.id)

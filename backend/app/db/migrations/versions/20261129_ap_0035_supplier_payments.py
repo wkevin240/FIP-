@@ -180,6 +180,8 @@ def upgrade() -> None:
             RETURN NEW;
         END;
         $$;
+    """)
+    op.execute("""
         CREATE TRIGGER trg_supplier_payment_active_supplier
         BEFORE INSERT ON supplier_payments
         FOR EACH ROW EXECUTE FUNCTION enforce_supplier_payment_active_supplier();
@@ -258,6 +260,8 @@ def upgrade() -> None:
             RETURN NEW;
         END;
         $$;
+    """)
+    op.execute("""
         CREATE TRIGGER trg_supplier_payment_allocation_invariants
         BEFORE INSERT ON supplier_payment_allocations
         FOR EACH ROW EXECUTE FUNCTION enforce_supplier_payment_allocation();
@@ -281,6 +285,8 @@ def upgrade() -> None:
             RETURN NEW;
         END;
         $$;
+    """)
+    op.execute("""
         CREATE TRIGGER trg_supplier_payment_reversal_separation
         BEFORE INSERT ON supplier_payment_reversals
         FOR EACH ROW EXECUTE FUNCTION enforce_supplier_payment_reversal();
@@ -292,12 +298,18 @@ def upgrade() -> None:
             RAISE EXCEPTION '% is append-only', TG_TABLE_NAME USING ERRCODE = '55000';
         END;
         $$;
+    """)
+    op.execute("""
         CREATE TRIGGER trg_supplier_payments_append_only
         BEFORE UPDATE OR DELETE ON supplier_payments
         FOR EACH ROW EXECUTE FUNCTION reject_supplier_payment_mutation();
+    """)
+    op.execute("""
         CREATE TRIGGER trg_supplier_payment_allocations_append_only
         BEFORE UPDATE OR DELETE ON supplier_payment_allocations
         FOR EACH ROW EXECUTE FUNCTION reject_supplier_payment_mutation();
+    """)
+    op.execute("""
         CREATE TRIGGER trg_supplier_payment_reversals_append_only
         BEFORE UPDATE OR DELETE ON supplier_payment_reversals
         FOR EACH ROW EXECUTE FUNCTION reject_supplier_payment_mutation();
@@ -347,6 +359,8 @@ def upgrade() -> None:
             RETURN NEW;
         END;
         $$;
+    """)
+    op.execute("""
         CREATE TRIGGER trg_supplier_invoice_payment_invariants
         BEFORE UPDATE OF status, supplier_id, currency_code, total_amount, invoice_date, due_date
         ON supplier_invoices
