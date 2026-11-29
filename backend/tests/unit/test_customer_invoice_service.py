@@ -112,6 +112,102 @@ async def test_another_user_can_issue_and_audit_invoice():
     service.session.commit.assert_awaited_once()
 
 
+
+@pytest.mark.asyncio
+async def test_accounting_entry_uses_explicit_accounts_and_balances(monkeypatch):
+    invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED)
+    service = make_service(invoice=invoice)
+    captured = {}
+
+    class FakeJournalEntryService:
+        def __init__(self, session):
+            captured["session"] = session
+
+        async def create(self, organization_id, actor_id, data):
+            captured.update(organization_id=organization_id, actor_id=actor_id, data=data)
+            return "draft-journal"
+
+    monkeypatch.setattr(
+        "app.services.invoicing.customer_invoice_service.JournalEntryService",
+        FakeJournalEntryService,
+    )
+    from app.schemas.invoicing.customer_invoice import CustomerInvoiceAccountingEntryCreate
+
+    result = await service.create_accounting_entry(
+        "org-1",
+        "accountant-2",
+        "invoice-1",
+        CustomerInvoiceAccountingEntryCreate(
+            fiscal_period_id="period-1",
+            receivable_account_id="account-receivable",
+            revenue_account_id="account-revenue",
+            tax_account_id="account-tax",
+        ),
+    )
+
+    assert result == "draft-journal"
+    data = captured["data"]
+    assert data.entry_date == invoice.invoice_date
+    assert data.idempotency_key == "customer-invoice:invoice-1:recognition:v1"
+    assert [line.account_id for line in data.lines] == [
+        "account-receivable", "account-revenue", "account-tax"
+    ]
+    assert sum(line.debit for line in data.lines) == invoice.total_amount
+    assert sum(line.credit for line in data.lines) == invoice.subtotal + invoice.tax_amount
+
+
+@pytest.mark.asyncio
+async def test_accounting_entry_requires_issued_invoice():
+    service = make_service(invoice=invoice_entity(status=CustomerInvoiceStatus.DRAFT))
+    from app.schemas.invoicing.customer_invoice import CustomerInvoiceAccountingEntryCreate
+
+    with pytest.raises(HTTPException) as error:
+        await service.create_accounting_entry(
+            "org-1", "accountant-2", "invoice-1",
+            CustomerInvoiceAccountingEntryCreate(
+                fiscal_period_id="period-1",
+                receivable_account_id="ar",
+                revenue_account_id="revenue",
+                tax_account_id="tax",
+            ),
+        )
+    assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_accounting_entry_requires_tax_account_when_tax_is_positive():
+    service = make_service(invoice=invoice_entity(status=CustomerInvoiceStatus.ISSUED))
+    from app.schemas.invoicing.customer_invoice import CustomerInvoiceAccountingEntryCreate
+
+    with pytest.raises(HTTPException) as error:
+        await service.create_accounting_entry(
+            "org-1", "accountant-2", "invoice-1",
+            CustomerInvoiceAccountingEntryCreate(
+                fiscal_period_id="period-1",
+                receivable_account_id="ar",
+                revenue_account_id="revenue",
+            ),
+        )
+    assert error.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_accounting_entry_rejects_reused_account_mapping():
+    service = make_service(invoice=invoice_entity(status=CustomerInvoiceStatus.ISSUED))
+    from app.schemas.invoicing.customer_invoice import CustomerInvoiceAccountingEntryCreate
+
+    with pytest.raises(HTTPException) as error:
+        await service.create_accounting_entry(
+            "org-1", "accountant-2", "invoice-1",
+            CustomerInvoiceAccountingEntryCreate(
+                fiscal_period_id="period-1",
+                receivable_account_id="same",
+                revenue_account_id="same",
+                tax_account_id="tax",
+            ),
+        )
+    assert error.value.status_code == 422
+
 @pytest.mark.asyncio
 async def test_list_passes_tenant_and_filter_parameters():
     service = make_service()
