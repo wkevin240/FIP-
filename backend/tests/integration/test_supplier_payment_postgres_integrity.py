@@ -1,8 +1,16 @@
+import asyncio
 import os
+from datetime import date
+from decimal import Decimal
 from uuid import uuid4
 
 import asyncpg
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.schemas.supplier_payment import SupplierPaymentCreate
+from app.models.supplier_payment import SupplierPaymentMethod
+from app.services.supplier_payment_service import SupplierPaymentService
 
 
 async def _connection(admin: bool = False) -> asyncpg.Connection:
@@ -267,3 +275,154 @@ async def test_supplier_payment_postgres_guards_overallocation_reversal_and_invo
     finally:
         await transaction.rollback()
         await conn.close()
+
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_key_supplier_payment_returns_one_persisted_payment():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    database_uri = (
+        f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
+        f":{os.getenv('POSTGRES_PASSWORD', 'fip_password')}@{server}"
+        f":{os.getenv('POSTGRES_PORT', '5432')}/{os.getenv('POSTGRES_DB', 'fip_db')}"
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    suffix = uuid4().hex
+    organization_id = f"payment-idempotency-org-{suffix}"
+    actor_id = f"payment-idempotency-actor-{suffix}"
+    supplier_id = f"payment-idempotency-supplier-{suffix}"
+    idempotency_key = f"payment-idempotency-{suffix}"
+    payment_reference = f"PAY-{suffix[:20].upper()}"
+    blocker = await _connection(admin=True)
+    blocker_transaction = None
+    tasks = []
+
+    try:
+        await blocker.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id,
+            f"Payment idempotency {suffix}",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE)
+            """,
+            actor_id,
+            f"payment-idempotency-{suffix}@example.test",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, 'Idempotency integration supplier', TRUE, $4, $4)
+            """,
+            supplier_id,
+            organization_id,
+            f"P{suffix[:12].upper()}",
+            actor_id,
+        )
+
+        blocker_transaction = blocker.transaction()
+        await blocker_transaction.start()
+        await blocker.fetchrow(
+            """
+            SELECT id FROM suppliers
+            WHERE organization_id = $1 AND id = $2
+            FOR UPDATE
+            """,
+            organization_id,
+            supplier_id,
+        )
+
+        payment_data = SupplierPaymentCreate(
+            supplier_id=supplier_id,
+            payment_reference=payment_reference,
+            payment_date=date(2026, 11, 29),
+            currency_code="XAF",
+            amount=Decimal("125.50"),
+            payment_method=SupplierPaymentMethod.BANK_TRANSFER,
+        )
+
+        async def record_payment():
+            async with sessions() as session:
+                return await SupplierPaymentService(session).record_payment(
+                    organization_id, actor_id, payment_data, idempotency_key
+                )
+
+        tasks = [
+            asyncio.create_task(record_payment()),
+            asyncio.create_task(record_payment()),
+        ]
+
+        waiting = 0
+        for _ in range(200):
+            waiting = await blocker.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND wait_event_type = 'Lock'
+                  AND query ILIKE '%FROM suppliers%'
+                  AND query ILIKE '%FOR UPDATE%'
+                """
+            )
+            if waiting >= 2:
+                break
+            await asyncio.sleep(0.025)
+        assert waiting >= 2, "Both payment requests must reach the supplier row lock before release"
+
+        await blocker_transaction.commit()
+        blocker_transaction = None
+        first, second = await asyncio.gather(*tasks)
+
+        assert first["id"] == second["id"]
+        assert first["status"] == second["status"] == "UNAPPLIED"
+        assert await blocker.fetchval(
+            "SELECT count(*) FROM supplier_payments WHERE organization_id = $1",
+            organization_id,
+        ) == 1
+        assert await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+            WHERE organization_id = $1 AND action = 'SUPPLIER_PAYMENT_RECORDED'
+            """,
+            organization_id,
+        ) == 1
+    finally:
+        if blocker_transaction is not None:
+            await blocker_transaction.rollback()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await engine.dispose()
+        try:
+            await blocker.execute("SET session_replication_role = replica")
+            await blocker.execute(
+                "DELETE FROM audit_logs WHERE organization_id = $1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payments WHERE organization_id = $1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM suppliers WHERE organization_id = $1",
+                organization_id,
+            )
+            await blocker.execute("DELETE FROM users WHERE id = $1", actor_id)
+            await blocker.execute(
+                "DELETE FROM organizations WHERE id = $1",
+                organization_id,
+            )
+        finally:
+            await blocker.execute("SET session_replication_role = origin")
+            await blocker.close()
