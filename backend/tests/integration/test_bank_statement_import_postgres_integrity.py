@@ -1,3 +1,4 @@
+import hashlib
 import os
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -107,24 +108,29 @@ async def insert_import(
     row_count: int = 1,
     imported_count: int = 1,
     duplicate_count: int = 0,
+    source_content: bytes | None = None,
+    source_size_bytes: int | None = None,
+    content_hash: str | None = None,
 ) -> None:
     await connection.execute(
         """
         INSERT INTO bank_statement_imports (
             id, organization_id, treasury_bank_account_id, imported_by_user_id,
             idempotency_key, content_hash, source_filename, format_version,
-            row_count, imported_count, duplicate_count, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', 'CSV_V1', $7, $8, $9, 'COMPLETED')
+            row_count, imported_count, duplicate_count, status, source_content, source_size_bytes
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', 'CSV_V1', $7, $8, $9, 'COMPLETED', $10, $11)
         """,
         import_id,
         organization_id,
         bank_account_id,
         actor_id,
         idempotency_key,
-        "a" * 64,
+        content_hash or "a" * 64,
         row_count,
         imported_count,
         duplicate_count,
+        source_content,
+        source_size_bytes,
     )
 
 
@@ -233,6 +239,7 @@ async def test_bank_statement_schema_constraints_and_triggers_are_deployed():
                 "fk_bank_statement_import_lines_org_import": "f",
                 "fk_bank_statement_import_lines_org_transaction": "f",
                 "ck_bank_statement_imports_count_reconciliation": "c",
+                "ck_bank_statement_imports_source_evidence_integrity": "c",
             }
             for name, kind in required.items():
                 assert name in constraints, f"missing constraint: {name}"
@@ -493,5 +500,102 @@ async def test_bank_statement_import_cannot_cross_tenant_bank_profiles():
                         import_id=f"bank-import-{uuid4().hex}",
                         idempotency_key=f"bank-key-{uuid4().hex}",
                     )
+    finally:
+        await connection.close()
+
+
+
+@pytest.mark.asyncio
+async def test_original_statement_source_is_persisted_and_database_immutable():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(
+                connection
+            )
+            import_id = f"bank-import-source-{uuid4().hex}"
+            transaction_id = f"bank-transaction-source-{uuid4().hex}"
+            line_id = f"bank-line-source-{uuid4().hex}"
+            external_id = f"bank-source-{uuid4().hex}"
+            row_hash = "b" * 64
+            source_content = (
+                b"external_id,transaction_date,value_date,amount,description,reference\n"
+                b"BANK-SOURCE-1,2026-11-28,,125.00,Statement movement,REF-1\n"
+            )
+            source_hash = hashlib.sha256(source_content).hexdigest()
+
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                idempotency_key=f"source-key-{uuid4().hex}",
+                source_content=source_content,
+                source_size_bytes=len(source_content),
+                content_hash=source_hash,
+            )
+            await insert_transaction(
+                connection,
+                organization_id=organization_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                transaction_id=transaction_id,
+                external_id=external_id,
+                row_hash=row_hash,
+            )
+            await insert_line(
+                connection,
+                organization_id=organization_id,
+                import_id=import_id,
+                line_id=line_id,
+                transaction_id=transaction_id,
+                external_id=external_id,
+                row_hash=row_hash,
+            )
+            await connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+            stored_content = await connection.fetchval(
+                "SELECT source_content FROM bank_statement_imports WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                import_id,
+            )
+            stored_hash = await connection.fetchval(
+                "SELECT content_hash FROM bank_statement_imports WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                import_id,
+            )
+            assert bytes(stored_content) == source_content
+            assert stored_hash == source_hash
+            stored_size = await connection.fetchval(
+                "SELECT source_size_bytes FROM bank_statement_imports WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                import_id,
+            )
+            assert stored_size == len(source_content)
+
+            with pytest.raises(asyncpg.CheckViolationError):
+                async with connection.transaction():
+                    await insert_import(
+                        connection,
+                        organization_id=organization_id,
+                        actor_id=actor_id,
+                        bank_account_id=bank_account_id,
+                        import_id=f"bank-import-invalid-source-{uuid4().hex}",
+                        idempotency_key=f"invalid-source-key-{uuid4().hex}",
+                        source_content=source_content,
+                        source_size_bytes=len(source_content) + 1,
+                        content_hash=source_hash,
+                    )
+
+            with pytest.raises(asyncpg.PostgresError):
+                await connection.execute(
+                    "UPDATE bank_statement_imports SET source_content = $1 WHERE organization_id = $2 AND id = $3",
+                    b"tampered",
+                    organization_id,
+                    import_id,
+                )
     finally:
         await connection.close()

@@ -1,5 +1,6 @@
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import undefer
 
 from app.models.treasury.bank_account import TreasuryBankAccount
 from app.models.treasury.bank_statement_import import BankStatementImport, BankStatementImportLine
@@ -44,6 +45,20 @@ class BankStatementImportRepository:
     ) -> BankStatementImport | None:
         return await self.session.scalar(
             select(BankStatementImport).where(
+                BankStatementImport.organization_id == organization_id,
+                BankStatementImport.id == import_id,
+            )
+        )
+
+    async def get_import_with_source(
+        self,
+        organization_id: str,
+        import_id: str,
+    ) -> BankStatementImport | None:
+        return await self.session.scalar(
+            select(BankStatementImport)
+            .options(undefer(BankStatementImport.source_content))
+            .where(
                 BankStatementImport.organization_id == organization_id,
                 BankStatementImport.id == import_id,
             )

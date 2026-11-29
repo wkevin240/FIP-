@@ -4,7 +4,7 @@
 
 FIP peut enregistrer un profil de compte bancaire rattaché à un compte du grand livre, puis importer un relevé bancaire normalisé. Chaque lot, mouvement canonique et ligne source est conservé de façon append-only.
 
-L'import constitue une preuve de provenance fournie par l'opérateur, pas une confirmation directe de la banque. Le fichier CSV brut n'est pas conservé dans la base à ce stade : FIP conserve son SHA-256, son nom, les lignes normalisées et leurs hashes. L'original doit donc rester archivé dans un stockage documentaire contrôlé ; le hash seul n'est pas une copie du relevé. L'import ne rapproche pas automatiquement les mouvements avec les reçus clients, les factures, les paiements fournisseurs ou le grand livre. Il ne crée aucune écriture comptable et ne déduit aucune règle OHADA ou fiscale.
+L'import constitue une preuve de provenance fournie par l'opérateur, pas une confirmation directe de la banque. Depuis la migration `20261129_0033`, les nouveaux lots conservent les octets exacts du CSV dans `bank_statement_imports.source_content` (PostgreSQL `BYTEA`), dans la même transaction que les mouvements normalisés. Le blob est chargé paresseusement : les réponses de métadonnées ne relisent pas les octets du fichier. La taille est stockée séparément et contrôlée par une contrainte PostgreSQL qui impose la cohérence entre taille et contenu. La limite de 5 MiB est appliquée par l'API et par cette contrainte. Le hash SHA-256 est recalculé avant chaque restitution ; l'accès au fichier original est tenant-scopé, réservé à la permission `bank_statement:read`, non mis en cache et ajouté à la chaîne d'audit sous `BANK_STATEMENT_SOURCE_ACCESSED`. Les imports créés avant cette migration conservent uniquement leur hash et leurs données normalisées : le fichier original ne peut pas être reconstitué et aucune fausse pièce n'est créée. Le stockage en base facilite l'atomicité mais augmente la taille des sauvegardes ; une politique de rétention et une éventuelle migration vers un stockage objet contrôlé restent à définir. Le fichier fourni par l'opérateur ne constitue toujours pas une confirmation directe de la banque. L'import ne rapproche pas automatiquement les mouvements avec les reçus clients, les factures, les paiements fournisseurs ou le grand livre. Il ne crée aucune écriture comptable et ne déduit aucune règle OHADA ou fiscale.
 
 ## Enregistrer un compte bancaire
 
@@ -47,6 +47,10 @@ Le CSV doit utiliser exactement cet en-tête, dans cet ordre :
 
 Les colonnes supplémentaires, colonnes manquantes, lignes mal formées, identifiants répétés dans le fichier, montants non finis ou montants qui exigeraient un arrondi provoquent un rejet 422 sans import partiel. CSV_V1 ne transporte pas de solde d'ouverture, de solde de clôture ni de solde après mouvement : FIP ne vérifie donc pas encore la continuité arithmétique du relevé.
 
+## Restituer le fichier source original
+
+`GET /api/v1/treasury/bank-statements/imports/{import_id}/source` restitue les octets exacts du CSV conservé. L'endpoint exige `bank_statement:read`, vérifie à nouveau le SHA-256 avant l'envoi, utilise `Content-Disposition` en pièce jointe et des en-têtes `no-store` / `nosniff`. Chaque accès autorisé réussi ajoute `BANK_STATEMENT_SOURCE_ACCESSED` à la chaîne Audit. Les anciens lots dont `source_available` vaut `false` répondent 404 : aucun fichier n'est reconstruit à partir des lignes normalisées.
+
 ## Idempotence et doublons
 
 Le SHA-256 du fichier brut et le compte bancaire déterminent la requête idempotente. La répétition de la même clé avec le même compte et le même contenu retourne le lot initial. La réutilisation de la clé avec un autre compte ou un autre contenu est rejetée 409.
@@ -68,6 +72,7 @@ Les verrous transactionnels PostgreSQL sérialisent les imports concurrents par 
 
 - GET /api/v1/treasury/bank-accounts/
 - GET /api/v1/treasury/bank-statements/imports/{import_id}
+- GET /api/v1/treasury/bank-statements/imports/{import_id}/source (restitution du fichier original, si disponible)
 - GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions
 
 Les rôles Manager et Auditor disposent uniquement des permissions de lecture. Les rôles Accountant, Admin et Owner peuvent enregistrer un profil bancaire et importer un relevé.

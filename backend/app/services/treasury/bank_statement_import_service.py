@@ -168,6 +168,8 @@ class BankStatementImportService:
             "idempotency_key": statement_import.idempotency_key,
             "content_hash": statement_import.content_hash,
             "source_filename": statement_import.source_filename,
+            "source_available": statement_import.source_size_bytes is not None,
+            "source_size_bytes": statement_import.source_size_bytes,
             "format_version": statement_import.format_version,
             "row_count": statement_import.row_count,
             "imported_count": statement_import.imported_count,
@@ -258,6 +260,8 @@ class BankStatementImportService:
                 idempotency_key=idempotency_key,
                 content_hash=content_hash,
                 source_filename=filename,
+                source_content=content,
+                source_size_bytes=len(content),
                 format_version="CSV_V1",
                 row_count=len(rows),
                 imported_count=len(rows) - duplicate_count,
@@ -354,6 +358,55 @@ class BankStatementImportService:
         if statement_import is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bank statement import not found")
         return await self._serialize_import(organization_id, statement_import)
+
+    async def get_source(
+        self,
+        organization_id: str,
+        actor_id: str,
+        import_id: str,
+    ) -> tuple[str, bytes, str]:
+        statement_import = await self.repository.get_import_with_source(organization_id, import_id)
+        if statement_import is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Bank statement import not found",
+            )
+        if statement_import.source_content is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Original source file is not available for this import",
+            )
+
+        filename = statement_import.source_filename
+        content = bytes(statement_import.source_content)
+        actual_hash = hashlib.sha256(content).hexdigest()
+        if actual_hash != statement_import.content_hash:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Stored bank statement source failed integrity verification",
+            )
+
+        try:
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="BANK_STATEMENT_SOURCE_ACCESSED",
+                ),
+                entity_type="bank_statement_import",
+                entity_id=statement_import.id,
+                payload={
+                    "content_hash": actual_hash,
+                    "source_filename": statement_import.source_filename,
+                    "source_size_bytes": len(content),
+                },
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        return filename, content, actual_hash
 
     async def list_transactions(
         self,

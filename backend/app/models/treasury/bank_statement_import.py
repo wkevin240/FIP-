@@ -5,9 +5,12 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     String,
     UniqueConstraint,
 )
+
+from sqlalchemy.orm import deferred
 
 from app.db.base import Base
 
@@ -46,6 +49,12 @@ class BankStatementImport(Base):
             "content_hash ~ '^[0-9a-f]{64}$'",
             name="ck_bank_statement_imports_content_hash_sha256",
         ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "(source_content IS NULL AND source_size_bytes IS NULL) OR "
+            "(source_content IS NOT NULL AND source_size_bytes = octet_length(source_content) "
+            "AND source_size_bytes > 0 AND source_size_bytes <= 5242880)",
+            name="ck_bank_statement_imports_source_evidence_integrity",
+        ).ddl_if(dialect="postgresql"),
         Index(
             "ix_bank_statement_imports_org_account_created",
             "organization_id",
@@ -68,6 +77,8 @@ class BankStatementImport(Base):
     idempotency_key = Column(String(255), nullable=False)
     content_hash = Column(String(64), nullable=False)
     source_filename = Column(String(255), nullable=False)
+    source_content = deferred(Column(LargeBinary, nullable=True))
+    source_size_bytes = Column(Integer, nullable=True)
     format_version = Column(String(32), nullable=False, default="CSV_V1")
     row_count = Column(Integer, nullable=False)
     imported_count = Column(Integer, nullable=False)

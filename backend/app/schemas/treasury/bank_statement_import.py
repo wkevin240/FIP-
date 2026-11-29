@@ -44,6 +44,8 @@ class BankStatementImportResponse(BaseModel):
     idempotency_key: str
     content_hash: str
     source_filename: str
+    source_available: bool
+    source_size_bytes: int | None
     format_version: str
     row_count: int
     imported_count: int
