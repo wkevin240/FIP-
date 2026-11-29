@@ -1046,3 +1046,175 @@ class CustomerReceiptReconciliationService:
                 for status_name in statuses
             ],
         }
+
+
+    async def reconciliation_portfolio_summary(
+        self,
+        organization_id: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> dict:
+        """Return per-account reconciliation totals without combining currencies."""
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="start_date must not be after end_date",
+            )
+
+        (
+            latest_event,
+            latest_link,
+            latest_event_id,
+            latest_link_id,
+            reconciliation_status,
+        ) = self._reconciliation_status_components(organization_id)
+
+        transaction_conditions = [
+            BankTransaction.organization_id == organization_id,
+            BankTransaction.treasury_bank_account_id == TreasuryBankAccount.id,
+        ]
+        if start_date is not None:
+            transaction_conditions.append(
+                BankTransaction.transaction_date >= start_date
+            )
+        if end_date is not None:
+            transaction_conditions.append(
+                BankTransaction.transaction_date <= end_date
+            )
+
+        statement = (
+            select(
+                TreasuryBankAccount.id.label("treasury_bank_account_id"),
+                TreasuryBankAccount.bank_name.label("bank_name"),
+                TreasuryBankAccount.account_name.label("account_name"),
+                TreasuryBankAccount.currency_code.label("currency_code"),
+                TreasuryBankAccount.is_active.label("is_active"),
+                reconciliation_status.label("status"),
+                func.count(BankTransaction.id).label("transaction_count"),
+                func.coalesce(
+                    func.sum(BankTransaction.amount),
+                    Decimal("0.00"),
+                ).label("signed_amount"),
+                func.count(
+                    case((BankTransaction.amount > 0, BankTransaction.id))
+                ).label("inflow_count"),
+                func.count(
+                    case((BankTransaction.amount < 0, BankTransaction.id))
+                ).label("outflow_count"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (BankTransaction.amount > 0, BankTransaction.amount),
+                            else_=Decimal("0.00"),
+                        )
+                    ),
+                    Decimal("0.00"),
+                ).label("inflow_amount"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (BankTransaction.amount < 0, -BankTransaction.amount),
+                            else_=Decimal("0.00"),
+                        )
+                    ),
+                    Decimal("0.00"),
+                ).label("outflow_amount"),
+            )
+            .select_from(TreasuryBankAccount)
+            .outerjoin(BankTransaction, and_(*transaction_conditions))
+            .outerjoin(latest_event, latest_event.id == latest_event_id)
+            .outerjoin(latest_link, latest_link.id == latest_link_id)
+            .outerjoin(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == organization_id,
+                    JournalEntry.id == latest_link.journal_entry_id,
+                ),
+            )
+            .where(TreasuryBankAccount.organization_id == organization_id)
+            .group_by(
+                TreasuryBankAccount.id,
+                TreasuryBankAccount.bank_name,
+                TreasuryBankAccount.account_name,
+                TreasuryBankAccount.currency_code,
+                TreasuryBankAccount.is_active,
+                reconciliation_status,
+            )
+            .order_by(
+                TreasuryBankAccount.bank_name,
+                TreasuryBankAccount.account_name,
+                TreasuryBankAccount.id,
+                reconciliation_status,
+            )
+        )
+        rows = (await self.session.execute(statement)).all()
+
+        statuses = (
+            "NOT_APPLICABLE",
+            "UNMATCHED",
+            "PROPOSAL_PENDING",
+            "REJECTED",
+            "CONFIRMED_NOT_LINKED",
+            "LINKED_TO_POSTED_ENTRY",
+            "LINKED_ENTRY_REVERSED",
+            "REVERSED",
+            "INTEGRITY_CONFLICT",
+        )
+        accounts: dict[str, dict] = {}
+        for row in rows:
+            account_id = row.treasury_bank_account_id
+            account = accounts.setdefault(
+                account_id,
+                {
+                    "treasury_bank_account_id": account_id,
+                    "bank_name": row.bank_name,
+                    "account_name": row.account_name,
+                    "currency_code": row.currency_code,
+                    "is_active": bool(row.is_active),
+                    "transaction_count": 0,
+                    "inflow_count": 0,
+                    "outflow_count": 0,
+                    "inflow_amount": Decimal("0.00"),
+                    "outflow_amount": Decimal("0.00"),
+                    "net_movement": Decimal("0.00"),
+                    "status_totals": {
+                        status_name: {
+                            "transaction_count": 0,
+                            "signed_amount": Decimal("0.00"),
+                        }
+                        for status_name in statuses
+                    },
+                },
+            )
+            status_name = str(row.status)
+            signed_amount = Decimal(row.signed_amount or 0)
+            account["status_totals"][status_name] = {
+                "transaction_count": int(row.transaction_count),
+                "signed_amount": signed_amount,
+            }
+            account["transaction_count"] += int(row.transaction_count)
+            account["inflow_count"] += int(row.inflow_count or 0)
+            account["outflow_count"] += int(row.outflow_count or 0)
+            account["inflow_amount"] += Decimal(row.inflow_amount or 0)
+            account["outflow_amount"] += Decimal(row.outflow_amount or 0)
+            account["net_movement"] += signed_amount
+
+        account_rows = []
+        for account in accounts.values():
+            account["status_totals"] = [
+                {
+                    "status": status_name,
+                    **account["status_totals"][status_name],
+                }
+                for status_name in statuses
+            ]
+            account_rows.append(account)
+
+        return {
+            "organization_id": organization_id,
+            "start_date": start_date,
+            "end_date": end_date,
+            "account_count": len(account_rows),
+            "accounts": account_rows,
+        }

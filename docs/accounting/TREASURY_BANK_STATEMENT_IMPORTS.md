@@ -403,3 +403,32 @@ d'audit. Le test PostgreSQL via FastAPI/JWT vérifie les totaux, la ventilation
 par état, les filtres de dates, le résultat vide, l'isolation tenant,
 l'authentification et l'absence de mutation du journal Audit.
 
+
+
+## Synthèse de portefeuille de trésorerie — rapprochement client / banque
+
+L'endpoint en lecture seule suivant consolide les indicateurs de rapprochement
+de tous les comptes bancaires d'une organisation :
+
+`GET /api/v1/treasury/bank-statements/customer-reconciliation/portfolio-summary`
+
+Permission : `treasury_receipt_matching:read`.
+
+Les paramètres facultatifs `start_date` et `end_date` filtrent les dates
+d'opération avec des bornes inclusives. La réponse retourne une ligne par
+compte bancaire, y compris les comptes sans mouvement dans la période. Chaque
+ligne conserve sa propre devise et expose les entrées, les sorties, le
+mouvement net signé et la ventilation par état.
+
+Aucun total monétaire n'est calculé entre comptes : les montants de devises
+différentes ne sont jamais additionnés. Les comptes inactifs restent visibles
+avec leur indicateur `is_active`, afin de ne pas masquer l'historique d'un
+compte désactivé. Un compte sans mouvement retourne des compteurs et montants
+nuls pour tous les états.
+
+La projection est calculée dans une instruction SQL groupée à partir du même
+composant de classification que la file et la synthèse par compte. Elle ne
+crée aucune proposition, décision, allocation, écriture ou entrée d'audit.
+Le test PostgreSQL via FastAPI/JWT vérifie l'isolation tenant, les devises
+séparées, les comptes sans mouvement, les bornes de dates, l'authentification
+et l'absence de mutation du journal Audit.

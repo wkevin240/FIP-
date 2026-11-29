@@ -76,3 +76,30 @@ class BankReconciliationWorklistSummaryResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+
+
+class BankReconciliationPortfolioAccountSummaryResponse(BaseModel):
+    treasury_bank_account_id: str
+    bank_name: str | None
+    account_name: str
+    currency_code: str
+    is_active: bool
+    transaction_count: int
+    inflow_count: int
+    outflow_count: int
+    inflow_amount: Decimal
+    outflow_amount: Decimal
+    net_movement: Decimal
+    status_totals: list[BankReconciliationWorklistStatusTotal]
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class BankReconciliationPortfolioSummaryResponse(BaseModel):
+    organization_id: str
+    start_date: date | None
+    end_date: date | None
+    account_count: int
+    accounts: list[BankReconciliationPortfolioAccountSummaryResponse]
+
+    model_config = ConfigDict(extra="forbid")

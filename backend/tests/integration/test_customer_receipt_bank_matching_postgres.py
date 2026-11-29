@@ -2420,3 +2420,199 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             {"organization_id": context["organization_id"]},
         )
         assert audit_count_after == audit_count_before
+
+
+@pytest.mark.asyncio
+async def test_postgres_customer_reconciliation_portfolio_summary_keeps_accounts_and_currencies_separate():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        foreign_context = await create_bank_context(session, f"{suffix}-foreign")
+
+        portfolio_accounts = [
+            {
+                "ledger_id": f"portfolio-eur-ledger-{suffix}",
+                "ledger_code": f"E{suffix[:10].upper()}",
+                "bank_id": f"portfolio-eur-bank-{suffix}",
+                "bank_name": "Portfolio EUR bank",
+                "account_name": "EUR operating",
+                "currency_code": "EUR",
+                "is_active": True,
+            },
+            {
+                "ledger_id": f"portfolio-usd-ledger-{suffix}",
+                "ledger_code": f"U{suffix[:10].upper()}",
+                "bank_id": f"portfolio-usd-bank-{suffix}",
+                "bank_name": "Portfolio USD bank",
+                "account_name": "USD reserve",
+                "currency_code": "USD",
+                "is_active": False,
+            },
+        ]
+        for account in portfolio_accounts:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO accounts (
+                        id, organization_id, code, name, is_active,
+                        account_type, level, path
+                    ) VALUES (
+                        :id, :organization_id, :code, :name,
+                        TRUE, 'ASSET', 1, '/BANK/'
+                    )
+                    """
+                ),
+                {
+                    "id": account["ledger_id"],
+                    "organization_id": context["organization_id"],
+                    "code": account["ledger_code"],
+                    "name": f"{account['currency_code']} bank ledger",
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO treasury_bank_accounts (
+                        id, organization_id, ledger_account_id, bank_name,
+                        account_name, currency_code, is_active, created_by
+                    ) VALUES (
+                        :id, :organization_id, :ledger_account_id, :bank_name,
+                        :account_name, :currency_code, :is_active, :actor_id
+                    )
+                    """
+                ),
+                {
+                    "id": account["bank_id"],
+                    "organization_id": context["organization_id"],
+                    "ledger_account_id": account["ledger_id"],
+                    "bank_name": account["bank_name"],
+                    "account_name": account["account_name"],
+                    "currency_code": account["currency_code"],
+                    "is_active": account["is_active"],
+                    "actor_id": context["actor_id"],
+                },
+            )
+
+        eur_context = {
+            **context,
+            "bank_account_id": portfolio_accounts[0]["bank_id"],
+        }
+        await add_bank_movement(
+            session,
+            eur_context,
+            suffix=f"{suffix}-eur-outflow",
+            reference=None,
+            amount=Decimal("-30.00"),
+            transaction_date=date(2026, 11, 28),
+        )
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+        audit_count_before = await session.scalar(
+            text(
+                "SELECT COUNT(*) FROM audit_logs WHERE organization_id = :organization_id"
+            ),
+            {"organization_id": context["organization_id"]},
+        )
+        token = create_access_token(
+            context["actor_id"],
+            context["organization_id"],
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        path = (
+            "/api/v1/treasury/bank-statements/"
+            "customer-reconciliation/portfolio-summary"
+        )
+
+        async with authenticated_api_client(session) as client:
+            response = await client.get(path, headers=headers)
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["organization_id"] == context["organization_id"]
+            assert body["account_count"] == 3
+            assert body["start_date"] is None
+            assert body["end_date"] is None
+
+            by_account = {
+                item["treasury_bank_account_id"]: item for item in body["accounts"]
+            }
+            assert set(by_account) == {
+                context["bank_account_id"],
+                portfolio_accounts[0]["bank_id"],
+                portfolio_accounts[1]["bank_id"],
+            }
+            assert foreign_context["bank_account_id"] not in by_account
+
+            xaf = by_account[context["bank_account_id"]]
+            assert xaf["currency_code"] == "XAF"
+            assert xaf["transaction_count"] == 1
+            assert xaf["inflow_count"] == 1
+            assert xaf["outflow_count"] == 0
+            assert Decimal(xaf["inflow_amount"]) == Decimal("125.00")
+            assert Decimal(xaf["outflow_amount"]) == Decimal("0.00")
+            assert Decimal(xaf["net_movement"]) == Decimal("125.00")
+            assert Decimal(xaf["net_movement"]) == (
+                Decimal(xaf["inflow_amount"]) - Decimal(xaf["outflow_amount"])
+            )
+
+            eur = by_account[portfolio_accounts[0]["bank_id"]]
+            assert eur["currency_code"] == "EUR"
+            assert eur["transaction_count"] == 1
+            assert eur["inflow_count"] == 0
+            assert eur["outflow_count"] == 1
+            assert Decimal(eur["inflow_amount"]) == Decimal("0.00")
+            assert Decimal(eur["outflow_amount"]) == Decimal("30.00")
+            assert Decimal(eur["net_movement"]) == Decimal("-30.00")
+            eur_statuses = {item["status"]: item for item in eur["status_totals"]}
+            assert eur_statuses["NOT_APPLICABLE"]["transaction_count"] == 1
+            assert Decimal(eur_statuses["NOT_APPLICABLE"]["signed_amount"]) == Decimal(
+                "-30.00"
+            )
+
+            usd = by_account[portfolio_accounts[1]["bank_id"]]
+            assert usd["currency_code"] == "USD"
+            assert usd["is_active"] is False
+            assert usd["transaction_count"] == 0
+            assert usd["inflow_count"] == 0
+            assert usd["outflow_count"] == 0
+            assert Decimal(usd["inflow_amount"]) == Decimal("0.00")
+            assert Decimal(usd["outflow_amount"]) == Decimal("0.00")
+            assert Decimal(usd["net_movement"]) == Decimal("0.00")
+            assert all(
+                item["transaction_count"] == 0
+                and Decimal(item["signed_amount"]) == Decimal("0.00")
+                for item in usd["status_totals"]
+            )
+
+            filtered = await client.get(
+                path,
+                params={"start_date": "2026-11-28", "end_date": "2026-11-28"},
+                headers=headers,
+            )
+            assert filtered.status_code == 200, filtered.text
+            filtered_accounts = {
+                item["treasury_bank_account_id"]: item
+                for item in filtered.json()["accounts"]
+            }
+            assert filtered_accounts[context["bank_account_id"]]["transaction_count"] == 1
+            assert filtered_accounts[portfolio_accounts[0]["bank_id"]]["transaction_count"] == 1
+            assert filtered_accounts[portfolio_accounts[1]["bank_id"]]["transaction_count"] == 0
+
+            invalid_range = await client.get(
+                path,
+                params={"start_date": "2026-11-29", "end_date": "2026-11-28"},
+                headers=headers,
+            )
+            assert invalid_range.status_code == 422
+            unauthenticated = await client.get(path)
+            assert unauthenticated.status_code == 401
+
+        audit_count_after = await session.scalar(
+            text(
+                "SELECT COUNT(*) FROM audit_logs WHERE organization_id = :organization_id"
+            ),
+            {"organization_id": context["organization_id"]},
+        )
+        assert audit_count_after == audit_count_before
