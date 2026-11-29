@@ -2337,9 +2337,16 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             assert Decimal(summary["inflow_amount"]) == Decimal("250.00")
             assert Decimal(summary["outflow_amount"]) == Decimal("25.00")
             assert Decimal(summary["net_movement"]) == Decimal("225.00")
+            assert Decimal(summary["net_movement"]) == (
+                Decimal(summary["inflow_amount"])
+                - Decimal(summary["outflow_amount"])
+            )
             status_totals = {
                 item["status"]: item for item in summary["status_totals"]
             }
+            assert sum(
+                item["transaction_count"] for item in status_totals.values()
+            ) == summary["transaction_count"]
             assert status_totals["PROPOSAL_PENDING"]["transaction_count"] == 1
             assert Decimal(
                 status_totals["PROPOSAL_PENDING"]["signed_amount"]
