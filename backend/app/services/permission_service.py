@@ -20,19 +20,21 @@ class PermissionService:
             "supplier:create", "supplier:read", "supplier:update",
             "supplier_invoice:create", "supplier_invoice:read", "supplier_invoice:update",
             "supplier_invoice:approve", "supplier_invoice:cancel",
+            "supplier_payment:create", "supplier_payment:read", "supplier_payment:allocate",
         }),
         MembershipRole.MANAGER.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
             "journal:read", "journal_entry:read", "ledger:read",
             "profitability_mapping:read", "balance_sheet_mapping:read",
             "customer:read", "supplier:read", "supplier_invoice:read", "supplier_invoice:approve", "supplier_invoice:cancel",
+            "supplier_payment:read", "supplier_payment:reverse",
         }),
         MembershipRole.USER.value: frozenset(),
         MembershipRole.AUDITOR.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
             "journal:read", "journal_entry:read", "ledger:read",
             "profitability_mapping:read", "balance_sheet_mapping:read", "audit:read",
-            "customer:read", "supplier:read", "supplier_invoice:read",
+            "customer:read", "supplier:read", "supplier_invoice:read", "supplier_payment:read",
         }),
     }
 

@@ -22,6 +22,9 @@ from app.models import (
     ProfitabilityAccountMapping,
     Role,
     Supplier,
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentReversal,
     User,
 )
 

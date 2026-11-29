@@ -14,6 +14,7 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
     supplier = SimpleNamespace(legal_name="Supplier One")
     invoices = [
         SimpleNamespace(
+            id="invoice-1",
             supplier_id="supplier-1",
             supplier=supplier,
             currency_code="XAF",
@@ -22,6 +23,7 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
             status=SupplierInvoiceStatus.APPROVED,
         ),
         SimpleNamespace(
+            id="invoice-2",
             supplier_id="supplier-1",
             supplier=supplier,
             currency_code="XAF",
@@ -30,6 +32,7 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
             status=SupplierInvoiceStatus.APPROVED,
         ),
         SimpleNamespace(
+            id="invoice-3",
             supplier_id="supplier-1",
             supplier=supplier,
             currency_code="USD",
@@ -44,7 +47,15 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
             assert organization_id == "org-1"
             return invoices
 
-    service = SupplierInvoiceService(None)  # type: ignore[arg-type]
+    class FakeResult:
+        def all(self):
+            return []
+
+    class FakeSession:
+        async def execute(self, statement):
+            return FakeResult()
+
+    service = SupplierInvoiceService(FakeSession())  # type: ignore[arg-type]
     service.repository = FakeRepository()
 
     rows = await service.approved_exposure_aging("org-1", as_of)

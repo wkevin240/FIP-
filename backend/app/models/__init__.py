@@ -9,6 +9,11 @@ from app.models.audit.audit_log import AuditLog
 from app.models.customer import Customer
 from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentReversal,
+)
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.fiscal_period import FiscalPeriod
@@ -19,6 +24,7 @@ from app.models.accounting.balance_sheet_mapping import BalanceSheetAccountMappi
 
 __all__ = [
     "Organization", "User", "OrganizationMembership", "Role", "Permission", "AuditLog", "Customer", "Supplier", "SupplierInvoice",
+    "SupplierPayment", "SupplierPaymentAllocation", "SupplierPaymentReversal",
     "Account", "FiscalYear", "FiscalPeriod", "JournalEntry", "JournalEntryLine",
     "LedgerPosting", "ProfitabilityAccountMapping", "BalanceSheetAccountMapping",
 ]
