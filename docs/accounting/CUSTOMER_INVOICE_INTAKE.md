@@ -42,7 +42,7 @@ Content-Type: application/json
 
 The response is a `DRAFT` journal entry. A different user with `journal_entry:post` permission must call `POST /api/v1/accounting/journal-entries/{entry_id}/post`. Only after that succeeds are ledger postings created.
 
-**Currency limitation:** journal lines currently store amounts without a currency dimension or exchange-rate conversion. This workflow must only be used when the invoice amounts are already expressed in the organization's accounting currency. Foreign-currency valuation and exchange differences are not implemented.
+**Currency limitation:** journal lines currently store amounts without a currency dimension or exchange-rate conversion. This workflow must only be used after the operator independently confirms that invoice amounts are already expressed in the organization's accounting currency. FIP does not currently store or validate an organization's base currency, and foreign-currency valuation and exchange differences are not implemented.
 
 Endpoints are under `/api/v1/customer-invoices`: create, list/filter, read, update a draft, and issue a draft. The invoice lifecycle permissions are granted to owners, admins and accountants; managers and auditors have read access.
 
