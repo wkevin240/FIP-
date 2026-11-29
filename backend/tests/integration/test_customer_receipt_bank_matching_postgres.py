@@ -4,6 +4,7 @@ All rows are created inside one transaction and rolled back. The suite exercises
 the real SQLAlchemy repository/service against PostgreSQL, not SQLite substitutes.
 """
 
+import asyncio
 import hashlib
 import os
 from contextlib import asynccontextmanager
@@ -16,7 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError
 from fastapi import HTTPException
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.services.treasury.customer_receipt_matching_service import (
@@ -24,6 +25,15 @@ from app.services.treasury.customer_receipt_matching_service import (
 )
 from app.services.treasury.customer_receipt_reconciliation_service import (
     CustomerReceiptReconciliationService,
+)
+from app.schemas.accounting.journal_entry import (
+    JournalEntryCreate,
+    JournalEntryLineCreate,
+    JournalEntryReverse,
+)
+from app.services.accounting.journal_entry_service import JournalEntryService
+from app.services.treasury.customer_receipt_ledger_link_service import (
+    CustomerReceiptLedgerLinkService,
 )
 
 
@@ -739,7 +749,7 @@ async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_a
                 )
         with pytest.raises(DBAPIError):
             async with session.begin_nested():
-                await session.execute(text("TRUNCATE bank_reconciliation_events"))
+                await session.execute(text("TRUNCATE bank_reconciliation_events, bank_reconciliation_ledger_links"))
 
 
 @pytest.mark.asyncio
@@ -865,3 +875,930 @@ async def test_postgres_reconciliation_rejects_cross_tenant_receipts_and_actors(
                     actor_id=tenant_b["actor_id"],
                     idempotency_key="cross-tenant-actor",
                 )
+
+
+
+async def create_journal_entry_for_bank_receipt(
+    session: AsyncSession,
+    context: dict[str, str],
+    suffix: str,
+    *,
+    amount: Decimal = Decimal("125.00"),
+    post: bool = True,
+) -> tuple[str, str | None]:
+    fiscal_year_id = f"ledger-link-year-{context['organization_id']}"
+    fiscal_period_id = f"ledger-link-period-{context['organization_id']}"
+    counterpart_account_id = f"ledger-link-counterpart-{suffix}"
+    bank_ledger_account_id = await session.scalar(
+        text(
+            "SELECT ledger_account_id FROM treasury_bank_accounts "
+            "WHERE organization_id = :organization_id AND id = :bank_account_id"
+        ),
+        {
+            "organization_id": context["organization_id"],
+            "bank_account_id": context["bank_account_id"],
+        },
+    )
+
+    existing_year_id = await session.scalar(
+        text(
+            "SELECT id FROM fiscal_years "
+            "WHERE organization_id = :organization_id AND id = :id"
+        ),
+        {
+            "organization_id": context["organization_id"],
+            "id": fiscal_year_id,
+        },
+    )
+    if existing_year_id is None:
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_years (
+                    id, name, start_date, end_date, organization_id, status,
+                    created_at, updated_at
+                ) VALUES (
+                    :id, 'FY-2026', '2026-01-01', '2026-12-31',
+                    :organization_id, 'OPEN', NOW(), NOW()
+                )
+                """
+            ),
+            {
+                "id": fiscal_year_id,
+                "organization_id": context["organization_id"],
+            },
+        )
+    existing_period_id = await session.scalar(
+        text(
+            "SELECT id FROM fiscal_periods "
+            "WHERE organization_id = :organization_id AND id = :id"
+        ),
+        {
+            "organization_id": context["organization_id"],
+            "id": fiscal_period_id,
+        },
+    )
+    if existing_period_id is None:
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_periods (
+                    id, name, start_date, end_date, status, fiscal_year_id,
+                    organization_id, created_at, updated_at
+                ) VALUES (
+                    :id, 'November-2026', '2026-11-01', '2026-11-30',
+                    'OPEN', :fiscal_year_id, :organization_id, NOW(), NOW()
+                )
+                """
+            ),
+            {
+                "id": fiscal_period_id,
+                "fiscal_year_id": fiscal_year_id,
+                "organization_id": context["organization_id"],
+            },
+        )
+    await session.execute(
+        text(
+            """
+            INSERT INTO accounts (
+                id, organization_id, code, name, is_active,
+                account_type, level, path, created_at, updated_at
+            ) VALUES (
+                :id, :organization_id, :code, 'Receipt counterpart account',
+                TRUE, 'LIABILITY', 1, '/RECEIPT/', NOW(), NOW()
+            )
+            """
+        ),
+        {
+            "id": counterpart_account_id,
+            "organization_id": context["organization_id"],
+            "code": f"R{hashlib.sha256(suffix.encode('utf-8')).hexdigest()[:12].upper()}",
+        },
+    )
+
+    entry = await JournalEntryService(session).create(
+        context["organization_id"],
+        context["actor_id"],
+        JournalEntryCreate(
+            fiscal_period_id=fiscal_period_id,
+            entry_date=date(2026, 11, 28),
+            reference=f"RCPT-{suffix[:12].upper()}",
+            description=f"Bank receipt posting {suffix}",
+            idempotency_key=f"journal-link-{suffix}",
+            lines=[
+                JournalEntryLineCreate(
+                    account_id=bank_ledger_account_id,
+                    debit=amount,
+                    credit=Decimal("0.00"),
+                ),
+                JournalEntryLineCreate(
+                    account_id=counterpart_account_id,
+                    debit=Decimal("0.00"),
+                    credit=amount,
+                ),
+            ],
+        ),
+    )
+    if not post:
+        return entry.id, None
+
+    poster_id = await add_matching_actor(
+        session,
+        context["organization_id"],
+        f"{suffix}-poster",
+        role="ACCOUNTANT",
+    )
+    await JournalEntryService(session).post(
+        context["organization_id"],
+        entry.id,
+        poster_id,
+    )
+    return entry.id, poster_id
+
+
+async def create_confirmed_receipt_match(
+    session: AsyncSession,
+    context: dict[str, str],
+    suffix: str,
+) -> tuple[str, dict, str]:
+    receipt_id = await add_receipt(
+        session,
+        context,
+        suffix=f"{suffix}-receipt",
+        receipt_number=f"RCPT-LINK-{suffix[:10].upper()}",
+    )
+    confirmer_id = await add_matching_actor(
+        session,
+        context["organization_id"],
+        f"{suffix}-confirmer",
+        role="MANAGER",
+    )
+    transaction_id = f"match-transaction-{context['organization_id'].removeprefix('match-org-')}-initial"
+    reconciliation = CustomerReceiptReconciliationService(session)
+    proposal = await reconciliation.propose(
+        context["organization_id"],
+        context["actor_id"],
+        context["bank_account_id"],
+        transaction_id,
+        receipt_id,
+        f"proposal-ledger-link-{suffix}",
+    )
+    confirmation = await reconciliation.confirm(
+        context["organization_id"],
+        confirmer_id,
+        context["bank_account_id"],
+        transaction_id,
+        proposal["id"],
+        f"confirm-ledger-link-{suffix}",
+    )
+    return receipt_id, confirmation, confirmer_id
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_is_idempotent_append_only_and_replaceable_after_journal_reversal():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, confirmer_id = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-linker",
+            role="ACCOUNTANT",
+        )
+        journal_entry_id, poster_id = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-first"
+        )
+        assert poster_id is not None
+
+        service = CustomerReceiptLedgerLinkService(session)
+        link = await service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-{suffix}-1",
+        )
+        repeated = await service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-{suffix}-1",
+        )
+        assert link["journal_entry_status"] == "POSTED"
+        assert link["link_sequence"] == 1
+        assert repeated["id"] == link["id"]
+        assert link["evidence"]["verification"]["source_sha256_verified"] is True
+        assert link["evidence"]["verification"]["journal_lines_match_ledger_postings"] is True
+
+        with pytest.raises(HTTPException) as same_confirmer_error:
+            await service.link_posted_entry(
+                context["organization_id"],
+                confirmer_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                journal_entry_id,
+                f"ledger-link-{suffix}-same-confirmer",
+            )
+        assert same_confirmer_error.value.status_code == 403
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE bank_reconciliation_ledger_links "
+                        "SET idempotency_key = 'tampered' WHERE id = :link_id"
+                    ),
+                    {"link_id": link["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "DELETE FROM bank_reconciliation_ledger_links WHERE id = :link_id"
+                    ),
+                    {"link_id": link["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(text("TRUNCATE bank_reconciliation_ledger_links"))
+
+        await JournalEntryService(session).reverse(
+            context["organization_id"],
+            journal_entry_id,
+            poster_id,
+            JournalEntryReverse(idempotency_key=f"reverse-ledger-link-{suffix}"),
+        )
+        replacement_entry_id, replacement_poster_id = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-replacement"
+        )
+        assert replacement_poster_id is not None
+        replacement = await service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            replacement_entry_id,
+            f"ledger-link-{suffix}-2",
+        )
+        assert replacement["link_sequence"] == 2
+        assert replacement["previous_link_id"] == link["id"]
+
+        history = await service.list_links(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+        )
+        assert [item["journal_entry_status"] for item in history] == [
+            "REVERSED",
+            "POSTED",
+        ]
+        assert [item["link_sequence"] for item in history] == [1, 2]
+
+        audit_valid, audit_count = await AuditLogRepository(session).inspect_organization_chain(
+            context["organization_id"]
+        )
+        assert audit_valid is True
+        assert audit_count == 9
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_rejects_unposted_and_mismatched_journal_entries_at_service_and_database():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, _ = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-linker",
+            role="ACCOUNTANT",
+        )
+        service = CustomerReceiptLedgerLinkService(session)
+
+        draft_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session,
+            context,
+            f"{suffix}-draft",
+            post=False,
+        )
+        with pytest.raises(HTTPException) as draft_error:
+            await service.link_posted_entry(
+                context["organization_id"],
+                linker_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                draft_entry_id,
+                f"ledger-link-{suffix}-draft",
+            )
+        assert draft_error.value.status_code == 409
+
+        wrong_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session,
+            context,
+            f"{suffix}-wrong-amount",
+            amount=Decimal("124.00"),
+            post=True,
+        )
+        with pytest.raises(HTTPException) as amount_error:
+            await service.link_posted_entry(
+                context["organization_id"],
+                linker_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                wrong_entry_id,
+                f"ledger-link-{suffix}-wrong-amount",
+            )
+        assert amount_error.value.status_code == 409
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO bank_reconciliation_ledger_links (
+                            id, created_at, updated_at, organization_id,
+                            reconciliation_event_id, journal_entry_id,
+                            link_sequence, previous_link_id, actor_id,
+                            idempotency_key, request_hash, linked_at, evidence_json
+                        ) VALUES (
+                            :id, NOW(), NOW(), :organization_id,
+                            :event_id, :journal_entry_id, 1, NULL, :actor_id,
+                            :idempotency_key, :request_hash, :linked_at, '{}'
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"direct-invalid-link-{suffix}",
+                        "organization_id": context["organization_id"],
+                        "event_id": confirmation["id"],
+                        "journal_entry_id": wrong_entry_id,
+                        "actor_id": linker_id,
+                        "idempotency_key": f"direct-invalid-{suffix}",
+                        "request_hash": hashlib.sha256(
+                            f"direct-invalid-{suffix}".encode("utf-8")
+                        ).hexdigest(),
+                        "linked_at": datetime.now(timezone.utc),
+                    },
+                )
+
+        link_count = await session.scalar(
+            text(
+                "SELECT COUNT(*) FROM bank_reconciliation_ledger_links "
+                "WHERE organization_id = :organization_id"
+            ),
+            {"organization_id": context["organization_id"]},
+        )
+        assert link_count == 0
+
+
+# Exercise the real FastAPI router and JWT/tenant dependencies against PostgreSQL.
+from httpx import ASGITransport, AsyncClient
+
+from app.core.security import create_access_token
+from app.db.session import get_db
+from app.main import app
+
+
+@asynccontextmanager
+async def authenticated_api_client(session: AsyncSession):
+    previous_overrides = app.dependency_overrides.copy()
+
+    async def override_get_db():
+        yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://fip.test",
+        ) as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+
+
+def ledger_link_api_path(
+    bank_account_id: str,
+    transaction_id: str,
+    confirmation_event_id: str,
+) -> str:
+    return (
+        "/api/v1/treasury/bank-statements/accounts/"
+        f"{bank_account_id}/transactions/{transaction_id}/customer-reconciliation/"
+        f"confirmations/{confirmation_event_id}/ledger-links"
+    )
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_api_creates_idempotently_and_reads_history():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, _ = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-api-linker",
+            role="ACCOUNTANT",
+        )
+        journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-api-first"
+        )
+        conflicting_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-api-conflict"
+        )
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+        token = create_access_token(linker_id, context["organization_id"])
+        headers = {"Authorization": f"Bearer {token}"}
+        path = ledger_link_api_path(
+            context["bank_account_id"],
+            f"match-transaction-{suffix}-initial",
+            confirmation["id"],
+        )
+        payload = {
+            "journal_entry_id": journal_entry_id,
+            "idempotency_key": f"api-ledger-link-{suffix}",
+        }
+
+        async with authenticated_api_client(session) as client:
+            created = await client.post(path, json=payload, headers=headers)
+            assert created.status_code == 201, created.text
+            created_body = created.json()
+            assert created_body["journal_entry_id"] == journal_entry_id
+            assert created_body["journal_entry_status"] == "POSTED"
+            assert created_body["link_sequence"] == 1
+            assert created_body["evidence"]["verification"]["source_sha256_verified"] is True
+
+            repeated = await client.post(path, json=payload, headers=headers)
+            assert repeated.status_code == 201, repeated.text
+            assert repeated.json()["id"] == created_body["id"]
+
+            conflicting_retry = await client.post(
+                path,
+                json={
+                    "journal_entry_id": conflicting_entry_id,
+                    "idempotency_key": payload["idempotency_key"],
+                },
+                headers=headers,
+            )
+            assert conflicting_retry.status_code == 409, conflicting_retry.text
+
+            history = await client.get(path, headers=headers)
+            assert history.status_code == 200, history.text
+            history_body = history.json()
+            assert len(history_body) == 1
+            assert history_body[0]["id"] == created_body["id"]
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_api_enforces_authentication_permissions_and_tenant_scope():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix_a = uuid4().hex
+        suffix_b = uuid4().hex
+        tenant_a = await create_bank_context(session, suffix_a)
+        tenant_b = await create_bank_context(session, suffix_b)
+        _, confirmation, manager_id = await create_confirmed_receipt_match(
+            session, tenant_a, suffix_a
+        )
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+        manager_token = create_access_token(manager_id, tenant_a["organization_id"])
+        manager_headers = {"Authorization": f"Bearer {manager_token}"}
+        own_path = ledger_link_api_path(
+            tenant_a["bank_account_id"],
+            f"match-transaction-{suffix_a}-initial",
+            confirmation["id"],
+        )
+        foreign_path = ledger_link_api_path(
+            tenant_b["bank_account_id"],
+            f"match-transaction-{suffix_b}-initial",
+            "foreign-confirmation-id",
+        )
+
+        async with authenticated_api_client(session) as client:
+            unauthenticated = await client.get(own_path)
+            assert unauthenticated.status_code == 401
+
+            manager_write = await client.post(
+                own_path,
+                json={
+                    "journal_entry_id": "not-reached-because-of-rbac",
+                    "idempotency_key": f"manager-must-not-link-{suffix_a}",
+                },
+                headers=manager_headers,
+            )
+            assert manager_write.status_code == 403
+
+            foreign_read = await client.get(foreign_path, headers=manager_headers)
+            assert foreign_read.status_code == 404
+
+
+
+async def cleanup_committed_test_tenant(engine, organization_id: str) -> None:
+    """Remove the short-lived committed tenant used by multi-connection tests.
+
+    The integration fixture must commit setup rows so independent PostgreSQL
+    connections can see them. Cleanup is isolated to the generated tenant and
+    bypasses append-only/FK triggers only on this test-owned connection.
+    """
+    async with engine.begin() as connection:
+        await connection.execute(
+            text("SET LOCAL session_replication_role = 'replica'")
+        )
+        user_ids = (
+            await connection.execute(
+                text(
+                    "SELECT user_id FROM public.organization_memberships "
+                    "WHERE organization_id = :organization_id"
+                ),
+                {"organization_id": organization_id},
+            )
+        ).scalars().all()
+
+        # JournalEntryLine is the only fixture child table without its own
+        # organization_id column; remove it before tenant-scoped parent rows.
+        await connection.execute(
+            text(
+                """
+                DELETE FROM public.journal_entry_lines
+                 WHERE journal_entry_id IN (
+                    SELECT id FROM public.journal_entries
+                     WHERE organization_id = :organization_id
+                 )
+                """
+            ),
+            {"organization_id": organization_id},
+        )
+
+        tenant_tables = (
+            await connection.execute(
+                text(
+                    """
+                    SELECT c.table_name
+                      FROM information_schema.columns AS c
+                      JOIN information_schema.tables AS t
+                        ON t.table_schema = c.table_schema
+                       AND t.table_name = c.table_name
+                     WHERE c.table_schema = 'public'
+                       AND t.table_type = 'BASE TABLE'
+                       AND c.column_name = 'organization_id'
+                       AND c.table_name <> 'organizations'
+                     ORDER BY c.table_name
+                    """
+                )
+            )
+        ).scalars().all()
+        for table_name in tenant_tables:
+            quoted_table = table_name.replace('"', '""')
+            await connection.execute(
+                text(
+                    f'DELETE FROM public."{quoted_table}" '
+                    "WHERE organization_id = :organization_id"
+                ),
+                {"organization_id": organization_id},
+            )
+
+        for user_id in user_ids:
+            await connection.execute(
+                text("DELETE FROM public.users WHERE id = :user_id"),
+                {"user_id": user_id},
+            )
+        await connection.execute(
+            text("DELETE FROM public.organizations WHERE id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_concurrent_duplicate_requests_are_idempotent_across_connections():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=0,
+    )
+    session_factory = async_sessionmaker(
+        engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    organization_id: str | None = None
+
+    try:
+        async with session_factory() as setup_session:
+            suffix = uuid4().hex
+            context = await create_bank_context(setup_session, suffix)
+            _, confirmation, _ = await create_confirmed_receipt_match(
+                setup_session,
+                context,
+                suffix,
+            )
+            linker_id = await add_matching_actor(
+                setup_session,
+                context["organization_id"],
+                f"{suffix}-concurrent-linker",
+                role="ACCOUNTANT",
+            )
+            journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+                setup_session,
+                context,
+                f"{suffix}-concurrent",
+            )
+            await setup_session.commit()
+            organization_id = context["organization_id"]
+
+        transaction_id = f"match-transaction-{suffix}-initial"
+        idempotency_key = f"ledger-link-concurrent-{suffix}"
+        start = asyncio.Event()
+        ready: asyncio.Queue[int] = asyncio.Queue()
+
+        async def concurrent_request() -> tuple[int, dict | Exception]:
+            async with session_factory() as session:
+                backend_pid = int(
+                    await session.scalar(text("SELECT pg_backend_pid()"))
+                )
+                await ready.put(backend_pid)
+                await start.wait()
+                try:
+                    result = await CustomerReceiptLedgerLinkService(
+                        session
+                    ).link_posted_entry(
+                        organization_id,
+                        linker_id,
+                        context["bank_account_id"],
+                        transaction_id,
+                        confirmation["id"],
+                        journal_entry_id,
+                        idempotency_key,
+                    )
+                    return backend_pid, result
+                except Exception as exc:
+                    return backend_pid, exc
+
+        tasks = [
+            asyncio.create_task(concurrent_request()),
+            asyncio.create_task(concurrent_request()),
+        ]
+        backend_pids = [await ready.get(), await ready.get()]
+        start.set()
+        outcomes = await asyncio.gather(*tasks)
+
+        # Both requests hold distinct physical PostgreSQL connections while
+        # waiting at the barrier; this is not a same-session concurrency test.
+        assert len(set(backend_pids)) == 2
+        assert all(not isinstance(result, Exception) for _, result in outcomes)
+
+        first_result = outcomes[0][1]
+        second_result = outcomes[1][1]
+        assert isinstance(first_result, dict)
+        assert isinstance(second_result, dict)
+        assert first_result["id"] == second_result["id"]
+        assert first_result["link_sequence"] == 1
+        assert second_result["link_sequence"] == 1
+
+        async with session_factory() as verify_session:
+            persisted_links = (
+                await verify_session.execute(
+                    text(
+                        """
+                        SELECT id
+                          FROM public.bank_reconciliation_ledger_links
+                         WHERE organization_id = :organization_id
+                           AND reconciliation_event_id = :event_id
+                        """
+                    ),
+                    {
+                        "organization_id": organization_id,
+                        "event_id": confirmation["id"],
+                    },
+                )
+            ).scalars().all()
+            audit_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*)
+                      FROM public.audit_logs
+                     WHERE organization_id = :organization_id
+                       AND action = 'BANK_RECONCILIATION_LEDGER_LINKED'
+                    """
+                ),
+                {"organization_id": organization_id},
+            )
+
+        assert persisted_links == [first_result["id"]]
+        assert audit_count == 1
+
+        # A different idempotency key is a new command, not a replay. The
+        # already-active link must prevent a second accounting association.
+        async with session_factory() as conflict_session:
+            with pytest.raises(HTTPException) as conflict:
+                await CustomerReceiptLedgerLinkService(
+                    conflict_session
+                ).link_posted_entry(
+                    organization_id,
+                    linker_id,
+                    context["bank_account_id"],
+                    transaction_id,
+                    confirmation["id"],
+                    journal_entry_id,
+                    f"{idempotency_key}-different-command",
+                )
+            assert conflict.value.status_code == 409
+    finally:
+        try:
+            if organization_id is not None:
+                await cleanup_committed_test_tenant(engine, organization_id)
+        finally:
+            await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_postgres_reconciliation_ledger_link_blocks_reversal_until_journal_entry_is_reversed():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, _ = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-ledger-linker",
+            role="ACCOUNTANT",
+        )
+        journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-linked-entry"
+        )
+        link_service = CustomerReceiptLedgerLinkService(session)
+        link = await link_service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-reversal-guard-{suffix}",
+        )
+        assert link["journal_entry_status"] == "POSTED"
+
+        reconciliation_service = CustomerReceiptReconciliationService(session)
+        reconciliation_reverser_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-reconciliation-reverser",
+            role="MANAGER",
+        )
+        with pytest.raises(HTTPException) as active_link_error:
+            await reconciliation_service.reverse(
+                context["organization_id"],
+                reconciliation_reverser_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                f"reverse-reconciliation-before-ledger-{suffix}",
+                "The linked journal entry has not yet been reversed",
+            )
+        assert active_link_error.value.status_code == 409
+
+        history_before = await reconciliation_service.history(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+        )
+        assert [event["event_type"] for event in history_before] == [
+            "PROPOSED",
+            "CONFIRMED",
+        ]
+
+        # Exercise the database guard independently of the application service.
+        # Direct SQL must not bypass the requirement to reverse the linked entry.
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO bank_reconciliation_events (
+                            id, organization_id, bank_transaction_id, receipt_id,
+                            event_sequence, event_type, previous_event_id, actor_id,
+                            idempotency_key, occurred_at, reason, matching_basis,
+                            evidence_json
+                        ) VALUES (
+                            :id, :organization_id, :transaction_id, :receipt_id,
+                            3, 'REVERSED', :previous_event_id, :actor_id,
+                            :idempotency_key, :occurred_at, :reason, NULL, NULL
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"direct-reversal-{suffix}",
+                        "organization_id": context["organization_id"],
+                        "transaction_id": transaction_id,
+                        "receipt_id": confirmation["receipt_id"],
+                        "previous_event_id": confirmation["id"],
+                        "actor_id": reconciliation_reverser_id,
+                        "idempotency_key": f"direct-reversal-{suffix}",
+                        "occurred_at": datetime.now(timezone.utc),
+                        "reason": "Direct SQL must respect the linked journal state",
+                    },
+                )
+
+        reversal_actor_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-journal-reverser",
+            role="ACCOUNTANT",
+        )
+        await JournalEntryService(session).reverse(
+            context["organization_id"],
+            journal_entry_id,
+            reversal_actor_id,
+            JournalEntryReverse(
+                idempotency_key=f"reverse-linked-journal-{suffix}"
+            ),
+        )
+
+        reversed_event = await reconciliation_service.reverse(
+            context["organization_id"],
+            reconciliation_reverser_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            f"reverse-reconciliation-after-ledger-{suffix}",
+            "The linked journal entry was reversed first",
+        )
+        assert reversed_event["event_type"] == "REVERSED"
+
+        history_after = await reconciliation_service.history(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+        )
+        assert [event["event_type"] for event in history_after] == [
+            "PROPOSED",
+            "CONFIRMED",
+            "REVERSED",
+        ]
+
+        link_history = await link_service.list_links(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+        )
+        assert len(link_history) == 1
+        assert link_history[0]["journal_entry_status"] == "REVERSED"
+
+        audit_valid, _ = await AuditLogRepository(session).inspect_organization_chain(
+            context["organization_id"]
+        )
+        assert audit_valid is True
+

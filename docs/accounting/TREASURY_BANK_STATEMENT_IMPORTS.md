@@ -166,3 +166,103 @@ La base PostgreSQL verrouille le mouvement et le reçu, impose la séquence et l
 Séparation des rôles actuelle : Accountant peut proposer ; Manager peut confirmer, rejeter et renverser ; Auditor dispose de la lecture seule ; Owner et Admin conservent leurs permissions globales. Le contrôle maker-checker reste aussi appliqué par PostgreSQL pour les accès SQL directs. Après un rejet ou un renversement, une nouvelle proposition peut être enregistrée comme nouvel événement ; aucun historique n'est écrasé.
 
 Ce workflow n'alloue pas le reçu à une facture, ne crée pas de paiement, ne poste aucune écriture et ne modifie pas le grand livre. Le rapprochement signifie uniquement qu'un utilisateur autorisé a confirmé la correspondance opérationnelle entre les deux sources. Il ne certifie pas l'authenticité bancaire du fichier importé.
+
+
+## Liaison entre rapprochement confirmé et grand livre
+
+Le rapprochement confirmé peut désormais être relié à une écriture déjà
+comptabilisée. Cette opération ne crée ni ne poste d'écriture : elle établit
+une preuve de provenance entre l'événement de rapprochement et un
+`JournalEntry` dont le statut est déjà `POSTED`.
+
+Routes :
+
+- POST `/api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions/{transaction_id}/customer-reconciliation/confirmations/{confirmation_event_id}/ledger-links`
+- GET `.../customer-reconciliation/confirmations/{confirmation_event_id}/ledger-links`
+
+La création du lien est réservée à Accountant via
+`treasury_receipt_matching:link_ledger`. Manager et Auditor disposent de la
+lecture ; Owner et Admin conservent leurs permissions globales.
+
+Avant d'enregistrer le lien, le service et PostgreSQL vérifient notamment :
+
+- que l'événement est la confirmation active la plus récente du mouvement ;
+- que le fichier source original est conservé et que ses octets correspondent
+  à son empreinte SHA-256 enregistrée ;
+- que le mouvement est un encaissement positif et que son montant/devise
+  correspondent toujours au reçu et au compte bancaire ;
+- que l'écriture est déjà `POSTED`, que son créateur et son comptabilisateur
+  sont distincts, et que sa date appartient à une période fiscale du même tenant ;
+- que chaque ligne du journal possède exactement sa ligne de grand livre ;
+- que le compte général associé au compte bancaire est débité une seule fois
+  du montant exact du mouvement, sans autre débit, et que le total crédité
+  est égal au même montant ;
+- que l'auteur du lien est un membre actif du tenant et n'est pas le
+  confirmateur du rapprochement.
+
+Le registre `bank_reconciliation_ledger_links` est append-only et tenant-scopé.
+Une écriture déjà liée doit être renversée avant qu'un lien de remplacement
+puisse être créé ; le nouveau lien conserve alors le numéro de séquence et
+l'identifiant du lien précédent. Le statut courant de l'écriture liée
+(`POSTED` ou `REVERSED`) reste visible dans l'historique. Tant que le dernier
+lien pointe vers une écriture `POSTED`, la confirmation de rapprochement ne
+peut pas être renversée. L'écriture liée doit d'abord être renversée ; la
+décision de rapprochement peut ensuite être renversée par un acteur autorisé.
+Cette règle est contrôlée par le service et par un trigger PostgreSQL, avec le
+verrou du mouvement bancaire comme point de sérialisation commun.
+
+Le compte de contrepartie n'est pas déduit d'un code OHADA ni choisi
+automatiquement. Il reste dans l'écriture existante, soumise au processus
+comptable déjà en place. Les écritures multi-débits, les écarts de date,
+l'absence du fichier original ou les lignes de grand livre incohérentes sont
+refusés. Le grand livre n'est pas modifié par la création du lien.
+
+Cette liaison prouve une cohérence entre les données conservées par FIP ; elle
+ne certifie pas indépendamment l'authenticité du relevé transmis par
+l'opérateur et ne constitue pas une confirmation bancaire externe.
+
+
+## Contrat API PostgreSQL de la liaison au grand livre
+
+La suite `backend/tests/integration/test_customer_receipt_bank_matching_postgres.py`
+exerce également les routes HTTP de liaison au grand livre à travers
+l'application FastAPI et le moteur PostgreSQL réel. Elle utilise un jeton
+d'accès signé, les dépendances d'authentification et de permission de
+production, ainsi que la portée tenant issue de l'adhésion active. Seule la
+dépendance de session est redirigée vers la transaction PostgreSQL annulée
+du test.
+
+Les scénarios vérifient la création HTTP (201), la répétition idempotente,
+le rejet d'une clé d'idempotence réutilisée avec une autre écriture (409),
+la lecture de l'historique, le refus d'une écriture par le rôle Manager
+(403), l'exigence d'authentification (401) et l'absence de divulgation d'un
+mouvement appartenant à un autre tenant (404).
+
+Ces tests ne remplacent pas un test de concurrence multi-connexion. Ils
+vérifient le contrat HTTP, l'authentification, les permissions et les
+transactions PostgreSQL dans une seule session de test isolée.
+
+
+## Concurrence multi-connexion du lien comptable
+
+Le contrat PostgreSQL inclut un scénario exécuté avec deux sessions SQLAlchemy
+et deux PID PostgreSQL distincts. Les deux requêtes démarrent simultanément
+pour le même rapprochement confirmé, la même écriture déjà postée et la même
+clé d'idempotence.
+
+Le résultat attendu est une seule ligne persistée dans
+`bank_reconciliation_ledger_links`, le même identifiant retourné aux deux
+appelants et un seul événement `BANK_RECONCILIATION_LEDGER_LINKED` dans la
+chaîne d'audit. Une nouvelle commande avec une autre clé d'idempotence doit
+être refusée tant que le lien précédent reste actif.
+
+Comme le service valide le lien en verrouillant d'abord le mouvement bancaire,
+ce test exerce la sérialisation sur des connexions physiques indépendantes et
+vérifie que le replay concurrent ne crée ni deuxième lien ni deuxième
+événement d'audit.
+
+Pour rendre les lignes visibles aux deux connexions, le test crée
+temporairement un tenant isolé et valide ses fixtures. Un nettoyage ciblé
+supprime ensuite toutes les lignes de ce tenant et ses utilisateurs. Le
+nettoyage est limité au test PostgreSQL CI ; il ne fait pas partie du code
+applicatif et n'est jamais exécuté sur une base métier.
