@@ -228,3 +228,44 @@ async def test_bank_profile_rejects_inactive_ledger_account(db_session: AsyncSes
         )
     )
     assert profile_count == 0
+
+
+
+@pytest.mark.asyncio
+async def test_original_source_is_returned_byte_for_byte_and_access_is_audited(
+    db_session: AsyncSession,
+):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    service = BankStatementImportService(db_session)
+    original = CSV.encode("utf-8")
+
+    imported = await service.import_csv(
+        organization_id,
+        actor_id,
+        bank_account.id,
+        "source-evidence-key",
+        "november-statement.csv",
+        original,
+    )
+
+    assert imported["source_available"] is True
+    assert imported["source_size_bytes"] == len(original)
+
+    filename, returned, content_hash = await service.get_source(
+        organization_id,
+        actor_id,
+        imported["id"],
+    )
+
+    assert filename == "november-statement.csv"
+    assert returned == original
+    assert content_hash == imported["content_hash"]
+
+    access_count = await db_session.scalar(
+        select(func.count(AuditLog.id)).where(
+            AuditLog.organization_id == organization_id,
+            AuditLog.action == "BANK_STATEMENT_SOURCE_ACCESSED",
+        )
+    )
+    assert access_count == 1
