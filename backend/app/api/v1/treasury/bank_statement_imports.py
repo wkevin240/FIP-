@@ -1,4 +1,7 @@
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, File, Form, Header, Query, UploadFile, status
+from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import CurrentTenant, require_permission
@@ -48,6 +51,30 @@ async def read_bank_statement_import(
     service: BankStatementImportService = Depends(get_service),
 ) -> BankStatementImportResponse:
     return await service.get_import(tenant.organization_id, import_id)
+
+
+@router.get("/imports/{import_id}/source", response_class=Response)
+async def read_bank_statement_import_source(
+    import_id: str,
+    tenant: CurrentTenant = Depends(require_permission("bank_statement:read")),
+    service: BankStatementImportService = Depends(get_service),
+) -> Response:
+    filename, content, content_hash = await service.get_source(
+        tenant.organization_id,
+        tenant.user_id,
+        import_id,
+    )
+    return Response(
+        content=content,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
+            "Cache-Control": "private, no-store",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "ETag": f'"{content_hash}"',
+        },
+    )
 
 
 @router.get(
