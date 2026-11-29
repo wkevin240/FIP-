@@ -1655,3 +1655,150 @@ async def test_postgres_ledger_link_concurrent_duplicate_requests_are_idempotent
                 await cleanup_committed_test_tenant(engine, organization_id)
         finally:
             await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_postgres_reconciliation_ledger_link_blocks_reversal_until_journal_entry_is_reversed():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, _ = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-ledger-linker",
+            role="ACCOUNTANT",
+        )
+        journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-linked-entry"
+        )
+        link_service = CustomerReceiptLedgerLinkService(session)
+        link = await link_service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-reversal-guard-{suffix}",
+        )
+        assert link["journal_entry_status"] == "POSTED"
+
+        reconciliation_service = CustomerReceiptReconciliationService(session)
+        reconciliation_reverser_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-reconciliation-reverser",
+            role="MANAGER",
+        )
+        with pytest.raises(HTTPException) as active_link_error:
+            await reconciliation_service.reverse(
+                context["organization_id"],
+                reconciliation_reverser_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                f"reverse-reconciliation-before-ledger-{suffix}",
+                "The linked journal entry has not yet been reversed",
+            )
+        assert active_link_error.value.status_code == 409
+
+        history_before = await reconciliation_service.history(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+        )
+        assert [event["event_type"] for event in history_before] == [
+            "PROPOSED",
+            "CONFIRMED",
+        ]
+
+        # Exercise the database guard independently of the application service.
+        # Direct SQL must not bypass the requirement to reverse the linked entry.
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO bank_reconciliation_events (
+                            id, organization_id, bank_transaction_id, receipt_id,
+                            event_sequence, event_type, previous_event_id, actor_id,
+                            idempotency_key, occurred_at, reason, matching_basis,
+                            evidence_json
+                        ) VALUES (
+                            :id, :organization_id, :transaction_id, :receipt_id,
+                            3, 'REVERSED', :previous_event_id, :actor_id,
+                            :idempotency_key, :occurred_at, :reason, NULL, NULL
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"direct-reversal-{suffix}",
+                        "organization_id": context["organization_id"],
+                        "transaction_id": transaction_id,
+                        "receipt_id": confirmation["receipt_id"],
+                        "previous_event_id": confirmation["id"],
+                        "actor_id": reconciliation_reverser_id,
+                        "idempotency_key": f"direct-reversal-{suffix}",
+                        "occurred_at": datetime.now(timezone.utc),
+                        "reason": "Direct SQL must respect the linked journal state",
+                    },
+                )
+
+        reversal_actor_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-journal-reverser",
+            role="ACCOUNTANT",
+        )
+        await JournalEntryService(session).reverse(
+            context["organization_id"],
+            journal_entry_id,
+            reversal_actor_id,
+            JournalEntryReverse(
+                idempotency_key=f"reverse-linked-journal-{suffix}"
+            ),
+        )
+
+        reversed_event = await reconciliation_service.reverse(
+            context["organization_id"],
+            reconciliation_reverser_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            f"reverse-reconciliation-after-ledger-{suffix}",
+            "The linked journal entry was reversed first",
+        )
+        assert reversed_event["event_type"] == "REVERSED"
+
+        history_after = await reconciliation_service.history(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+        )
+        assert [event["event_type"] for event in history_after] == [
+            "PROPOSED",
+            "CONFIRMED",
+            "REVERSED",
+        ]
+
+        link_history = await link_service.list_links(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+        )
+        assert len(link_history) == 1
+        assert link_history[0]["journal_entry_status"] == "REVERSED"
+
+        audit_valid, _ = await AuditLogRepository(session).inspect_organization_chain(
+            context["organization_id"]
+        )
+        assert audit_valid is True
+

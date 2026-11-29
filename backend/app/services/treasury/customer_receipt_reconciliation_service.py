@@ -4,11 +4,16 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException, status
+from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.audit_context import AuditContext
+from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.treasury.bank_reconciliation_event import BankReconciliationEvent
+from app.models.treasury.bank_reconciliation_ledger_link import (
+    BankReconciliationLedgerLink,
+)
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.treasury.bank_reconciliation_event_repository import (
     BankReconciliationEventRepository,
@@ -261,6 +266,34 @@ class CustomerReceiptReconciliationService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reconciliation event not found")
         if latest.event_type != expected_previous_type:
             raise self._conflict("The reconciliation event is no longer in a state that accepts this decision")
+
+        # A confirmed reconciliation may already support an immutable ledger link.
+        # Keep the bank movement as the serialization root shared with link creation,
+        # then lock the latest link and its journal entry before allowing a reversal.
+        if event_type == "REVERSED":
+            latest_link = await self.session.scalar(
+                select(BankReconciliationLedgerLink)
+                .where(
+                    BankReconciliationLedgerLink.organization_id == organization_id,
+                    BankReconciliationLedgerLink.reconciliation_event_id == previous_event_id,
+                )
+                .order_by(desc(BankReconciliationLedgerLink.link_sequence))
+                .limit(1)
+                .with_for_update()
+            )
+            if latest_link is not None:
+                linked_entry_status = await self.session.scalar(
+                    select(JournalEntry.status)
+                    .where(
+                        JournalEntry.organization_id == organization_id,
+                        JournalEntry.id == latest_link.journal_entry_id,
+                    )
+                    .with_for_update()
+                )
+                if linked_entry_status != JournalEntryStatus.REVERSED:
+                    raise self._conflict(
+                        "The linked journal entry must be reversed before reversing the reconciliation"
+                    )
 
         event = BankReconciliationEvent(
             id=str(uuid4()),

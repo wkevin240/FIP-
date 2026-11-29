@@ -204,7 +204,12 @@ Le registre `bank_reconciliation_ledger_links` est append-only et tenant-scopé.
 Une écriture déjà liée doit être renversée avant qu'un lien de remplacement
 puisse être créé ; le nouveau lien conserve alors le numéro de séquence et
 l'identifiant du lien précédent. Le statut courant de l'écriture liée
-(`POSTED` ou `REVERSED`) reste visible dans l'historique.
+(`POSTED` ou `REVERSED`) reste visible dans l'historique. Tant que le dernier
+lien pointe vers une écriture `POSTED`, la confirmation de rapprochement ne
+peut pas être renversée. L'écriture liée doit d'abord être renversée ; la
+décision de rapprochement peut ensuite être renversée par un acteur autorisé.
+Cette règle est contrôlée par le service et par un trigger PostgreSQL, avec le
+verrou du mouvement bancaire comme point de sérialisation commun.
 
 Le compte de contrepartie n'est pas déduit d'un code OHADA ni choisi
 automatiquement. Il reste dans l'écriture existante, soumise au processus
