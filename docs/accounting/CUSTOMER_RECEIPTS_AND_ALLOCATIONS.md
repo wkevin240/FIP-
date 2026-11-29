@@ -27,6 +27,7 @@ The receipt number is unique within an organization. Allocation requests require
 - An allocation can be fully reversed once by a different actor from the original allocator. A reversal stores the original allocation identity, amount, actor, timestamp and mandatory reason; it never edits or deletes the source allocation.
 - Reversed allocations are excluded from receipt and invoice operational balance calculations, and the PostgreSQL allocation guard releases the corresponding capacity under the same receipt-then-invoice lock order.
 - Receipt creation and allocation each append an audit event in the same database transaction.
+- Receipt creation, allocation and allocation reversal are also guarded in PostgreSQL: the acting user and organization membership must both be active for the same tenant at insert time. The trigger share-locks both identity rows so concurrent deactivation cannot race a financial write.
 
 ## API
 
