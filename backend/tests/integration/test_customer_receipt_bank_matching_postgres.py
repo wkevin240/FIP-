@@ -885,8 +885,8 @@ async def create_journal_entry_for_bank_receipt(
     amount: Decimal = Decimal("125.00"),
     post: bool = True,
 ) -> tuple[str, str | None]:
-    fiscal_year_id = f"ledger-link-year-{suffix}"
-    fiscal_period_id = f"ledger-link-period-{suffix}"
+    fiscal_year_id = f"ledger-link-year-{context['organization_id']}"
+    fiscal_period_id = f"ledger-link-period-{context['organization_id']}"
     counterpart_account_id = f"ledger-link-counterpart-{suffix}"
     bank_ledger_account_id = await session.scalar(
         text(
@@ -899,43 +899,63 @@ async def create_journal_entry_for_bank_receipt(
         },
     )
 
-    await session.execute(
+    existing_year_id = await session.scalar(
         text(
-            """
-            INSERT INTO fiscal_years (
-                id, name, start_date, end_date, organization_id, status,
-                created_at, updated_at
-            ) VALUES (
-                :id, :name, '2026-01-01', '2026-12-31', :organization_id,
-                'OPEN', NOW(), NOW()
-            )
-            """
+            "SELECT id FROM fiscal_years "
+            "WHERE organization_id = :organization_id AND id = :id"
         ),
         {
+            "organization_id": context["organization_id"],
             "id": fiscal_year_id,
-            "name": f"FY-{suffix}",
-            "organization_id": context["organization_id"],
         },
     )
-    await session.execute(
+    if existing_year_id is None:
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_years (
+                    id, name, start_date, end_date, organization_id, status,
+                    created_at, updated_at
+                ) VALUES (
+                    :id, 'FY-2026', '2026-01-01', '2026-12-31',
+                    :organization_id, 'OPEN', NOW(), NOW()
+                )
+                """
+            ),
+            {
+                "id": fiscal_year_id,
+                "organization_id": context["organization_id"],
+            },
+        )
+    existing_period_id = await session.scalar(
         text(
-            """
-            INSERT INTO fiscal_periods (
-                id, name, start_date, end_date, status, fiscal_year_id,
-                organization_id, created_at, updated_at
-            ) VALUES (
-                :id, :name, '2026-11-01', '2026-11-30', 'OPEN',
-                :fiscal_year_id, :organization_id, NOW(), NOW()
-            )
-            """
+            "SELECT id FROM fiscal_periods "
+            "WHERE organization_id = :organization_id AND id = :id"
         ),
         {
-            "id": fiscal_period_id,
-            "name": f"November-{suffix}",
-            "fiscal_year_id": fiscal_year_id,
             "organization_id": context["organization_id"],
+            "id": fiscal_period_id,
         },
     )
+    if existing_period_id is None:
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_periods (
+                    id, name, start_date, end_date, status, fiscal_year_id,
+                    organization_id, created_at, updated_at
+                ) VALUES (
+                    :id, 'November-2026', '2026-11-01', '2026-11-30',
+                    'OPEN', :fiscal_year_id, :organization_id, NOW(), NOW()
+                )
+                """
+            ),
+            {
+                "id": fiscal_period_id,
+                "fiscal_year_id": fiscal_year_id,
+                "organization_id": context["organization_id"],
+            },
+        )
     await session.execute(
         text(
             """
