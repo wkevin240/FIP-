@@ -135,7 +135,7 @@ async def test_invoice_balance_reports_partial_settlement():
 
 
 @pytest.mark.asyncio
-async def test_invoice_balance_reports_paid_when_fully_allocated():
+async def test_invoice_balance_reports_fully_allocated():
     invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED)
     result = CustomerInvoiceService._balance_payload(invoice, Decimal("119.25"))
     assert result["allocated_amount"] == Decimal("119.25")
