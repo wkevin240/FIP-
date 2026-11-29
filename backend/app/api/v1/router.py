@@ -12,6 +12,7 @@ from app.api.v1.accounting.profitability_mappings import router as profitability
 from app.api.v1.audit import router as audit_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.invoicing.customer_invoices import router as customer_invoices_router
+from app.api.v1.invoicing.customer_receipts import router as customer_receipts_router
 
 api_router = APIRouter()
 api_router.include_router(accounts_router, prefix="/accounting/accounts", tags=["Accounting - Accounts"])
@@ -26,4 +27,4 @@ api_router.include_router(balance_sheet_mappings_router, prefix="/accounting/bal
 api_router.include_router(audit_router, prefix="/accounting/audit", tags=["Accounting - Audit"])
 api_router.include_router(customers_router, prefix="/customers", tags=["Customers"])
 api_router.include_router(customer_invoices_router, prefix="/customer-invoices", tags=["Customer Invoices"])
-
+api_router.include_router(customer_receipts_router, prefix="/customer-receipts", tags=["Customer Receipts"])

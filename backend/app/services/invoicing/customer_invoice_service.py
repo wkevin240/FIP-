@@ -43,11 +43,57 @@ class CustomerInvoiceService:
             "issued_by": invoice.issued_by,
         }
 
+    @staticmethod
+    def _balance_payload(invoice: CustomerInvoice, allocated_amount: Decimal) -> dict:
+        total = Decimal(invoice.total_amount)
+        if invoice.status != CustomerInvoiceStatus.ISSUED:
+            allocated = Decimal("0.00")
+            outstanding = None
+            allocation_status = "NOT_ISSUED"
+        else:
+            allocated = Decimal(allocated_amount)
+            outstanding = total - allocated
+            if allocated == 0:
+                allocation_status = "UNALLOCATED"
+            elif outstanding == 0:
+                allocation_status = "FULLY_ALLOCATED"
+            else:
+                allocation_status = "PARTIALLY_ALLOCATED"
+        return {
+            "id": invoice.id,
+            "organization_id": invoice.organization_id,
+            "customer_id": invoice.customer_id,
+            "invoice_number": invoice.invoice_number,
+            "invoice_date": invoice.invoice_date,
+            "due_date": invoice.due_date,
+            "currency_code": invoice.currency_code,
+            "subtotal": Decimal(invoice.subtotal),
+            "tax_amount": Decimal(invoice.tax_amount),
+            "total_amount": total,
+            "status": invoice.status,
+            "issued_at": invoice.issued_at,
+            "issued_by": invoice.issued_by,
+            "created_by": invoice.created_by,
+            "updated_by": invoice.updated_by,
+            "created_at": invoice.created_at,
+            "updated_at": invoice.updated_at,
+            "allocated_amount": allocated,
+            "outstanding_amount": outstanding,
+            "allocation_status": allocation_status,
+        }
+
     async def get(self, organization_id: str, invoice_id: str) -> CustomerInvoice:
         invoice = await self.repository.get(organization_id, invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
         return invoice
+
+    async def get_with_balance(self, organization_id: str, invoice_id: str) -> dict:
+        invoice = await self.repository.get(organization_id, invoice_id)
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        allocated = await self.repository.sum_allocated_for_invoice(organization_id, invoice_id)
+        return self._balance_payload(invoice, allocated)
 
     async def list(
         self,
@@ -67,6 +113,26 @@ class CustomerInvoiceService:
             status=invoice_status,
             due_before=due_before,
         )
+
+    async def list_with_balance(
+        self,
+        organization_id: str,
+        *,
+        skip: int,
+        limit: int,
+        customer_id: str | None = None,
+        invoice_status: CustomerInvoiceStatus | None = None,
+        due_before: date | None = None,
+    ) -> list[dict]:
+        rows = await self.repository.list_with_allocated(
+            organization_id,
+            skip=skip,
+            limit=limit,
+            customer_id=customer_id,
+            status=invoice_status,
+            due_before=due_before,
+        )
+        return [self._balance_payload(invoice, allocated) for invoice, allocated in rows]
 
     async def create(self, organization_id: str, actor_id: str, data: CustomerInvoiceCreate) -> CustomerInvoice:
         customer = await self.session.scalar(
@@ -250,4 +316,3 @@ class CustomerInvoiceService:
         except Exception:
             await self.session.rollback()
             raise
-

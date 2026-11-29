@@ -8,6 +8,8 @@ from app.models.permission import Permission
 from app.models.audit.audit_log import AuditLog
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.customer_receipt import CustomerReceipt
+from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.fiscal_period import FiscalPeriod
@@ -17,9 +19,23 @@ from app.models.accounting.profitability_mapping import ProfitabilityAccountMapp
 from app.models.accounting.balance_sheet_mapping import BalanceSheetAccountMapping
 
 __all__ = [
-    "Organization", "User", "OrganizationMembership", "Role", "Permission", "AuditLog", "Customer",
-    "CustomerInvoice", "CustomerInvoiceStatus",
-    "Account", "FiscalYear", "FiscalPeriod", "JournalEntry", "JournalEntryLine",
-    "LedgerPosting", "ProfitabilityAccountMapping", "BalanceSheetAccountMapping",
+    "Organization",
+    "User",
+    "OrganizationMembership",
+    "Role",
+    "Permission",
+    "AuditLog",
+    "Customer",
+    "CustomerInvoice",
+    "CustomerInvoiceStatus",
+    "CustomerReceipt",
+    "CustomerReceiptAllocation",
+    "Account",
+    "FiscalYear",
+    "FiscalPeriod",
+    "JournalEntry",
+    "JournalEntryLine",
+    "LedgerPosting",
+    "ProfitabilityAccountMapping",
+    "BalanceSheetAccountMapping",
 ]
-

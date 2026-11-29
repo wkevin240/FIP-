@@ -12,23 +12,21 @@ FIP is being developed as a Financial Operating System, not as a collection of C
 
 ## Target architecture
 
-```text
-Experience / API
-       |
-Application workflows
-       |
-Financial domains
-  Accounting | AR/AP | Inventory | Assets | Treasury | Banking | Tax | Finance
-       |
-Controls + Audit + Workflow
-       |
-Shared deterministic Calculation Kernel
-       |
-Financial source of truth
-  Journal -> POSTED Ledger -> verified facts
-       |
-PostgreSQL / integrations / documents
-```
+    Experience / API
+           |
+    Application workflows
+           |
+    Financial domains
+      Accounting | AR/AP | Inventory | Assets | Treasury | Banking | Tax | Finance
+           |
+    Controls + Audit + Workflow
+           |
+    Shared deterministic Calculation Kernel
+           |
+    Financial source of truth
+      Journal -> POSTED Ledger -> verified facts
+           |
+    PostgreSQL / integrations / documents
 
 The kernel is shared infrastructure for deterministic financial calculations. Domain engines own their business semantics. AI remains above verified financial facts and cannot bypass authorization or accounting controls.
 
@@ -58,6 +56,7 @@ Priority is executable business capability, not empty module scaffolding.
 
 - [x] Customer master data foundation
 - [ ] Customer receivables lifecycle
+- [x] Customer invoice draft / issue boundary, receipt allocation and invoice balance read model (ledger posting and credit notes remain separate)
 - [ ] Supplier master data and payables lifecycle
 - [ ] Invoice -> accounting entry boundary
 - [ ] Payment -> allocation -> ledger boundary
@@ -129,4 +128,4 @@ CI, migrations, authorization, audit, recovery and deployment checks must be ver
 
 ## Current focus
 
-The current branch is completing the accounting financial core. The next work should move outward into operational slices while continuing to strengthen the shared controls and kernel. Avoid adding generic abstractions that do not unlock a concrete December delivery capability.
+The current branch is completing the first receivables source workflow while preserving the accounting core. The next work should connect receipts to verified bank and ledger evidence rather than treating an allocation as proof of cash settlement. Avoid adding generic abstractions that do not unlock a concrete December delivery capability.

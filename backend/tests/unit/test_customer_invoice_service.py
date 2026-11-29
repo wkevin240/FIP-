@@ -28,6 +28,8 @@ def invoice_entity(**overrides):
         "issued_by": None,
         "created_by": "creator-1",
         "updated_by": "creator-1",
+        "created_at": None,
+        "updated_at": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -47,6 +49,8 @@ def make_service(invoice=None, customer=None):
         get_for_update=AsyncMock(return_value=invoice),
         add=lambda value: None,
         list=AsyncMock(return_value=[]),
+        sum_allocated_for_invoice=AsyncMock(return_value=Decimal("0.00")),
+        list_with_allocated=AsyncMock(return_value=[]),
     )
     service.audit_repository = SimpleNamespace(append=AsyncMock())
     return service
@@ -111,6 +115,72 @@ async def test_another_user_can_issue_and_audit_invoice():
     service.audit_repository.append.assert_awaited_once()
     service.session.commit.assert_awaited_once()
 
+
+@pytest.mark.asyncio
+async def test_invoice_balance_is_not_reported_before_issue():
+    invoice = invoice_entity()
+    result = CustomerInvoiceService._balance_payload(invoice, Decimal("0.00"))
+    assert result["allocated_amount"] == Decimal("0.00")
+    assert result["outstanding_amount"] is None
+    assert result["allocation_status"] == "NOT_ISSUED"
+
+
+@pytest.mark.asyncio
+async def test_invoice_balance_reports_partial_settlement():
+    invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED)
+    result = CustomerInvoiceService._balance_payload(invoice, Decimal("30.00"))
+    assert result["allocated_amount"] == Decimal("30.00")
+    assert result["outstanding_amount"] == Decimal("89.25")
+    assert result["allocation_status"] == "PARTIALLY_ALLOCATED"
+
+
+@pytest.mark.asyncio
+async def test_invoice_balance_reports_fully_allocated():
+    invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED)
+    result = CustomerInvoiceService._balance_payload(invoice, Decimal("119.25"))
+    assert result["allocated_amount"] == Decimal("119.25")
+    assert result["outstanding_amount"] == Decimal("0.00")
+    assert result["allocation_status"] == "FULLY_ALLOCATED"
+
+
+@pytest.mark.asyncio
+async def test_get_with_balance_is_tenant_scoped_and_reads_allocations():
+    service = make_service(invoice=invoice_entity(status=CustomerInvoiceStatus.ISSUED))
+    service.repository.sum_allocated_for_invoice = AsyncMock(return_value=Decimal("30.00"))
+
+    result = await service.get_with_balance("org-1", "invoice-1")
+
+    assert result["outstanding_amount"] == Decimal("89.25")
+    assert result["allocation_status"] == "PARTIALLY_ALLOCATED"
+    service.repository.get.assert_awaited_once_with("org-1", "invoice-1")
+    service.repository.sum_allocated_for_invoice.assert_awaited_once_with("org-1", "invoice-1")
+
+
+@pytest.mark.asyncio
+async def test_list_with_balance_uses_tenant_and_invoice_filters():
+    invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED)
+    service = make_service()
+    service.repository.list_with_allocated = AsyncMock(return_value=[(invoice, Decimal("119.25"))])
+
+    result = await service.list_with_balance(
+        "org-1",
+        skip=0,
+        limit=10,
+        customer_id="customer-1",
+        invoice_status=CustomerInvoiceStatus.ISSUED,
+        due_before=date(2026, 11, 30),
+    )
+
+    assert result[0]["allocation_status"] == "FULLY_ALLOCATED"
+    assert result[0]["outstanding_amount"] == Decimal("0.00")
+    service.repository.list_with_allocated.assert_awaited_once_with(
+        "org-1",
+        skip=0,
+        limit=10,
+        customer_id="customer-1",
+        status=CustomerInvoiceStatus.ISSUED,
+        due_before=date(2026, 11, 30),
+    )
 
 
 @pytest.mark.asyncio
@@ -207,6 +277,7 @@ async def test_accounting_entry_rejects_reused_account_mapping():
             ),
         )
     assert error.value.status_code == 422
+
 
 @pytest.mark.asyncio
 async def test_list_passes_tenant_and_filter_parameters():

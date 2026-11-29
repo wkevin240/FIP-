@@ -1,9 +1,14 @@
-from datetime import date
+from __future__ import annotations
 
-from sqlalchemy import select
+from datetime import date
+from decimal import Decimal
+from typing import List, Tuple
+
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 
 
 class CustomerInvoiceRepository:
@@ -37,7 +42,7 @@ class CustomerInvoiceRepository:
         customer_id: str | None = None,
         status: CustomerInvoiceStatus | None = None,
         due_before: date | None = None,
-    ) -> list[CustomerInvoice]:
+    ) -> List[CustomerInvoice]:
         statement = select(CustomerInvoice).where(CustomerInvoice.organization_id == organization_id)
         if customer_id is not None:
             statement = statement.where(CustomerInvoice.customer_id == customer_id)
@@ -52,6 +57,55 @@ class CustomerInvoiceRepository:
         )
         return list(result.all())
 
+    async def sum_allocated_for_invoice(self, organization_id: str, invoice_id: str) -> Decimal:
+        value = await self.session.scalar(
+            select(func.coalesce(func.sum(CustomerReceiptAllocation.amount), 0)).where(
+                CustomerReceiptAllocation.organization_id == organization_id,
+                CustomerReceiptAllocation.invoice_id == invoice_id,
+            )
+        )
+        return Decimal(value or 0)
+
+    async def list_with_allocated(
+        self,
+        organization_id: str,
+        *,
+        skip: int,
+        limit: int,
+        customer_id: str | None = None,
+        status: CustomerInvoiceStatus | None = None,
+        due_before: date | None = None,
+    ) -> List[Tuple[CustomerInvoice, Decimal]]:
+        allocated = (
+            select(func.coalesce(func.sum(CustomerReceiptAllocation.amount), 0))
+            .where(
+                CustomerReceiptAllocation.organization_id == CustomerInvoice.organization_id,
+                CustomerReceiptAllocation.invoice_id == CustomerInvoice.id,
+            )
+            .correlate(CustomerInvoice)
+            .scalar_subquery()
+        )
+        statement = select(CustomerInvoice, allocated.label("allocated_amount")).where(
+            CustomerInvoice.organization_id == organization_id
+        )
+        if customer_id is not None:
+            statement = statement.where(CustomerInvoice.customer_id == customer_id)
+        if status is not None:
+            statement = statement.where(CustomerInvoice.status == status)
+        if due_before is not None:
+            statement = statement.where(CustomerInvoice.due_date <= due_before)
+        rows = (
+            await self.session.execute(
+                statement.order_by(
+                    CustomerInvoice.invoice_date.desc(),
+                    CustomerInvoice.invoice_number,
+                    CustomerInvoice.id,
+                )
+                .offset(skip)
+                .limit(limit)
+            )
+        ).all()
+        return [(row[0], Decimal(row[1] or 0)) for row in rows]
+
     def add(self, invoice: CustomerInvoice) -> None:
         self.session.add(invoice)
-

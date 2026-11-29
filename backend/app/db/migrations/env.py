@@ -12,6 +12,8 @@ from app.models import (
     Account,
     Customer,
     CustomerInvoice,
+    CustomerReceipt,
+    CustomerReceiptAllocation,
     FiscalPeriod,
     FiscalYear,
     JournalEntry,
@@ -73,4 +75,3 @@ if context.is_offline_mode():
         context.run_migrations()
 else:
     run_migrations_online()
-
