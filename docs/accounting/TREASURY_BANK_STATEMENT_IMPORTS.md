@@ -236,3 +236,28 @@ mouvement appartenant à un autre tenant (404).
 Ces tests ne remplacent pas un test de concurrence multi-connexion. Ils
 vérifient le contrat HTTP, l'authentification, les permissions et les
 transactions PostgreSQL dans une seule session de test isolée.
+
+
+## Concurrence multi-connexion du lien comptable
+
+Le contrat PostgreSQL inclut un scénario exécuté avec deux sessions SQLAlchemy
+et deux PID PostgreSQL distincts. Les deux requêtes démarrent simultanément
+pour le même rapprochement confirmé, la même écriture déjà postée et la même
+clé d'idempotence.
+
+Le résultat attendu est une seule ligne persistée dans
+`bank_reconciliation_ledger_links`, le même identifiant retourné aux deux
+appelants et un seul événement `BANK_RECONCILIATION_LEDGER_LINKED` dans la
+chaîne d'audit. Une nouvelle commande avec une autre clé d'idempotence doit
+être refusée tant que le lien précédent reste actif.
+
+Comme le service valide le lien en verrouillant d'abord le mouvement bancaire,
+ce test exerce la sérialisation sur des connexions physiques indépendantes et
+vérifie que le replay concurrent ne crée ni deuxième lien ni deuxième
+événement d'audit.
+
+Pour rendre les lignes visibles aux deux connexions, le test crée
+temporairement un tenant isolé et valide ses fixtures. Un nettoyage ciblé
+supprime ensuite toutes les lignes de ce tenant et ses utilisateurs. Le
+nettoyage est limité au test PostgreSQL CI ; il ne fait pas partie du code
+applicatif et n'est jamais exécuté sur une base métier.
