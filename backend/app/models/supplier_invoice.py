@@ -30,6 +30,7 @@ class SupplierInvoice(Base):
     __tablename__ = "supplier_invoices"
     __table_args__ = (
         UniqueConstraint("organization_id", "supplier_id", "invoice_number", name="uq_supplier_invoice_org_supplier_number"),
+        UniqueConstraint("organization_id", "id", name="uq_supplier_invoice_organization_id_id"),
         CheckConstraint("btrim(invoice_number) <> ''", name="ck_supplier_invoice_number_not_blank").ddl_if(dialect="postgresql"),
         CheckConstraint("invoice_date <= due_date", name="ck_supplier_invoice_due_on_or_after_invoice"),
         CheckConstraint("subtotal >= 0 AND tax_amount >= 0 AND total_amount >= 0", name="ck_supplier_invoice_amounts_non_negative"),

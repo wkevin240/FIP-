@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from fastapi import HTTPException, status
+from sqlalchemy import and_, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.audit.audit_context import AuditContext
+from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
+from app.models.supplier_payment import SupplierPayment, SupplierPaymentAllocation, SupplierPaymentReversal
+from app.repositories.audit.audit_log_repository import AuditLogRepository
+from app.repositories.supplier_repository import SupplierRepository
+from app.schemas.supplier_payment import SupplierPaymentAllocationCreate, SupplierPaymentCreate, SupplierPaymentReverse
+
+CENT = Decimal("0.01")
+
+
+class SupplierPaymentService:
+    """Record supplier payments and allocate them without posting accounting entries."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+        self.supplier_repository = SupplierRepository(session)
+        self.audit_repository = AuditLogRepository(session)
+
+    @staticmethod
+    def _same_payment(payment: SupplierPayment, data: SupplierPaymentCreate) -> bool:
+        return (
+            payment.supplier_id == data.supplier_id
+            and payment.payment_reference == data.payment_reference
+            and payment.payment_date == data.payment_date
+            and payment.currency_code == data.currency_code
+            and Decimal(payment.amount) == data.amount
+            and payment.payment_method == data.payment_method.value
+            and payment.notes == data.notes
+        )
+
+    @staticmethod
+    def _same_allocation(allocation: SupplierPaymentAllocation, payment_id: str, data: SupplierPaymentAllocationCreate) -> bool:
+        return (
+            allocation.payment_id == payment_id
+            and allocation.invoice_id == data.invoice_id
+            and Decimal(allocation.amount) == data.amount
+        )
+
+    async def _payment_response(self, payment: SupplierPayment) -> dict:
+        reversal = await self.session.scalar(
+            select(SupplierPaymentReversal).where(
+                SupplierPaymentReversal.organization_id == payment.organization_id,
+                SupplierPaymentReversal.payment_id == payment.id,
+            )
+        )
+        if reversal is not None:
+            allocated = Decimal("0.00")
+            allocation_count = 0
+            unapplied = Decimal("0.00")
+            payment_status = "REVERSED"
+        else:
+            allocated_raw = await self.session.scalar(
+                select(func.coalesce(func.sum(SupplierPaymentAllocation.amount), 0)).where(
+                    SupplierPaymentAllocation.organization_id == payment.organization_id,
+                    SupplierPaymentAllocation.payment_id == payment.id,
+                )
+            )
+            allocation_count = int(
+                await self.session.scalar(
+                    select(func.count(SupplierPaymentAllocation.id)).where(
+                        SupplierPaymentAllocation.organization_id == payment.organization_id,
+                        SupplierPaymentAllocation.payment_id == payment.id,
+                    )
+                ) or 0
+            )
+            allocated = Decimal(allocated_raw or 0).quantize(CENT)
+            unapplied = (Decimal(payment.amount) - allocated).quantize(CENT)
+            payment_status = "UNAPPLIED" if allocated == 0 else "FULLY_ALLOCATED" if unapplied == 0 else "PARTIALLY_ALLOCATED"
+        return {
+            "id": payment.id,
+            "organization_id": payment.organization_id,
+            "supplier_id": payment.supplier_id,
+            "payment_reference": payment.payment_reference,
+            "payment_date": payment.payment_date,
+            "currency_code": payment.currency_code,
+            "amount": Decimal(payment.amount).quantize(CENT),
+            "payment_method": payment.payment_method,
+            "notes": payment.notes,
+            "created_by": payment.created_by,
+            "created_at": payment.created_at,
+            "status": payment_status,
+            "allocated_amount": allocated,
+            "unapplied_amount": unapplied,
+            "allocation_count": allocation_count,
+            "reversed_at": reversal.reversed_at if reversal is not None else None,
+        }
+
+    async def get(self, organization_id: str, payment_id: str) -> dict:
+        payment = await self.session.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.id == payment_id,
+            )
+        )
+        if payment is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+        return await self._payment_response(payment)
+
+    async def record_payment(self, organization_id: str, actor_id: str, data: SupplierPaymentCreate, idempotency_key: str) -> dict:
+        key = idempotency_key.strip()
+        if not key or len(key) > 128:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid Idempotency-Key")
+        existing = await self.session.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.idempotency_key == key,
+            )
+        )
+        if existing is not None:
+            if not self._same_payment(existing, data):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency-Key was already used with a different payment")
+            return await self._payment_response(existing)
+
+        supplier = await self.supplier_repository.get_for_update(organization_id, data.supplier_id)
+        if supplier is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier not found")
+        if not supplier.is_active:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier is inactive")
+        duplicate_reference = await self.session.scalar(
+            select(SupplierPayment.id).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.supplier_id == data.supplier_id,
+                SupplierPayment.payment_reference == data.payment_reference,
+            )
+        )
+        if duplicate_reference is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Payment reference already exists for this supplier")
+
+        payment = SupplierPayment(
+            organization_id=organization_id,
+            supplier_id=data.supplier_id,
+            payment_reference=data.payment_reference,
+            payment_date=data.payment_date,
+            currency_code=data.currency_code,
+            amount=data.amount,
+            payment_method=data.payment_method.value,
+            notes=data.notes,
+            idempotency_key=key,
+            created_by=actor_id,
+        )
+        self.session.add(payment)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(organization_id=organization_id, actor_id=actor_id, action="SUPPLIER_PAYMENT_RECORDED", request_id=key),
+                entity_type="supplier_payment",
+                entity_id=payment.id,
+                payload={
+                    "supplier_id": payment.supplier_id,
+                    "payment_reference": payment.payment_reference,
+                    "payment_date": payment.payment_date,
+                    "currency_code": payment.currency_code,
+                    "amount": payment.amount,
+                    "payment_method": payment.payment_method,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            existing = await self.session.scalar(
+                select(SupplierPayment).where(
+                    SupplierPayment.organization_id == organization_id,
+                    SupplierPayment.idempotency_key == key,
+                )
+            )
+            if existing is not None and self._same_payment(existing, data):
+                return await self._payment_response(existing)
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier payment conflicts with existing data") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        await self.session.refresh(payment)
+        return await self._payment_response(payment)
+
+    async def allocate(self, organization_id: str, actor_id: str, payment_id: str, data: SupplierPaymentAllocationCreate, idempotency_key: str) -> SupplierPaymentAllocation:
+        key = idempotency_key.strip()
+        if not key or len(key) > 128:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid Idempotency-Key")
+        existing = await self.session.scalar(
+            select(SupplierPaymentAllocation).where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentAllocation.idempotency_key == key,
+            )
+        )
+        if existing is not None:
+            if not self._same_allocation(existing, payment_id, data):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency-Key was already used with a different allocation")
+            return existing
+
+        payment = await self.session.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.id == payment_id,
+            ).with_for_update()
+        )
+        if payment is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+        existing = await self.session.scalar(
+            select(SupplierPaymentAllocation).where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentAllocation.idempotency_key == key,
+            )
+        )
+        if existing is not None:
+            if not self._same_allocation(existing, payment_id, data):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency-Key was already used with a different allocation")
+            return existing
+
+        reversal = await self.session.scalar(
+            select(SupplierPaymentReversal).where(
+                SupplierPaymentReversal.organization_id == organization_id,
+                SupplierPaymentReversal.payment_id == payment.id,
+            )
+        )
+        if reversal is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Reversed supplier payment cannot be allocated")
+        invoice = await self.session.scalar(
+            select(SupplierInvoice).where(
+                SupplierInvoice.organization_id == organization_id,
+                SupplierInvoice.id == data.invoice_id,
+            ).with_for_update()
+        )
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+        if invoice.status != SupplierInvoiceStatus.APPROVED:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only approved supplier invoices can receive allocations")
+        if invoice.supplier_id != payment.supplier_id:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Payment and invoice suppliers differ")
+        if invoice.currency_code != payment.currency_code:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Payment and invoice currencies differ")
+        if payment.payment_date < invoice.invoice_date:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Payment date precedes invoice date")
+
+        payment_allocated = Decimal(
+            await self.session.scalar(
+                select(func.coalesce(func.sum(SupplierPaymentAllocation.amount), 0)).where(
+                    SupplierPaymentAllocation.organization_id == organization_id,
+                    SupplierPaymentAllocation.payment_id == payment.id,
+                )
+            ) or 0
+        ).quantize(CENT)
+        invoice_allocated = Decimal(
+            await self.session.scalar(
+                select(func.coalesce(func.sum(SupplierPaymentAllocation.amount), 0))
+                .select_from(SupplierPaymentAllocation)
+                .join(
+                    SupplierPayment,
+                    and_(
+                        SupplierPayment.organization_id == SupplierPaymentAllocation.organization_id,
+                        SupplierPayment.id == SupplierPaymentAllocation.payment_id,
+                    ),
+                )
+                .outerjoin(
+                    SupplierPaymentReversal,
+                    and_(
+                        SupplierPaymentReversal.organization_id == SupplierPayment.organization_id,
+                        SupplierPaymentReversal.payment_id == SupplierPayment.id,
+                    ),
+                )
+                .where(
+                    SupplierPaymentAllocation.organization_id == organization_id,
+                    SupplierPaymentAllocation.invoice_id == invoice.id,
+                    SupplierPaymentReversal.id.is_(None),
+                )
+            ) or 0
+        ).quantize(CENT)
+        if payment_allocated + data.amount > Decimal(payment.amount):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Allocation exceeds remaining payment amount")
+        if invoice_allocated + data.amount > Decimal(invoice.total_amount):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Allocation exceeds invoice outstanding amount")
+
+        allocation = SupplierPaymentAllocation(
+            organization_id=organization_id,
+            payment_id=payment.id,
+            invoice_id=invoice.id,
+            supplier_id=invoice.supplier_id,
+            amount=data.amount,
+            idempotency_key=key,
+            created_by=actor_id,
+        )
+        self.session.add(allocation)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(organization_id=organization_id, actor_id=actor_id, action="SUPPLIER_PAYMENT_ALLOCATED", request_id=key),
+                entity_type="supplier_payment_allocation",
+                entity_id=allocation.id,
+                payload={
+                    "payment_id": payment.id,
+                    "invoice_id": invoice.id,
+                    "supplier_id": invoice.supplier_id,
+                    "amount": allocation.amount,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            existing = await self.session.scalar(
+                select(SupplierPaymentAllocation).where(
+                    SupplierPaymentAllocation.organization_id == organization_id,
+                    SupplierPaymentAllocation.idempotency_key == key,
+                )
+            )
+            if existing is not None and self._same_allocation(existing, payment_id, data):
+                return existing
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier payment allocation conflicts with existing data") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        await self.session.refresh(allocation)
+        return allocation
+
+    async def reverse(self, organization_id: str, actor_id: str, payment_id: str, data: SupplierPaymentReverse) -> dict:
+        payment = await self.session.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.id == payment_id,
+            ).with_for_update()
+        )
+        if payment is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+        if payment.created_by == actor_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Payment creator cannot reverse the same payment")
+        existing = await self.session.scalar(
+            select(SupplierPaymentReversal).where(
+                SupplierPaymentReversal.organization_id == organization_id,
+                SupplierPaymentReversal.payment_id == payment.id,
+            )
+        )
+        if existing is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier payment is already reversed")
+        reversal = SupplierPaymentReversal(
+            organization_id=organization_id,
+            payment_id=payment.id,
+            reason=data.reason,
+            reversed_by=actor_id,
+            reversed_at=datetime.now(timezone.utc),
+        )
+        self.session.add(reversal)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(organization_id=organization_id, actor_id=actor_id, action="SUPPLIER_PAYMENT_REVERSED"),
+                entity_type="supplier_payment",
+                entity_id=payment.id,
+                payload={
+                    "payment_reference": payment.payment_reference,
+                    "reason": reversal.reason,
+                    "reversed_at": reversal.reversed_at,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier payment reversal conflicts with existing data") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        return await self._payment_response(payment)

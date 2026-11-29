@@ -38,3 +38,54 @@ Amounts are stored as exact PostgreSQL `NUMERIC(20,2)` values. Currency is carri
 The API trims and uppercases currency codes before applying the exact three-character validation. Only three ASCII letters are accepted; the field is a currency identifier, not an exchange-rate or tax rule.
 
 The PostgreSQL migration enforces the same canonical format with a PostgreSQL regular-expression check. The ORM metadata emits that dialect-specific check only for PostgreSQL, so SQLite-backed unit-test schema creation does not receive PostgreSQL's `~` operator. PostgreSQL remains the authoritative persistence boundary for this constraint.
+
+
+## Supplier payments and invoice allocations
+
+The supplier-payment register is an append-only record of payment instructions or
+settlement evidence supplied by an operator. It is not, by itself, proof that a
+bank has settled the payment and it does not create a journal entry.
+
+### API
+
+- `POST /api/v1/supplier-payments/` records a payment. An `Idempotency-Key`
+  header is mandatory.
+- `GET /api/v1/supplier-payments/{payment_id}` reads the payment and its
+  effective allocation summary.
+- `POST /api/v1/supplier-payments/{payment_id}/allocations` allocates part of
+  the payment to an approved supplier invoice. An `Idempotency-Key` header
+  is mandatory.
+- `GET /api/v1/supplier-payments/{payment_id}/reconciliation` returns the
+  allocated, unapplied and reversed state.
+- `POST /api/v1/supplier-payments/{payment_id}/reverse` appends a reversal.
+  The original payment creator cannot reverse their own payment.
+
+### Persistence and concurrency invariants
+
+- Payment references and idempotency keys are unique within an organization
+  (payment references are additionally scoped to the supplier).
+- Payments, allocations and reversals are append-only. Corrections are made by
+  reversing a payment and recording a new one; existing allocation rows are
+  retained as history.
+- Only active suppliers and approved invoices can participate in a payment
+  allocation.
+- Supplier, currency and date compatibility is checked before allocation.
+- Payment allocations cannot exceed the payment amount or the invoice's
+  remaining approved amount. PostgreSQL repeats these checks in a trigger that
+  locks the payment and invoice rows, so concurrent allocations cannot
+  over-allocate either side.
+- An invoice with active payment allocations cannot be cancelled. A cancelled
+  invoice cannot be returned to draft after allocation history exists.
+- Reversing a payment makes its allocations ineffective for outstanding
+  exposure without deleting or rewriting those allocations.
+- Approved supplier-invoice exposure aging now reports the remaining amount
+  after effective allocations, grouped by supplier and currency.
+
+### Explicit scope boundary
+
+This increment records and allocates supplier payments only. It does not post
+supplier invoices or payments to the general ledger, initiate a bank transfer,
+claim bank settlement, or automatically match a payment to an imported bank
+debit. Those steps require a separately reviewed accounting-posting and
+Treasury provenance workflow. No tax rate, tax treatment, OHADA account mapping
+or exchange rate is inferred here.

@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from fastapi import HTTPException, status
+from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +12,11 @@ from app.audit.audit_context import AuditContext
 from app.domain.ap_aging import ApprovedExposureBucket, add_exposure, empty_bucket_totals
 from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentReversal,
+)
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository
 from app.repositories.supplier_repository import SupplierRepository
@@ -53,9 +59,49 @@ class SupplierInvoiceService:
 
     async def approved_exposure_aging(self, organization_id: str, as_of_date: date) -> list[dict]:
         invoices = await self.repository.list_approved_for_exposure(organization_id)
+        allocated_rows = await self.session.execute(
+            select(
+                SupplierPaymentAllocation.invoice_id,
+                func.coalesce(func.sum(SupplierPaymentAllocation.amount), Decimal("0.00")),
+            )
+            .join(
+                SupplierPayment,
+                and_(
+                    SupplierPayment.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierPayment.id == SupplierPaymentAllocation.payment_id,
+                ),
+            )
+            .outerjoin(
+                SupplierPaymentReversal,
+                and_(
+                    SupplierPaymentReversal.organization_id == SupplierPayment.organization_id,
+                    SupplierPaymentReversal.payment_id == SupplierPayment.id,
+                ),
+            )
+            .where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentReversal.id.is_(None),
+            )
+            .group_by(SupplierPaymentAllocation.invoice_id)
+        )
+        allocated_by_invoice = {
+            invoice_id: Decimal(amount or 0)
+            for invoice_id, amount in allocated_rows.all()
+        }
         grouped: dict[tuple[str, str], dict] = {}
 
         for invoice in invoices:
+            outstanding = (
+                Decimal(invoice.total_amount)
+                - allocated_by_invoice.get(invoice.id, Decimal("0.00"))
+            ).quantize(Decimal("0.01"))
+            if outstanding < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Supplier invoice allocations exceed its approved amount",
+                )
+            if outstanding == 0:
+                continue
             key = (invoice.supplier_id, invoice.currency_code)
             row = grouped.setdefault(
                 key,
@@ -70,7 +116,7 @@ class SupplierInvoiceService:
                 row["buckets"],
                 due_date=invoice.due_date,
                 as_of_date=as_of_date,
-                amount=Decimal(invoice.total_amount),
+                amount=outstanding,
             )
 
         result = []
@@ -210,6 +256,34 @@ class SupplierInvoiceService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
         if invoice.status == SupplierInvoiceStatus.CANCELLED:
             return invoice
+        active_allocations = await self.session.scalar(
+            select(func.count(SupplierPaymentAllocation.id))
+            .select_from(SupplierPaymentAllocation)
+            .join(
+                SupplierPayment,
+                and_(
+                    SupplierPayment.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierPayment.id == SupplierPaymentAllocation.payment_id,
+                ),
+            )
+            .outerjoin(
+                SupplierPaymentReversal,
+                and_(
+                    SupplierPaymentReversal.organization_id == SupplierPayment.organization_id,
+                    SupplierPaymentReversal.payment_id == SupplierPayment.id,
+                ),
+            )
+            .where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentAllocation.invoice_id == invoice_id,
+                SupplierPaymentReversal.id.is_(None),
+            )
+        )
+        if active_allocations:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier invoice with active payment allocations cannot be cancelled",
+            )
         invoice.status = SupplierInvoiceStatus.CANCELLED
         invoice.approved_by = None
         invoice.approved_at = None
