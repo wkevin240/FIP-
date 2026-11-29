@@ -721,6 +721,13 @@ class CustomerReceiptReconciliationService:
             .scalar_subquery()
         )
         reconciliation_status = case(
+            (
+                BankTransaction.amount <= 0,
+                case(
+                    (latest_event.id.is_(None), "NOT_APPLICABLE"),
+                    else_="INTEGRITY_CONFLICT",
+                ),
+            ),
             (latest_event.id.is_(None), "UNMATCHED"),
             (latest_event.event_type == "PROPOSED", "PROPOSAL_PENDING"),
             (latest_event.event_type == "REJECTED", "REJECTED"),
@@ -817,11 +824,12 @@ class CustomerReceiptReconciliationService:
                 if isinstance(journal_status, JournalEntryStatus)
                 else (str(journal_status) if journal_status is not None else None)
             )
-            blockers = (
-                ["LEDGER_LINK_AND_RECONCILIATION_STATE_INCONSISTENT"]
-                if status_value == "INTEGRITY_CONFLICT"
-                else []
-            )
+            if status_value == "INTEGRITY_CONFLICT" and Decimal(transaction.amount) <= 0:
+                blockers = ["CUSTOMER_RECONCILIATION_EVENT_ON_BANK_OUTFLOW"]
+            elif status_value == "INTEGRITY_CONFLICT":
+                blockers = ["LEDGER_LINK_AND_RECONCILIATION_STATE_INCONSISTENT"]
+            else:
+                blockers = []
             items.append(
                 {
                     "bank_transaction_id": transaction.id,
