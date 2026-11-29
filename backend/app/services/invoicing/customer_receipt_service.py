@@ -315,6 +315,11 @@ class CustomerReceiptService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Customer receipt allocation not found",
             )
+        if allocation.allocated_by == actor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Allocation creator cannot reverse the same allocation",
+            )
 
         existing = await self.repository.get_reversal_by_allocation(organization_id, allocation_id)
         if existing is not None:
