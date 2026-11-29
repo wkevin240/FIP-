@@ -4,14 +4,16 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException, status
-from sqlalchemy import desc, select
+from sqlalchemy import and_, case, desc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.audit.audit_context import AuditContext
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.treasury.bank_account import TreasuryBankAccount
 from app.models.treasury.bank_reconciliation_event import BankReconciliationEvent
+from app.models.treasury.bank_transaction import BankTransaction
 from app.models.treasury.bank_reconciliation_ledger_link import (
     BankReconciliationLedgerLink,
 )
@@ -403,90 +405,109 @@ class CustomerReceiptReconciliationService:
         treasury_bank_account_id: str,
         transaction_id: str,
     ) -> dict:
-        """Return a read-only, consolidated view of the latest reconciliation cycle."""
-        transaction = await self.repository.get_transaction(
-            organization_id,
-            treasury_bank_account_id,
-            transaction_id,
+        """Return one consistent, read-only snapshot of the latest reconciliation cycle."""
+        latest_event = aliased(BankReconciliationEvent)
+        latest_link = aliased(BankReconciliationLedgerLink)
+
+        latest_event_id = (
+            select(BankReconciliationEvent.id)
+            .where(
+                BankReconciliationEvent.organization_id == organization_id,
+                BankReconciliationEvent.bank_transaction_id == BankTransaction.id,
+            )
+            .order_by(desc(BankReconciliationEvent.event_sequence))
+            .limit(1)
+            .correlate(BankTransaction)
+            .scalar_subquery()
         )
-        if transaction is None:
+        confirmation_event_id = case(
+            (latest_event.event_type == "CONFIRMED", latest_event.id),
+            (latest_event.event_type == "REVERSED", latest_event.previous_event_id),
+            else_=None,
+        )
+        latest_link_id = (
+            select(BankReconciliationLedgerLink.id)
+            .where(
+                BankReconciliationLedgerLink.organization_id == organization_id,
+                BankReconciliationLedgerLink.reconciliation_event_id
+                == confirmation_event_id,
+            )
+            .order_by(desc(BankReconciliationLedgerLink.link_sequence))
+            .limit(1)
+            .correlate(latest_event)
+            .scalar_subquery()
+        )
+
+        # Events, links and journal status are read in one SQL statement so a
+        # concurrent confirmation/reversal cannot produce a mixed lifecycle view.
+        statement = (
+            select(
+                BankTransaction,
+                TreasuryBankAccount.currency_code,
+                latest_event,
+                latest_link,
+                JournalEntry.status,
+            )
+            .select_from(BankTransaction)
+            .join(
+                TreasuryBankAccount,
+                and_(
+                    TreasuryBankAccount.organization_id
+                    == BankTransaction.organization_id,
+                    TreasuryBankAccount.id
+                    == BankTransaction.treasury_bank_account_id,
+                ),
+            )
+            .outerjoin(latest_event, latest_event.id == latest_event_id)
+            .outerjoin(latest_link, latest_link.id == latest_link_id)
+            .outerjoin(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == organization_id,
+                    JournalEntry.id == latest_link.journal_entry_id,
+                ),
+            )
+            .where(
+                BankTransaction.organization_id == organization_id,
+                BankTransaction.treasury_bank_account_id
+                == treasury_bank_account_id,
+                BankTransaction.id == transaction_id,
+            )
+        )
+        row = (await self.session.execute(statement)).one_or_none()
+        if row is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Bank transaction not found",
             )
 
-        currency_code = await self.session.scalar(
-            select(TreasuryBankAccount.currency_code).where(
-                TreasuryBankAccount.organization_id == organization_id,
-                TreasuryBankAccount.id == treasury_bank_account_id,
-            )
-        )
-        if currency_code is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Treasury bank account not found",
-            )
-
-        latest_event = await self.session.scalar(
-            select(BankReconciliationEvent)
-            .where(
-                BankReconciliationEvent.organization_id == organization_id,
-                BankReconciliationEvent.bank_transaction_id == transaction_id,
-            )
-            .order_by(desc(BankReconciliationEvent.event_sequence))
-            .limit(1)
-        )
-
-        confirmation_event_id = None
-        if latest_event is not None and latest_event.event_type == "CONFIRMED":
-            confirmation_event_id = latest_event.id
-        elif latest_event is not None and latest_event.event_type == "REVERSED":
-            confirmation_event_id = latest_event.previous_event_id
-
-        latest_link = None
+        transaction, currency_code, latest_event_record, latest_link_record, entry_status = row
         entry_status_value = None
-        if confirmation_event_id is not None:
-            latest_link = await self.session.scalar(
-                select(BankReconciliationLedgerLink)
-                .where(
-                    BankReconciliationLedgerLink.organization_id == organization_id,
-                    BankReconciliationLedgerLink.reconciliation_event_id
-                    == confirmation_event_id,
+        if latest_link_record is not None:
+            if entry_status is None:
+                raise self._conflict(
+                    "The linked journal entry is no longer available"
                 )
-                .order_by(desc(BankReconciliationLedgerLink.link_sequence))
-                .limit(1)
+            entry_status_value = (
+                entry_status.value
+                if isinstance(entry_status, JournalEntryStatus)
+                else str(entry_status)
             )
-            if latest_link is not None:
-                entry_status = await self.session.scalar(
-                    select(JournalEntry.status).where(
-                        JournalEntry.organization_id == organization_id,
-                        JournalEntry.id == latest_link.journal_entry_id,
-                    )
-                )
-                if entry_status is None:
-                    raise self._conflict(
-                        "The linked journal entry is no longer available"
-                    )
-                entry_status_value = (
-                    entry_status.value
-                    if isinstance(entry_status, JournalEntryStatus)
-                    else str(entry_status)
-                )
 
-        if latest_event is None:
+        if latest_event_record is None:
             reconciliation_status = "UNMATCHED"
-        elif latest_event.event_type == "PROPOSED":
+        elif latest_event_record.event_type == "PROPOSED":
             reconciliation_status = "PROPOSAL_PENDING"
-        elif latest_event.event_type == "REJECTED":
+        elif latest_event_record.event_type == "REJECTED":
             reconciliation_status = "REJECTED"
-        elif latest_event.event_type == "REVERSED":
-            if latest_link is not None and entry_status_value != "REVERSED":
+        elif latest_event_record.event_type == "REVERSED":
+            if latest_link_record is not None and entry_status_value != "REVERSED":
                 raise self._conflict(
                     "A reversed reconciliation has a linked journal entry that is not reversed"
                 )
             reconciliation_status = "REVERSED"
-        elif latest_event.event_type == "CONFIRMED":
-            if latest_link is None:
+        elif latest_event_record.event_type == "CONFIRMED":
+            if latest_link_record is None:
                 reconciliation_status = "CONFIRMED_NOT_LINKED"
             elif entry_status_value == "POSTED":
                 reconciliation_status = "LINKED_TO_POSTED_ENTRY"
@@ -497,19 +518,21 @@ class CustomerReceiptReconciliationService:
                     "The latest reconciliation ledger link has an unexpected journal-entry status"
                 )
         else:
-            raise self._conflict("The latest reconciliation event has an unsupported type")
+            raise self._conflict(
+                "The latest reconciliation event has an unsupported type"
+            )
 
         link_summary = None
-        if latest_link is not None:
+        if latest_link_record is not None:
             link_summary = {
-                "id": latest_link.id,
-                "reconciliation_event_id": latest_link.reconciliation_event_id,
-                "journal_entry_id": latest_link.journal_entry_id,
+                "id": latest_link_record.id,
+                "reconciliation_event_id": latest_link_record.reconciliation_event_id,
+                "journal_entry_id": latest_link_record.journal_entry_id,
                 "journal_entry_status": entry_status_value,
-                "link_sequence": latest_link.link_sequence,
-                "previous_link_id": latest_link.previous_link_id,
-                "actor_id": latest_link.actor_id,
-                "linked_at": latest_link.linked_at,
+                "link_sequence": latest_link_record.link_sequence,
+                "previous_link_id": latest_link_record.previous_link_id,
+                "actor_id": latest_link_record.actor_id,
+                "linked_at": latest_link_record.linked_at,
             }
 
         return {
@@ -522,6 +545,10 @@ class CustomerReceiptReconciliationService:
             "external_id": transaction.external_id,
             "reference": transaction.reference,
             "status": reconciliation_status,
-            "latest_event": self._serialize(latest_event) if latest_event else None,
+            "latest_event": (
+                self._serialize(latest_event_record)
+                if latest_event_record is not None
+                else None
+            ),
             "latest_ledger_link": link_summary,
         }
