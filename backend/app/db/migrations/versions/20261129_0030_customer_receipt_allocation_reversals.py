@@ -164,6 +164,7 @@ def upgrade() -> None:
         AS $$
         DECLARE
             v_allocation_amount numeric(20, 2);
+            v_allocation_actor varchar;
         BEGIN
             PERFORM 1
               FROM customer_receipts
@@ -185,8 +186,8 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'Customer invoice not found for allocation reversal' USING ERRCODE = '23503';
             END IF;
 
-            SELECT amount
-              INTO v_allocation_amount
+            SELECT amount, allocated_by
+              INTO v_allocation_amount, v_allocation_actor
               FROM customer_receipt_allocations
              WHERE organization_id = NEW.organization_id
                AND id = NEW.allocation_id
@@ -200,6 +201,9 @@ def upgrade() -> None:
 
             IF NEW.amount IS DISTINCT FROM v_allocation_amount THEN
                 RAISE EXCEPTION 'Allocation reversal must equal the original allocation amount' USING ERRCODE = '23514';
+            END IF;
+            IF NEW.reversed_by = v_allocation_actor THEN
+                RAISE EXCEPTION 'Allocation creator cannot reverse the same allocation' USING ERRCODE = '23514';
             END IF;
             RETURN NEW;
         END;
