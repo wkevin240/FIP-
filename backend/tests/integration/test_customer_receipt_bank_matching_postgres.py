@@ -1802,3 +1802,354 @@ async def test_postgres_reconciliation_ledger_link_blocks_reversal_until_journal
         )
         assert audit_valid is True
 
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_and_reconciliation_reversal_serialize_across_connections():
+    """A link and a reconciliation reversal must serialize on the same bank movement."""
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=0,
+    )
+    session_factory = async_sessionmaker(
+        engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    organization_id: str | None = None
+
+    try:
+        async with session_factory() as setup_session:
+            suffix = uuid4().hex
+            context = await create_bank_context(setup_session, suffix)
+            organization_id = context["organization_id"]
+            _, confirmation, _ = await create_confirmed_receipt_match(
+                setup_session,
+                context,
+                suffix,
+            )
+            linker_id = await add_matching_actor(
+                setup_session,
+                organization_id,
+                f"{suffix}-race-linker",
+                role="ACCOUNTANT",
+            )
+            journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+                setup_session,
+                context,
+                f"{suffix}-race-entry",
+            )
+            reverser_id = await add_matching_actor(
+                setup_session,
+                organization_id,
+                f"{suffix}-race-reverser",
+                role="MANAGER",
+            )
+            await setup_session.commit()
+
+        transaction_id = f"match-transaction-{suffix}-initial"
+        start = asyncio.Event()
+        ready: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+
+        async def create_link() -> tuple[str, int, dict | int]:
+            async with session_factory() as session:
+                backend_pid = int(await session.scalar(text("SELECT pg_backend_pid()")))
+                await ready.put(("link", backend_pid))
+                await start.wait()
+                try:
+                    result = await CustomerReceiptLedgerLinkService(
+                        session
+                    ).link_posted_entry(
+                        organization_id,
+                        linker_id,
+                        context["bank_account_id"],
+                        transaction_id,
+                        confirmation["id"],
+                        journal_entry_id,
+                        f"race-link-{suffix}",
+                    )
+                    return "link", backend_pid, result
+                except HTTPException as exc:
+                    return "link", backend_pid, exc.status_code
+
+        async def reverse_reconciliation() -> tuple[str, int, dict | int]:
+            async with session_factory() as session:
+                backend_pid = int(await session.scalar(text("SELECT pg_backend_pid()")))
+                await ready.put(("reverse", backend_pid))
+                await start.wait()
+                try:
+                    result = await CustomerReceiptReconciliationService(
+                        session
+                    ).reverse(
+                        organization_id,
+                        reverser_id,
+                        context["bank_account_id"],
+                        transaction_id,
+                        confirmation["id"],
+                        f"race-reversal-{suffix}",
+                        "Concurrent reversal integrity test",
+                    )
+                    return "reverse", backend_pid, result
+                except HTTPException as exc:
+                    return "reverse", backend_pid, exc.status_code
+
+        tasks = [
+            asyncio.create_task(create_link()),
+            asyncio.create_task(reverse_reconciliation()),
+        ]
+        ready_items = [await ready.get(), await ready.get()]
+        assert {name for name, _ in ready_items} == {"link", "reverse"}
+        assert len({pid for _, pid in ready_items}) == 2
+
+        # Both independent PostgreSQL backends are ready before either command starts.
+        start.set()
+        outcomes = await asyncio.wait_for(asyncio.gather(*tasks), timeout=30)
+
+        successful = [outcome for outcome in outcomes if isinstance(outcome[2], dict)]
+        conflicted = [outcome for outcome in outcomes if outcome[2] == 409]
+        assert len(successful) == 1, outcomes
+        assert len(conflicted) == 1, outcomes
+
+        async with session_factory() as verify_session:
+            latest_event = await verify_session.scalar(
+                text(
+                    """
+                    SELECT event_type
+                      FROM public.bank_reconciliation_events
+                     WHERE organization_id = :organization_id
+                       AND bank_transaction_id = :transaction_id
+                     ORDER BY event_sequence DESC
+                     LIMIT 1
+                    """
+                ),
+                {
+                    "organization_id": organization_id,
+                    "transaction_id": transaction_id,
+                },
+            )
+            link_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*)
+                      FROM public.bank_reconciliation_ledger_links
+                     WHERE organization_id = :organization_id
+                       AND reconciliation_event_id = :confirmation_id
+                    """
+                ),
+                {
+                    "organization_id": organization_id,
+                    "confirmation_id": confirmation["id"],
+                },
+            )
+            link_audit_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*)
+                      FROM public.audit_logs
+                     WHERE organization_id = :organization_id
+                       AND action = 'BANK_RECONCILIATION_LEDGER_LINKED'
+                    """
+                ),
+                {"organization_id": organization_id},
+            )
+            reversal_audit_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*)
+                      FROM public.audit_logs
+                     WHERE organization_id = :organization_id
+                       AND action = 'BANK_RECEIPT_MATCH_REVERSED'
+                    """
+                ),
+                {"organization_id": organization_id},
+            )
+            journal_status = await verify_session.scalar(
+                text(
+                    """
+                    SELECT status::text
+                      FROM public.journal_entries
+                     WHERE organization_id = :organization_id
+                       AND id = :journal_entry_id
+                    """
+                ),
+                {
+                    "organization_id": organization_id,
+                    "journal_entry_id": journal_entry_id,
+                },
+            )
+            audit_valid, _ = await AuditLogRepository(
+                verify_session
+            ).inspect_organization_chain(organization_id)
+
+        assert audit_valid is True
+        winner = successful[0][0]
+        if winner == "link":
+            assert latest_event == "CONFIRMED"
+            assert link_count == 1
+            assert link_audit_count == 1
+            assert reversal_audit_count == 0
+            assert journal_status == "POSTED"
+        else:
+            assert winner == "reverse"
+            assert latest_event == "REVERSED"
+            assert link_count == 0
+            assert link_audit_count == 0
+            assert reversal_audit_count == 1
+            assert journal_status == "POSTED"
+    finally:
+        try:
+            if organization_id is not None:
+                await cleanup_committed_test_tenant(engine, organization_id)
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_status_api_tracks_reconciliation_lifecycle():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        transaction_id = f"match-transaction-{suffix}-initial"
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-status-linker",
+            role="ACCOUNTANT",
+        )
+        token = create_access_token(linker_id, context["organization_id"])
+        headers = {"Authorization": f"Bearer {token}"}
+        status_path = (
+            "/api/v1/treasury/bank-statements/accounts/"
+            f"{context['bank_account_id']}/transactions/{transaction_id}/"
+            "customer-reconciliation/status"
+        )
+
+        async with authenticated_api_client(session) as client:
+            unmatched = await client.get(status_path, headers=headers)
+            assert unmatched.status_code == 200, unmatched.text
+            assert unmatched.json()["status"] == "UNMATCHED"
+            assert unmatched.json()["latest_event"] is None
+            assert unmatched.json()["latest_ledger_link"] is None
+
+            _, confirmation, _ = await create_confirmed_receipt_match(
+                session, context, suffix
+            )
+            journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+                session, context, f"{suffix}-status-entry"
+            )
+            await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+            confirmed = await client.get(status_path, headers=headers)
+            assert confirmed.status_code == 200, confirmed.text
+            assert confirmed.json()["status"] == "CONFIRMED_NOT_LINKED"
+            assert confirmed.json()["latest_event"]["id"] == confirmation["id"]
+            assert confirmed.json()["latest_event"]["event_type"] == "CONFIRMED"
+
+            link_path = ledger_link_api_path(
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+            )
+            linked = await client.post(
+                link_path,
+                json={
+                    "journal_entry_id": journal_entry_id,
+                    "idempotency_key": f"status-ledger-link-{suffix}",
+                },
+                headers=headers,
+            )
+            assert linked.status_code == 201, linked.text
+            link_id = linked.json()["id"]
+
+            linked_status = await client.get(status_path, headers=headers)
+            assert linked_status.status_code == 200, linked_status.text
+            assert linked_status.json()["status"] == "LINKED_TO_POSTED_ENTRY"
+            assert linked_status.json()["latest_ledger_link"]["id"] == link_id
+            assert (
+                linked_status.json()["latest_ledger_link"]["journal_entry_status"]
+                == "POSTED"
+            )
+
+            reversal_actor_id = await add_matching_actor(
+                session,
+                context["organization_id"],
+                f"{suffix}-status-journal-reverser",
+                role="ACCOUNTANT",
+            )
+            await JournalEntryService(session).reverse(
+                context["organization_id"],
+                journal_entry_id,
+                reversal_actor_id,
+                JournalEntryReverse(
+                    idempotency_key=f"status-reverse-journal-{suffix}"
+                ),
+            )
+
+            reversed_journal_status = await client.get(
+                status_path,
+                headers=headers,
+            )
+            assert reversed_journal_status.status_code == 200, reversed_journal_status.text
+            assert (
+                reversed_journal_status.json()["status"]
+                == "LINKED_ENTRY_REVERSED"
+            )
+            assert (
+                reversed_journal_status.json()["latest_ledger_link"][
+                    "journal_entry_status"
+                ]
+                == "REVERSED"
+            )
+
+            reconciliation_reverser_id = await add_matching_actor(
+                session,
+                context["organization_id"],
+                f"{suffix}-status-reconciliation-reverser",
+                role="MANAGER",
+            )
+            manager_token = create_access_token(
+                reconciliation_reverser_id,
+                context["organization_id"],
+            )
+            reversal = await client.post(
+                "/api/v1/treasury/bank-statements/accounts/"
+                f"{context['bank_account_id']}/transactions/{transaction_id}/"
+                f"customer-reconciliation/confirmations/{confirmation['id']}/reversal",
+                json={
+                    "idempotency_key": f"status-reverse-reconciliation-{suffix}",
+                    "reason": "Journal entry reversed before reconciliation",
+                },
+                headers={"Authorization": f"Bearer {manager_token}"},
+            )
+            assert reversal.status_code == 200, reversal.text
+            assert reversal.json()["event_type"] == "REVERSED"
+
+            final_status = await client.get(status_path, headers=headers)
+            assert final_status.status_code == 200, final_status.text
+            assert final_status.json()["status"] == "REVERSED"
+            assert final_status.json()["latest_event"]["event_type"] == "REVERSED"
+            assert final_status.json()["latest_ledger_link"]["id"] == link_id
+            assert (
+                final_status.json()["latest_ledger_link"]["journal_entry_status"]
+                == "REVERSED"
+            )
+
+        audit_valid, _ = await AuditLogRepository(session).inspect_organization_chain(
+            context["organization_id"]
+        )
+        assert audit_valid is True

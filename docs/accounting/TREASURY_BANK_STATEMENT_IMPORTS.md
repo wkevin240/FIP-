@@ -266,3 +266,59 @@ temporairement un tenant isolé et valide ses fixtures. Un nettoyage ciblé
 supprime ensuite toutes les lignes de ce tenant et ses utilisateurs. Le
 nettoyage est limité au test PostgreSQL CI ; il ne fait pas partie du code
 applicatif et n'est jamais exécuté sur une base métier.
+
+## Course concurrent : création d'un lien comptable contre renversement du rapprochement
+
+Un test PostgreSQL multi-connexion démarre simultanément deux commandes sur le
+même mouvement bancaire : la création d'un lien vers une écriture déjà postée
+et le renversement de la confirmation de rapprochement.
+
+Les deux commandes utilisent des sessions SQLAlchemy et des PID PostgreSQL
+distincts. Elles doivent toutes deux être prêtes avant le déclenchement de la
+barrière de départ.
+
+Le contrat attendu est exclusif :
+
+- si la création du lien obtient le verrou du mouvement en premier, elle est
+  validée ; le renversement attend, constate le lien vers une écriture encore
+  POSTED et répond HTTP 409 ;
+- si le renversement obtient le verrou en premier, il est validé ; la création
+  du lien attend, constate que la confirmation n'est plus l'événement actif
+  et répond HTTP 409.
+
+Dans les deux ordres possibles, exactement une commande réussit. Le registre
+ne peut donc pas contenir simultanément un lien actif créé après un
+renversement, ni un renversement validé malgré un lien actif. Le test vérifie
+également l'unicité de l'événement d'audit correspondant et l'intégrité de la
+chaîne Audit après la course.
+
+Le tenant de test est temporairement validé pour être visible par les deux
+connexions, puis supprimé par le nettoyage dédié du test PostgreSQL CI. Aucun
+enregistrement métier n'est conservé.
+
+
+## Vue consolidée du cycle de rapprochement
+
+L'endpoint en lecture seule suivant rassemble l'état courant du rapprochement client/bank et sa dernière liaison comptable :
+
+`GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions/{transaction_id}/customer-reconciliation/status`
+
+Il exige la permission `treasury_receipt_matching:read`. La réponse expose le mouvement bancaire (date, montant, devise et références), le dernier événement de rapprochement et, lorsqu'une confirmation est active ou vient d'être renversée, la dernière liaison vers le grand livre avec le statut courant de l'écriture liée.
+
+États exposés :
+
+| État | Signification |
+|---|---|
+| `UNMATCHED` | Aucun événement de rapprochement n'existe pour le mouvement. |
+| `PROPOSAL_PENDING` | La dernière décision est une proposition qui attend un décideur. |
+| `REJECTED` | La dernière proposition a été rejetée. |
+| `CONFIRMED_NOT_LINKED` | La correspondance est confirmée, sans liaison au grand livre. |
+| `LINKED_TO_POSTED_ENTRY` | La confirmation possède une liaison vers une écriture actuellement POSTED. |
+| `LINKED_ENTRY_REVERSED` | La confirmation reste active, mais l'écriture liée a été renversée ; le rapprochement peut alors être renversé ou recevoir un lien de remplacement selon le workflow existant. |
+| `REVERSED` | Le rapprochement a été renversé. Si une liaison comptable existait, son écriture doit déjà être REVERSED. |
+
+Pour un état `REVERSED`, la réponse peut conserver le résumé de la dernière liaison historique afin que l'utilisateur voie quelle écriture a soutenu la confirmation annulée. Ce résumé n'est pas une liaison active. Pour une nouvelle proposition après rejet ou renversement, l'endpoint décrit le dernier événement et ne présente pas une ancienne liaison comme active.
+
+Cette lecture n'écrit ni événement d'audit ni donnée métier : elle projette les registres append-only existants et le statut courant de l'écriture. Elle ne crée aucune correspondance, allocation, écriture ou validation automatique. Les incohérences entre un événement de renversement et le statut de l'écriture liée provoquent une réponse 409 plutôt qu'un état synthétique trompeur.
+
+Le contrat PostgreSQL est exercé via l'API FastAPI réelle : le test couvre l'état sans événement, la confirmation sans lien, le lien vers une écriture POSTED, le renversement de l'écriture puis celui du rapprochement. Il vérifie également la chaîne d'audit après les mutations.
