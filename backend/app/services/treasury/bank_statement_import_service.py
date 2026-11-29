@@ -168,12 +168,8 @@ class BankStatementImportService:
             "idempotency_key": statement_import.idempotency_key,
             "content_hash": statement_import.content_hash,
             "source_filename": statement_import.source_filename,
-            "source_available": statement_import.source_content is not None,
-            "source_size_bytes": (
-                len(statement_import.source_content)
-                if statement_import.source_content is not None
-                else None
-            ),
+            "source_available": statement_import.source_size_bytes is not None,
+            "source_size_bytes": statement_import.source_size_bytes,
             "format_version": statement_import.format_version,
             "row_count": statement_import.row_count,
             "imported_count": statement_import.imported_count,
@@ -265,6 +261,7 @@ class BankStatementImportService:
                 content_hash=content_hash,
                 source_filename=filename,
                 source_content=content,
+                source_size_bytes=len(content),
                 format_version="CSV_V1",
                 row_count=len(rows),
                 imported_count=len(rows) - duplicate_count,
@@ -368,7 +365,7 @@ class BankStatementImportService:
         actor_id: str,
         import_id: str,
     ) -> tuple[str, bytes, str]:
-        statement_import = await self.repository.get_import(organization_id, import_id)
+        statement_import = await self.repository.get_import_with_source(organization_id, import_id)
         if statement_import is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -380,6 +377,7 @@ class BankStatementImportService:
                 detail="Original source file is not available for this import",
             )
 
+        filename = statement_import.source_filename
         content = bytes(statement_import.source_content)
         actual_hash = hashlib.sha256(content).hexdigest()
         if actual_hash != statement_import.content_hash:
@@ -408,7 +406,7 @@ class BankStatementImportService:
             await self.session.rollback()
             raise
 
-        return statement_import.source_filename, content, actual_hash
+        return filename, content, actual_hash
 
     async def list_transactions(
         self,
