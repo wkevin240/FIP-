@@ -219,7 +219,7 @@ async def test_database_rejects_receipt_and_invoice_overallocation():
                 connection,
                 suffix="limits",
                 allocation_id="receipt-allocation-invoice-first",
-                amount="70.00",
+                amount="40.00",
                 receipt_id="receipt-source-invoice-over",
             )
             with pytest.raises(asyncpg.PostgresError) as invoice_error:
@@ -228,7 +228,7 @@ async def test_database_rejects_receipt_and_invoice_overallocation():
                         connection,
                         suffix="limits",
                         allocation_id="receipt-allocation-invoice-over",
-                        amount="50.00",
+                        amount="10.00",
                         receipt_id="receipt-source-invoice-over",
                     )
             assert invoice_error.value.sqlstate == "23514"
