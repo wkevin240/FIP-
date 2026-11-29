@@ -1,4 +1,4 @@
-# Import des relevés bancaires — CSV_V1
+# Import des relevés bancaires — CSV_V1 et CSV_V2
 
 ## Objectif et limites
 
@@ -45,7 +45,33 @@ Le CSV doit utiliser exactement cet en-tête, dans cet ordre :
 | description | Libellé non vide, 500 caractères maximum. |
 | reference | Référence facultative, 100 caractères maximum. |
 
-Les colonnes supplémentaires, colonnes manquantes, lignes mal formées, identifiants répétés dans le fichier, montants non finis ou montants qui exigeraient un arrondi provoquent un rejet 422 sans import partiel. CSV_V1 ne transporte pas de solde d'ouverture, de solde de clôture ni de solde après mouvement : FIP ne vérifie donc pas encore la continuité arithmétique du relevé.
+Les colonnes supplémentaires, colonnes manquantes, lignes mal formées, identifiants répétés dans le fichier, montants non finis ou montants qui exigeraient un arrondi provoquent un rejet 422 sans import partiel. Le format est détecté à partir de l'en-tête exact. CSV_V1 reste accepté pour les exports qui ne fournissent pas de soldes ; il ne permet aucune vérification de continuité. Pour une vérification arithmétique, utiliser CSV_V2 ci-dessous.
+
+
+
+## CSV_V2 — soldes et continuité arithmétique
+
+CSV_V2 est un contrat d'import FIP explicite destiné aux exports ou transformations qui conservent les soldes fournis par le relevé. L'en-tête doit être exactement :
+
+    record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference
+
+Le fichier contient, dans cet ordre :
+1. une seule ligne OPENING_BALANCE en première position ;
+2. une ou plusieurs lignes TRANSACTION dans l'ordre exact du relevé ;
+3. une seule ligne CLOSING_BALANCE en dernière position.
+
+Structure attendue (les valeurs entre chevrons sont des champs à remplacer par les valeurs du relevé réel ; ce bloc n'est pas un relevé de test) :
+
+    record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference
+    OPENING_BALANCE,,,,<solde_ouverture>,,,
+    TRANSACTION,<identifiant_source>,<date_operation>,<date_valeur_ou_vide>,<montant_signe>,<solde_apres_mouvement>,<libelle>,<reference_ou_vide>
+    CLOSING_BALANCE,,,,<solde_cloture>,,,
+
+Pour chaque transaction, running_balance est le solde bancaire après le mouvement. FIP vérifie exactement, en Decimal à deux décimales, solde précédent + montant = running_balance, puis dernier running_balance = closing_balance. Les soldes d'ouverture et de clôture peuvent être nuls ou négatifs ; les mouvements doivent rester non nuls. Les lignes sont contrôlées dans leur ordre source : FIP ne les trie pas par date. Les lignes de solde ne deviennent pas des mouvements bancaires et ne sont pas comptées dans row_count.
+
+Les soldes et soldes après mouvement sont conservés avec le lot et les mouvements. PostgreSQL répète le contrôle de continuité au commit via un trigger différé ; une écriture SQL directe ne peut donc pas contourner le contrôle arithmétique. Le hash canonique d'un mouvement CSV_V2 inclut son running_balance, afin qu'un même identifiant externe avec un solde différent soit rejeté comme conflit, et non accepté comme doublon. Le hash historique CSV_V1 reste inchangé pour préserver l'idempotence des imports antérieurs.
+
+CSV_V2 vérifie la cohérence arithmétique des valeurs contenues dans le fichier fourni. Cela ne prouve pas que le fichier provient directement de la banque : l'origine bancaire reste à confirmer par un canal ou document bancaire indépendant. CSV_V1 et CSV_V2 ne créent aucune écriture comptable.
 
 ## Restituer le fichier source original
 
@@ -64,6 +90,7 @@ Les verrous transactionnels PostgreSQL sérialisent les imports concurrents par 
 - Les profils bancaires sont tenant-scopés et rattachés à un compte du grand livre de la même organisation par clé étrangère composite.
 - L'auteur du profil et l'auteur de l'import doivent être des utilisateurs actifs avec une adhésion active au tenant.
 - Chaque mouvement référence son lot source ; chaque ligne d'import doit pointer vers un mouvement du même compte bancaire et avec le même identifiant externe et le même hash.
+- CSV_V2 exige des soldes d'ouverture et de clôture et un solde après chaque mouvement ; PostgreSQL revérifie la continuité arithmétique au commit.
 - Les compteurs du lot sont revérifiés par des triggers différés au commit.
 - Les mouvements, lots et lignes de provenance sont immuables au niveau PostgreSQL.
 - L'événement BANK_STATEMENT_IMPORTED est ajouté à la chaîne Audit dans la même transaction.
@@ -76,6 +103,10 @@ Les verrous transactionnels PostgreSQL sérialisent les imports concurrents par 
 - GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions
 
 Les rôles Manager et Auditor disposent uniquement des permissions de lecture. Les rôles Accountant, Admin et Owner peuvent enregistrer un profil bancaire et importer un relevé.
+
+## Contrat de réponse
+
+Le détail d'un lot expose format_version, opening_balance et closing_balance. Les mouvements exposent running_balance lorsqu'il est disponible ; ces champs sont null pour les imports CSV_V1 historiques ou nouveaux.
 
 ## Prochaine étape fonctionnelle
 

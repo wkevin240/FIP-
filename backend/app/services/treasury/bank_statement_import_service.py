@@ -442,7 +442,7 @@ class BankStatementImportService:
                     row_hash=str(row["row_hash"]),
                     status=line_status,
                 )
-                for index, (row, transaction, line_status) in enumerate(pending_lines)
+                for row, transaction, line_status in pending_lines
             ]
             self.repository.add_lines(lines)
             await self.session.flush()

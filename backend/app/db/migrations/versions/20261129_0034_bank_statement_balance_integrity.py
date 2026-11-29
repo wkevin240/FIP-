@@ -132,11 +132,11 @@ def upgrade() -> None:
 
             v_expected_balance := v_opening_balance;
             FOR v_amount, v_running_balance IN
-                SELECT transaction.amount, transaction.running_balance
+                SELECT bank_tx.amount, bank_tx.running_balance
                   FROM bank_statement_import_lines AS source_line
-                  JOIN bank_transactions AS transaction
-                    ON transaction.organization_id = source_line.organization_id
-                   AND transaction.id = source_line.bank_transaction_id
+                  JOIN bank_transactions AS bank_tx
+                    ON bank_tx.organization_id = source_line.organization_id
+                   AND bank_tx.id = source_line.bank_transaction_id
                  WHERE source_line.organization_id = NEW.organization_id
                    AND source_line.statement_import_id = v_import_id
                  ORDER BY source_line.line_number
