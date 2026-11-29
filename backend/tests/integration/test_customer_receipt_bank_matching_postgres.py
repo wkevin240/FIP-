@@ -2225,6 +2225,7 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             ] == [transaction_id, older_transaction_id]
             assert first_body["items"][0]["status"] == "PROPOSAL_PENDING"
             assert first_body["items"][0]["latest_event_id"] == proposal["id"]
+            assert first_body["items"][1]["status"] == "UNMATCHED"
             assert first_body["next_cursor"]
 
             second_page = await client.get(
@@ -2237,6 +2238,7 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             assert [
                 item["bank_transaction_id"] for item in second_body["items"]
             ] == [oldest_transaction_id]
+            assert second_body["items"][0]["status"] == "UNMATCHED"
             assert second_body["next_cursor"] is None
 
             pending_only = await client.get(
