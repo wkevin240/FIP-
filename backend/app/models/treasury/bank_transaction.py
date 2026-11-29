@@ -39,6 +39,10 @@ class BankTransaction(Base):
         ),
         CheckConstraint("amount <> 0", name="ck_bank_transactions_non_zero_amount"),
         CheckConstraint(
+            "running_balance IS NULL OR running_balance <> 'NaN'::numeric",
+            name="ck_bank_transactions_running_balance_finite",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
             "btrim(external_id) <> ''",
             name="ck_bank_transactions_external_id_not_blank",
         ).ddl_if(dialect="postgresql"),
@@ -68,6 +72,7 @@ class BankTransaction(Base):
     transaction_date = Column(Date, nullable=False)
     value_date = Column(Date, nullable=True)
     amount = Column(Numeric(20, 2), nullable=False)
+    running_balance = Column(Numeric(20, 2), nullable=True)
     description = Column(String(500), nullable=False)
     reference = Column(String(100), nullable=True)
     external_id = Column(String(100), nullable=False)

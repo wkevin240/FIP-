@@ -1,5 +1,6 @@
 import hashlib
 import os
+from decimal import Decimal
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -111,14 +112,18 @@ async def insert_import(
     source_content: bytes | None = None,
     source_size_bytes: int | None = None,
     content_hash: str | None = None,
+    format_version: str = "CSV_V1",
+    opening_balance: str | None = None,
+    closing_balance: str | None = None,
 ) -> None:
     await connection.execute(
         """
         INSERT INTO bank_statement_imports (
             id, organization_id, treasury_bank_account_id, imported_by_user_id,
             idempotency_key, content_hash, source_filename, format_version,
-            row_count, imported_count, duplicate_count, status, source_content, source_size_bytes
-        ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', 'CSV_V1', $7, $8, $9, 'COMPLETED', $10, $11)
+            row_count, imported_count, duplicate_count, status, source_content, source_size_bytes,
+            opening_balance, closing_balance
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', $7, $8, $9, $10, 'COMPLETED', $11, $12, $13, $14)
         """,
         import_id,
         organization_id,
@@ -126,11 +131,14 @@ async def insert_import(
         actor_id,
         idempotency_key,
         content_hash or "a" * 64,
+        format_version,
         row_count,
         imported_count,
         duplicate_count,
         source_content,
         source_size_bytes,
+        Decimal(opening_balance) if opening_balance is not None else None,
+        Decimal(closing_balance) if closing_balance is not None else None,
     )
 
 
@@ -143,22 +151,26 @@ async def insert_transaction(
     transaction_id: str,
     external_id: str,
     row_hash: str,
+    amount: str = "125.00",
+    running_balance: str | None = None,
 ) -> None:
     await connection.execute(
         """
         INSERT INTO bank_transactions (
             id, organization_id, treasury_bank_account_id, source_import_id,
             transaction_date, value_date, amount, description, reference,
-            external_id, row_hash
-        ) VALUES ($1, $2, $3, $4, DATE '2026-11-28', NULL, 125.00,
-                  'Statement movement', NULL, $5, $6)
+            external_id, row_hash, running_balance
+        ) VALUES ($1, $2, $3, $4, DATE '2026-11-28', NULL, $5,
+                  'Statement movement', NULL, $6, $7, $8)
         """,
         transaction_id,
         organization_id,
         bank_account_id,
         import_id,
+        Decimal(amount),
         external_id,
         row_hash,
+        Decimal(running_balance) if running_balance is not None else None,
     )
 
 
@@ -240,6 +252,10 @@ async def test_bank_statement_schema_constraints_and_triggers_are_deployed():
                 "fk_bank_statement_import_lines_org_transaction": "f",
                 "ck_bank_statement_imports_count_reconciliation": "c",
                 "ck_bank_statement_imports_source_evidence_integrity": "c",
+                "ck_bank_statement_imports_format_version": "c",
+                "ck_bank_statement_imports_balance_contract": "c",
+                "ck_bank_statement_imports_balances_finite": "c",
+                "ck_bank_transactions_running_balance_finite": "c",
             }
             for name, kind in required.items():
                 assert name in constraints, f"missing constraint: {name}"
@@ -268,6 +284,7 @@ async def test_bank_statement_schema_constraints_and_triggers_are_deployed():
                 "trg_bank_statement_import_source",
                 "trg_bank_transaction_source",
                 "trg_bank_statement_import_line_guard",
+                "trg_bank_statement_balance_batch",
                 "trg_bank_import_counts_batch",
                 "trg_bank_import_counts_line",
                 "trg_bank_transactions_immutable",
@@ -596,6 +613,167 @@ async def test_original_statement_source_is_persisted_and_database_immutable():
                     b"tampered",
                     organization_id,
                     import_id,
+                )
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_enforces_csv_v2_running_balance_continuity():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(connection)
+            import_id = f"bank-v2-valid-{uuid4().hex}"
+            transaction_id = f"bank-v2-transaction-{uuid4().hex}"
+            external_id = f"bank-v2-external-{uuid4().hex}"
+            row_hash = "c" * 64
+
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                idempotency_key=f"bank-v2-key-{uuid4().hex}",
+                format_version="CSV_V2",
+                opening_balance="100.00",
+                closing_balance="125.00",
+            )
+            await insert_transaction(
+                connection,
+                organization_id=organization_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                transaction_id=transaction_id,
+                external_id=external_id,
+                row_hash=row_hash,
+                amount="25.00",
+                running_balance="125.00",
+            )
+            await insert_line(
+                connection,
+                organization_id=organization_id,
+                import_id=import_id,
+                line_id=f"bank-v2-line-{uuid4().hex}",
+                transaction_id=transaction_id,
+                external_id=external_id,
+                row_hash=row_hash,
+                line_number=3,
+            )
+            await connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            stored = await connection.fetchrow(
+                "SELECT opening_balance, closing_balance FROM bank_statement_imports WHERE id = $1",
+                import_id,
+            )
+            assert str(stored["opening_balance"]) == "100.00"
+            assert str(stored["closing_balance"]) == "125.00"
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_rejects_csv_v2_running_balance_gap():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(connection)
+            import_id = f"bank-v2-invalid-{uuid4().hex}"
+            transaction_id = f"bank-v2-invalid-transaction-{uuid4().hex}"
+            external_id = f"bank-v2-invalid-external-{uuid4().hex}"
+            row_hash = "d" * 64
+
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                idempotency_key=f"bank-v2-invalid-key-{uuid4().hex}",
+                format_version="CSV_V2",
+                opening_balance="100.00",
+                closing_balance="125.00",
+            )
+            await insert_transaction(
+                connection,
+                organization_id=organization_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                transaction_id=transaction_id,
+                external_id=external_id,
+                row_hash=row_hash,
+                amount="25.00",
+                running_balance="124.00",
+            )
+            await insert_line(
+                connection,
+                organization_id=organization_id,
+                import_id=import_id,
+                line_id=f"bank-v2-invalid-line-{uuid4().hex}",
+                transaction_id=transaction_id,
+                external_id=external_id,
+                row_hash=row_hash,
+                line_number=3,
+            )
+            with pytest.raises(asyncpg.PostgresError):
+                await connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_rejects_v2_import_without_balance_metadata():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(connection)
+            with pytest.raises(asyncpg.PostgresError):
+                await insert_import(
+                    connection,
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    bank_account_id=bank_account_id,
+                    import_id=f"bank-v2-missing-balances-{uuid4().hex}",
+                    idempotency_key=f"bank-v2-missing-key-{uuid4().hex}",
+                    format_version="CSV_V2",
+                )
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_rejects_running_balance_on_csv_v1_transaction():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(connection)
+            import_id = f"bank-v1-running-{uuid4().hex}"
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                idempotency_key=f"bank-v1-running-key-{uuid4().hex}",
+            )
+            with pytest.raises(asyncpg.PostgresError):
+                await insert_transaction(
+                    connection,
+                    organization_id=organization_id,
+                    bank_account_id=bank_account_id,
+                    import_id=import_id,
+                    transaction_id=f"bank-v1-running-transaction-{uuid4().hex}",
+                    external_id=f"bank-v1-running-external-{uuid4().hex}",
+                    row_hash="e" * 64,
+                    running_balance="125.00",
                 )
     finally:
         await connection.close()

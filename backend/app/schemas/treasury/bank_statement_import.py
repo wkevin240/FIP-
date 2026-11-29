@@ -12,6 +12,7 @@ class BankTransactionResponse(BaseModel):
     transaction_date: date
     value_date: date | None
     amount: Decimal
+    running_balance: Decimal | None = None
     description: str
     reference: str | None
     external_id: str
@@ -47,6 +48,8 @@ class BankStatementImportResponse(BaseModel):
     source_available: bool
     source_size_bytes: int | None
     format_version: str
+    opening_balance: Decimal | None = None
+    closing_balance: Decimal | None = None
     row_count: int
     imported_count: int
     duplicate_count: int

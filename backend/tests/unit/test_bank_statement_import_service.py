@@ -306,3 +306,137 @@ async def test_source_retrieval_rejects_hash_mismatch_without_audit_access(
         )
     )
     assert access_count == 0
+
+
+CSV_V2 = (
+    "record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\n"
+    "OPENING_BALANCE,,,,100.00,,,\n"
+    "TRANSACTION,BANK-V2-001,2026-11-28,,25.50,125.50,Customer collection,REF-V2-1\n"
+    "TRANSACTION,BANK-V2-002,2026-11-28,,-5.50,120.00,Bank fee,\n"
+    "CLOSING_BALANCE,,,,120.00,,,\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_csv_v2_persists_source_balances_and_running_balance_chain(db_session: AsyncSession):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    service = BankStatementImportService(db_session)
+
+    imported = await service.import_csv(
+        organization_id,
+        actor_id,
+        bank_account.id,
+        "statement-v2-key",
+        "november-v2.csv",
+        CSV_V2.encode("utf-8"),
+    )
+
+    assert imported["format_version"] == "CSV_V2"
+    assert imported["opening_balance"] == Decimal("100.00")
+    assert imported["closing_balance"] == Decimal("120.00")
+    assert imported["row_count"] == 2
+    assert [line.line_number for line in imported["lines"]] == [3, 4]
+
+    transactions = list(
+        (
+            await db_session.scalars(
+                select(BankTransaction)
+                .where(BankTransaction.organization_id == organization_id)
+                .order_by(BankTransaction.external_id)
+            )
+        ).all()
+    )
+    assert [transaction.running_balance for transaction in transactions] == [
+        Decimal("125.50"),
+        Decimal("120.00"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_csv_v2_rejects_running_balance_gap_without_partial_import(db_session: AsyncSession):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    service = BankStatementImportService(db_session)
+    invalid = CSV_V2.replace(
+        "25.50,125.50,Customer collection",
+        "25.50,124.50,Customer collection",
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await service.import_csv(
+            organization_id,
+            actor_id,
+            bank_account.id,
+            "statement-v2-gap-key",
+            "invalid-v2.csv",
+            invalid.encode("utf-8"),
+        )
+
+    assert error.value.status_code == 422
+    assert await db_session.scalar(
+        select(func.count(BankStatementImport.id)).where(
+            BankStatementImport.organization_id == organization_id
+        )
+    ) == 0
+    assert await db_session.scalar(
+        select(func.count(BankTransaction.id)).where(
+            BankTransaction.organization_id == organization_id
+        )
+    ) == 0
+
+
+@pytest.mark.asyncio
+async def test_csv_v2_rejects_closing_balance_mismatch(db_session: AsyncSession):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    invalid = CSV_V2.replace(
+        "CLOSING_BALANCE,,,,120.00",
+        "CLOSING_BALANCE,,,,121.00",
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await BankStatementImportService(db_session).import_csv(
+            organization_id,
+            actor_id,
+            bank_account.id,
+            "statement-v2-closing-key",
+            "invalid-closing-v2.csv",
+            invalid.encode("utf-8"),
+        )
+
+    assert error.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_csv_v2_running_balance_is_part_of_duplicate_identity(db_session: AsyncSession):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    service = BankStatementImportService(db_session)
+    first = (
+        "record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\n"
+        "OPENING_BALANCE,,,,100.00,,,\n"
+        "TRANSACTION,BANK-V2-DUP,2026-11-28,,10.00,110.00,Collection,REF-DUP\n"
+        "CLOSING_BALANCE,,,,110.00,,,\n"
+    )
+    second = first.replace("100.00", "200.00").replace("110.00", "210.00")
+
+    await service.import_csv(
+        organization_id,
+        actor_id,
+        bank_account.id,
+        "statement-v2-duplicate-first",
+        "first-v2.csv",
+        first.encode("utf-8"),
+    )
+    with pytest.raises(HTTPException) as error:
+        await service.import_csv(
+            organization_id,
+            actor_id,
+            bank_account.id,
+            "statement-v2-duplicate-second",
+            "second-v2.csv",
+            second.encode("utf-8"),
+        )
+
+    assert error.value.status_code == 409
