@@ -7,17 +7,23 @@ the real SQLAlchemy repository/service against PostgreSQL, not SQLite substitute
 import hashlib
 import os
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import DBAPIError
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
+from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.services.treasury.customer_receipt_matching_service import (
     CustomerReceiptBankMatchingService,
+)
+from app.services.treasury.customer_receipt_reconciliation_service import (
+    CustomerReceiptReconciliationService,
 )
 
 
@@ -41,15 +47,21 @@ async def postgres_session():
     )
     try:
         async with engine.connect() as connection:
-            async with AsyncSession(
-                bind=connection,
-                expire_on_commit=False,
-                autoflush=False,
-            ) as session:
-                try:
-                    yield session
-                finally:
-                    await session.rollback()
+            outer_transaction = await connection.begin()
+            try:
+                async with AsyncSession(
+                    bind=connection,
+                    expire_on_commit=False,
+                    autoflush=False,
+                    join_transaction_mode="create_savepoint",
+                ) as session:
+                    try:
+                        yield session
+                    finally:
+                        await session.rollback()
+            finally:
+                if outer_transaction.is_active:
+                    await outer_transaction.rollback()
     finally:
         await engine.dispose()
 
@@ -440,3 +452,416 @@ async def test_postgres_preview_marks_competing_movements_and_truncated_candidat
         assert "CUSTOMER_RECEIPT_CANDIDATES_TRUNCATED" in result.blockers
         assert "COMPETING_BANK_MOVEMENTS" in result.blockers
         assert result.automatic_match_created is False
+
+
+
+async def add_matching_actor(
+    session: AsyncSession,
+    organization_id: str,
+    suffix: str,
+    *,
+    role: str = "MANAGER",
+) -> str:
+    actor_id = f"match-{role.lower()}-{suffix}"
+    await session.execute(
+        text(
+            """
+            INSERT INTO users (
+                id, email, full_name, hashed_password, is_active, is_superuser
+            ) VALUES (
+                :id, :email, 'Reconciliation decision actor',
+                'not-a-real-password-hash', TRUE, FALSE
+            )
+            """
+        ),
+        {"id": actor_id, "email": f"{actor_id}@example.invalid"},
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO organization_memberships (
+                id, user_id, organization_id, role, is_active
+            ) VALUES (:id, :user_id, :organization_id, :role, TRUE)
+            """
+        ),
+        {
+            "id": f"match-membership-{actor_id}",
+            "user_id": actor_id,
+            "organization_id": organization_id,
+            "role": role,
+        },
+    )
+    return actor_id
+
+
+async def create_secondary_bank_context(
+    session: AsyncSession,
+    context: dict[str, str],
+    suffix: str,
+) -> dict[str, str]:
+    ledger_account_id = f"match-ledger-secondary-{suffix}"
+    bank_account_id = f"match-bank-secondary-{suffix}"
+    await session.execute(
+        text(
+            """
+            INSERT INTO accounts (
+                id, organization_id, code, name, is_active,
+                account_type, level, path
+            ) VALUES (
+                :id, :organization_id, :code, 'Secondary bank ledger account',
+                TRUE, 'ASSET', 1, '/BANK/SECONDARY/'
+            )
+            """
+        ),
+        {
+            "id": ledger_account_id,
+            "organization_id": context["organization_id"],
+            "code": f"BS{suffix[:10].upper()}",
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO treasury_bank_accounts (
+                id, organization_id, ledger_account_id, bank_name,
+                account_name, currency_code, is_active, created_by
+            ) VALUES (
+                :id, :organization_id, :ledger_account_id, 'Integration bank',
+                'Secondary operating account', 'XAF', TRUE, :actor_id
+            )
+            """
+        ),
+        {
+            "id": bank_account_id,
+            "organization_id": context["organization_id"],
+            "ledger_account_id": ledger_account_id,
+            "actor_id": context["actor_id"],
+        },
+    )
+    return {**context, "bank_account_id": bank_account_id}
+
+
+async def insert_raw_reconciliation_event(
+    session: AsyncSession,
+    *,
+    event_id: str,
+    organization_id: str,
+    transaction_id: str,
+    receipt_id: str,
+    actor_id: str,
+    idempotency_key: str,
+    event_type: str = "PROPOSED",
+    event_sequence: int = 1,
+    previous_event_id: str | None = None,
+    reason: str | None = None,
+    matching_basis: str | None = "AMOUNT_DATE",
+    evidence_json: str | None = '{"origin":"postgresql-integration"}',
+) -> None:
+    await session.execute(
+        text(
+            """
+            INSERT INTO bank_reconciliation_events (
+                id, organization_id, bank_transaction_id, receipt_id,
+                event_sequence, event_type, previous_event_id, actor_id,
+                idempotency_key, occurred_at, reason, matching_basis, evidence_json
+            ) VALUES (
+                :id, :organization_id, :transaction_id, :receipt_id,
+                :event_sequence, :event_type, :previous_event_id, :actor_id,
+                :idempotency_key, :occurred_at, :reason, :matching_basis, :evidence_json
+            )
+            """
+        ),
+        {
+            "id": event_id,
+            "organization_id": organization_id,
+            "transaction_id": transaction_id,
+            "receipt_id": receipt_id,
+            "event_sequence": event_sequence,
+            "event_type": event_type,
+            "previous_event_id": previous_event_id,
+            "actor_id": actor_id,
+            "idempotency_key": idempotency_key,
+            "occurred_at": datetime.now(timezone.utc),
+            "reason": reason,
+            "matching_basis": matching_basis,
+            "evidence_json": evidence_json,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_audited():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        receipt_id = await add_receipt(
+            session,
+            context,
+            suffix=f"{suffix}-lifecycle",
+            receipt_number=f"RCPT-{suffix[:12].upper()}",
+        )
+        manager_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            suffix,
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+        service = CustomerReceiptReconciliationService(session)
+
+        proposal = await service.propose(
+            context["organization_id"],
+            context["actor_id"],
+            context["bank_account_id"],
+            transaction_id,
+            receipt_id,
+            "proposal-lifecycle-1",
+        )
+        repeated_proposal = await service.propose(
+            context["organization_id"],
+            context["actor_id"],
+            context["bank_account_id"],
+            transaction_id,
+            receipt_id,
+            "proposal-lifecycle-1",
+        )
+        assert proposal["event_type"] == "PROPOSED"
+        assert proposal["evidence"]["bank"]["source_available"] is True
+        assert repeated_proposal["id"] == proposal["id"]
+
+        confirmation = await service.confirm(
+            context["organization_id"],
+            manager_id,
+            context["bank_account_id"],
+            transaction_id,
+            proposal["id"],
+            "confirm-lifecycle-1",
+        )
+        repeated_confirmation = await service.confirm(
+            context["organization_id"],
+            manager_id,
+            context["bank_account_id"],
+            transaction_id,
+            proposal["id"],
+            "confirm-lifecycle-1",
+        )
+        assert confirmation["event_type"] == "CONFIRMED"
+        assert repeated_confirmation["id"] == confirmation["id"]
+
+        reversal = await service.reverse(
+            context["organization_id"],
+            context["actor_id"],
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            "reverse-lifecycle-1",
+            "Correction after review of the supporting documents",
+        )
+        second_proposal = await service.propose(
+            context["organization_id"],
+            context["actor_id"],
+            context["bank_account_id"],
+            transaction_id,
+            receipt_id,
+            "proposal-lifecycle-2",
+        )
+        repeated_second_proposal = await service.propose(
+            context["organization_id"],
+            context["actor_id"],
+            context["bank_account_id"],
+            transaction_id,
+            receipt_id,
+            "proposal-lifecycle-2",
+        )
+        rejection = await service.reject(
+            context["organization_id"],
+            manager_id,
+            context["bank_account_id"],
+            transaction_id,
+            second_proposal["id"],
+            "reject-lifecycle-1",
+            "Reference requires additional supporting evidence",
+        )
+        repeated_rejection = await service.reject(
+            context["organization_id"],
+            manager_id,
+            context["bank_account_id"],
+            transaction_id,
+            second_proposal["id"],
+            "reject-lifecycle-1",
+            "Reference requires additional supporting evidence",
+        )
+
+        assert reversal["event_type"] == "REVERSED"
+        assert repeated_second_proposal["id"] == second_proposal["id"]
+        assert rejection["event_type"] == "REJECTED"
+        assert repeated_rejection["id"] == rejection["id"]
+
+        history = await service.history(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+        )
+        assert [event["event_sequence"] for event in history] == [1, 2, 3, 4, 5]
+        assert [event["event_type"] for event in history] == [
+            "PROPOSED",
+            "CONFIRMED",
+            "REVERSED",
+            "PROPOSED",
+            "REJECTED",
+        ]
+        assert history[1]["previous_event_id"] == history[0]["id"]
+        assert history[2]["previous_event_id"] == history[1]["id"]
+        assert history[3]["previous_event_id"] == history[2]["id"]
+        assert history[4]["previous_event_id"] == history[3]["id"]
+
+        audit_valid, audit_count = await AuditLogRepository(session).inspect_organization_chain(
+            context["organization_id"]
+        )
+        assert audit_valid is True
+        assert audit_count == 5
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE bank_reconciliation_events SET reason = 'tampered' WHERE id = :event_id"
+                    ),
+                    {"event_id": proposal["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text("DELETE FROM bank_reconciliation_events WHERE id = :event_id"),
+                    {"event_id": proposal["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(text("TRUNCATE bank_reconciliation_events"))
+
+
+@pytest.mark.asyncio
+async def test_postgres_reconciliation_enforces_maker_checker_and_one_active_receipt_match():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        receipt_id = await add_receipt(
+            session,
+            context,
+            suffix=f"{suffix}-unique",
+            receipt_number=f"RCPT-UNIQUE-{suffix[:8].upper()}",
+        )
+        manager_id = await add_matching_actor(session, context["organization_id"], suffix)
+        transaction_id = f"match-transaction-{suffix}-initial"
+        service = CustomerReceiptReconciliationService(session)
+
+        proposal = await service.propose(
+            context["organization_id"],
+            context["actor_id"],
+            context["bank_account_id"],
+            transaction_id,
+            receipt_id,
+            "proposal-maker-checker",
+        )
+        with pytest.raises(HTTPException) as same_actor_error:
+            await service.confirm(
+                context["organization_id"],
+                context["actor_id"],
+                context["bank_account_id"],
+                transaction_id,
+                proposal["id"],
+                "confirm-same-actor",
+            )
+        assert same_actor_error.value.status_code == 409
+
+        confirmation = await service.confirm(
+            context["organization_id"],
+            manager_id,
+            context["bank_account_id"],
+            transaction_id,
+            proposal["id"],
+            "confirm-manager",
+        )
+        assert confirmation["event_type"] == "CONFIRMED"
+
+        second_context = await create_secondary_bank_context(session, context, suffix)
+        second_transaction_id = await add_bank_movement(
+            session,
+            second_context,
+            suffix=f"{suffix}-secondary",
+            reference=None,
+            amount=Decimal("125.00"),
+            transaction_date=date(2026, 11, 28),
+        )
+        second_proposal = await service.propose(
+            context["organization_id"],
+            context["actor_id"],
+            second_context["bank_account_id"],
+            second_transaction_id,
+            receipt_id,
+            "proposal-second-bank-account",
+        )
+        with pytest.raises(HTTPException) as duplicate_receipt_error:
+            await service.confirm(
+                context["organization_id"],
+                manager_id,
+                second_context["bank_account_id"],
+                second_transaction_id,
+                second_proposal["id"],
+                "confirm-duplicate-receipt",
+            )
+        assert duplicate_receipt_error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_postgres_reconciliation_rejects_cross_tenant_receipts_and_actors():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix_a = uuid4().hex
+        suffix_b = uuid4().hex
+        tenant_a = await create_bank_context(session, suffix_a)
+        tenant_b = await create_bank_context(session, suffix_b)
+        receipt_a = await add_receipt(
+            session,
+            tenant_a,
+            suffix=f"{suffix_a}-tenant-a",
+            receipt_number=f"RCPT-A-{suffix_a[:8].upper()}",
+        )
+        receipt_b = await add_receipt(
+            session,
+            tenant_b,
+            suffix=f"{suffix_b}-tenant-b",
+            receipt_number=f"RCPT-B-{suffix_b[:8].upper()}",
+        )
+        transaction_a = f"match-transaction-{suffix_a}-initial"
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await insert_raw_reconciliation_event(
+                    session,
+                    event_id=f"cross-receipt-{suffix_a}",
+                    organization_id=tenant_a["organization_id"],
+                    transaction_id=transaction_a,
+                    receipt_id=receipt_b,
+                    actor_id=tenant_a["actor_id"],
+                    idempotency_key="cross-tenant-receipt",
+                )
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await insert_raw_reconciliation_event(
+                    session,
+                    event_id=f"cross-actor-{suffix_a}",
+                    organization_id=tenant_a["organization_id"],
+                    transaction_id=transaction_a,
+                    receipt_id=receipt_a,
+                    actor_id=tenant_b["actor_id"],
+                    idempotency_key="cross-tenant-actor",
+                )
