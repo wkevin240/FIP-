@@ -121,7 +121,7 @@ async def insert_import(
             id, organization_id, treasury_bank_account_id, imported_by_user_id,
             idempotency_key, content_hash, source_filename, format_version,
             row_count, imported_count, duplicate_count, status, source_content, source_size_bytes,
-            format_version, opening_balance, closing_balance
+            opening_balance, closing_balance
         ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', $7, $8, $9, $10, 'COMPLETED', $11, $12, $13, $14)
         """,
         import_id,
