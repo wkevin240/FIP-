@@ -123,3 +123,10 @@ allocation aggregates and reversal state. It does not create audit events,
 change allocations, or imply that a bank transfer settled. It is an operational
 register for the payment records already captured, not a bank reconciliation
 result.
+
+The keyset worklist contract is also exercised against PostgreSQL, not only
+the SQLite-backed service workflow: the integration test inserts temporary
+tenant-isolated supplier/payment/allocation rows, reads multiple pages and
+filters through the production service, verifies reversal semantics, and
+checks that the read does not append audit events. Its fixtures are removed
+after the test.
