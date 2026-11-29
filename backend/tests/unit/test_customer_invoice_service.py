@@ -171,7 +171,7 @@ async def test_list_with_balance_uses_tenant_and_invoice_filters():
         due_before=date(2026, 11, 30),
     )
 
-    assert result[0]["settlement_status"] == "FULLY_ALLOCATED"
+    assert result[0]["allocation_status"] == "FULLY_ALLOCATED"
     assert result[0]["outstanding_amount"] == Decimal("0.00")
     service.repository.list_with_allocated.assert_awaited_once_with(
         "org-1",
