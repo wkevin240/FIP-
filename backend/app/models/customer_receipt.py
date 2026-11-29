@@ -59,5 +59,5 @@ class CustomerReceipt(Base):
     created_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
 
     organization = relationship("Organization")
-    customer = relationship("Customer")
+    customer = relationship("Customer", overlaps="organization")
     creator = relationship("User", foreign_keys=[created_by])
