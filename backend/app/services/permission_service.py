@@ -42,6 +42,7 @@ class PermissionService:
             "customer:read",
             "customer_invoice:read",
             "customer_receipt:read",
+            "treasury_receipt_matching:read",
             "treasury_bank_account:read",
             "bank_statement:read",
         }),
