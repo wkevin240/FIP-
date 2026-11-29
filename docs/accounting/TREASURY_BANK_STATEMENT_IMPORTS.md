@@ -215,3 +215,24 @@ refusés. Le grand livre n'est pas modifié par la création du lien.
 Cette liaison prouve une cohérence entre les données conservées par FIP ; elle
 ne certifie pas indépendamment l'authenticité du relevé transmis par
 l'opérateur et ne constitue pas une confirmation bancaire externe.
+
+
+## Contrat API PostgreSQL de la liaison au grand livre
+
+La suite `backend/tests/integration/test_customer_receipt_bank_matching_postgres.py`
+exerce également les routes HTTP de liaison au grand livre à travers
+l'application FastAPI et le moteur PostgreSQL réel. Elle utilise un jeton
+d'accès signé, les dépendances d'authentification et de permission de
+production, ainsi que la portée tenant issue de l'adhésion active. Seule la
+dépendance de session est redirigée vers la transaction PostgreSQL annulée
+du test.
+
+Les scénarios vérifient la création HTTP (201), la répétition idempotente,
+le rejet d'une clé d'idempotence réutilisée avec une autre écriture (409),
+la lecture de l'historique, le refus d'une écriture par le rôle Manager
+(403), l'exigence d'authentification (401) et l'absence de divulgation d'un
+mouvement appartenant à un autre tenant (404).
+
+Ces tests ne remplacent pas un test de concurrence multi-connexion. Ils
+vérifient le contrat HTTP, l'authentification, les permissions et les
+transactions PostgreSQL dans une seule session de test isolée.
