@@ -25,5 +25,24 @@ After issuance, a user with `journal_entry:create` can call `POST /api/v1/custom
 
 FIP creates a **draft** journal entry: debit receivables for the invoice total, credit revenue for the subtotal, and credit tax payable for the tax amount. The three account selections are supplied by the organization; FIP does not guess OHADA account codes or tax treatment. The journal service validates that accounts belong to the tenant, are active, and that the entry date falls within the selected open period. Its deterministic idempotency key prevents duplicate recognition entries for the same invoice. A different authorized user must still post the journal entry through the normal journal-entry posting workflow before it reaches the ledger. The accounting-entry endpoint does not itself post or create ledger postings.
 
+Example request (replace the identifiers with IDs from the same organization):
+
+```http
+POST /api/v1/customer-invoices/{invoice_id}/accounting-entry
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{
+  "fiscal_period_id": "<open_fiscal_period_id>",
+  "receivable_account_id": "<receivable_account_id>",
+  "revenue_account_id": "<revenue_account_id>",
+  "tax_account_id": "<tax_payable_account_id>"
+}
+```
+
+The response is a `DRAFT` journal entry. A different user with `journal_entry:post` permission must call `POST /api/v1/accounting/journal-entries/{entry_id}/post`. Only after that succeeds are ledger postings created.
+
+**Currency limitation:** journal lines currently store amounts without a currency dimension or exchange-rate conversion. This workflow must only be used when the invoice amounts are already expressed in the organization's accounting currency. Foreign-currency valuation and exchange differences are not implemented.
+
 Endpoints are under `/api/v1/customer-invoices`: create, list/filter, read, update a draft, and issue a draft. The invoice lifecycle permissions are granted to owners, admins and accountants; managers and auditors have read access.
 
