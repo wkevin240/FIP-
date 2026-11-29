@@ -13,7 +13,17 @@ This increment records a customer invoice as a tenant-scoped source document and
 
 ## Financial boundary
 
-The API stores the provided subtotal, tax amount, total and three-letter currency code. It verifies `total = subtotal + tax` and date ordering. It does not calculate tax, validate a tax rate or currency against an authoritative registry, infer exchange rates, select accounting accounts, create a ledger posting, or calculate an outstanding balance. `ISSUED` means the source invoice was issued in FIP, not that accounting recognition has been posted or legally certified.
+The API stores the provided subtotal, tax amount, total and three-letter currency code. It verifies `total = subtotal + tax` and date ordering. It does not calculate tax, validate a tax rate or currency against an authoritative registry, infer exchange rates, or calculate an outstanding balance. `ISSUED` means the source invoice was issued in FIP, not that accounting recognition has been posted or legally certified.
+
+## Accounting recognition
+
+After issuance, a user with `journal_entry:create` can call `POST /api/v1/customer-invoices/{invoice_id}/accounting-entry` and explicitly provide:
+- the open fiscal period;
+- the receivable account;
+- the revenue account;
+- the tax payable account when the invoice tax amount is greater than zero.
+
+FIP creates a **draft** journal entry: debit receivables for the invoice total, credit revenue for the subtotal, and credit tax payable for the tax amount. The three account selections are supplied by the organization; FIP does not guess OHADA account codes or tax treatment. The journal service validates that accounts belong to the tenant, are active, and that the entry date falls within the selected open period. Its deterministic idempotency key prevents duplicate recognition entries for the same invoice. A different authorized user must still post the journal entry through the normal journal-entry posting workflow before it reaches the ledger. The accounting-entry endpoint does not itself post or create ledger postings.
 
 Endpoints are under `/api/v1/customer-invoices`: create, list/filter, read, update a draft, and issue a draft. The invoice lifecycle permissions are granted to owners, admins and accountants; managers and auditors have read access.
 
