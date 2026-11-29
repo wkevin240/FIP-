@@ -1,9 +1,15 @@
-from fastapi import APIRouter, Depends, status
+from datetime import date
+
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import CurrentTenant, require_permission
 from app.db.session import get_db
 from app.schemas.treasury.bank_reconciliation_status import BankTransactionReconciliationStatusResponse
+from app.schemas.treasury.bank_reconciliation_worklist import (
+    BankReconciliationWorklistResponse,
+    ReconciliationWorklistStatus,
+)
 from app.schemas.treasury.bank_reconciliation_ledger_link import (
     BankReconciliationLedgerLinkCreate,
     BankReconciliationLedgerLinkResponse,
@@ -217,4 +223,32 @@ async def read_customer_receipt_reconciliation_ledger_links(
         treasury_bank_account_id,
         transaction_id,
         confirmation_event_id,
+    )
+
+
+
+@router.get(
+    "/accounts/{treasury_bank_account_id}/customer-reconciliation/worklist",
+    response_model=BankReconciliationWorklistResponse,
+)
+async def read_customer_receipt_reconciliation_worklist(
+    treasury_bank_account_id: str,
+    status_filter: ReconciliationWorklistStatus | None = Query(default=None, alias="status"),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=512),
+    tenant: CurrentTenant = Depends(
+        require_permission("treasury_receipt_matching:read")
+    ),
+    service: CustomerReceiptReconciliationService = Depends(get_service),
+) -> BankReconciliationWorklistResponse:
+    return await service.reconciliation_worklist(
+        tenant.organization_id,
+        treasury_bank_account_id,
+        status_filter=status_filter,
+        start_date=start_date,
+        end_date=end_date,
+        limit=limit,
+        cursor=cursor,
     )

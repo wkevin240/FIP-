@@ -322,3 +322,50 @@ Pour un état `REVERSED`, la réponse peut conserver le résumé de la dernière
 Cette lecture n'écrit ni événement d'audit ni donnée métier : elle projette les registres append-only existants et le statut courant de l'écriture. Elle ne crée aucune correspondance, allocation, écriture ou validation automatique. Les incohérences entre un événement de renversement et le statut de l'écriture liée provoquent une réponse 409 plutôt qu'un état synthétique trompeur.
 
 Le contrat PostgreSQL est exercé via l'API FastAPI réelle : le test couvre l'état sans événement, la confirmation sans lien, le lien vers une écriture POSTED, le renversement de l'écriture puis celui du rapprochement. Il vérifie également la chaîne d'audit après les mutations.
+
+
+## File de travail des rapprochements clients / banque
+
+L'endpoint en lecture seule suivant fournit une file paginée des mouvements
+d'un compte bancaire et de leur dernier état de rapprochement :
+
+`GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/customer-reconciliation/worklist`
+
+Permission : `treasury_receipt_matching:read`.
+
+Paramètres :
+- `status` : filtre optionnel sur l'un des états exposés ci-dessous ;
+- `start_date` et `end_date` : bornes inclusives sur la date d'opération ;
+- `limit` : 1 à 100 mouvements (50 par défaut) ;
+- `cursor` : curseur opaque renvoyé par la page précédente.
+
+La pagination est keyset, triée par date d'opération décroissante puis par
+identifiant décroissant. Le curseur est lié au tenant, au compte, au filtre d'état et aux
+bornes de dates utilisés lors de la première requête ; il est rejeté (422) s'il
+est réutilisé avec un autre périmètre. Il ne remplace jamais le contrôle tenant :
+chaque requête vérifie l'appartenance du compte à l'organisation authentifiée.
+
+États de la file :
+- `NOT_APPLICABLE` désigne un débit bancaire (montant négatif) sans
+  événement de rapprochement client : un débit ne constitue pas un encaissement
+  client et ne doit pas apparaître comme `UNMATCHED` dans cette file ;
+- `UNMATCHED`, `PROPOSAL_PENDING`, `REJECTED`,
+  `CONFIRMED_NOT_LINKED`, `LINKED_TO_POSTED_ENTRY`,
+  `LINKED_ENTRY_REVERSED` et `REVERSED` décrivent le cycle des crédits
+  bancaires et les événements persistés ;
+- `INTEGRITY_CONFLICT` signale soit une liaison qui pointe vers une écriture
+  absente ou dans un état incompatible, soit un événement de rapprochement client
+  attaché à un débit bancaire. Dans ce dernier cas, le blocker
+  `CUSTOMER_RECONCILIATION_EVENT_ON_BANK_OUTFLOW` est exposé explicitement.
+
+Chaque page est lue dans une seule instruction SQL : les mouvements, le dernier
+événement, la dernière liaison et le statut de l'écriture sont observés dans le
+même snapshot PostgreSQL. La file ne fait aucune mutation, ne crée aucun audit
+et ne déclenche aucune proposition ou comptabilisation. Elle ne retourne pas
+de total global : les éléments et le curseur décrivent uniquement la page
+courante.
+
+Le contrat est couvert par un test PostgreSQL passant par FastAPI et JWT :
+pagination sans doublon, filtre d'état, bornes de dates, curseur invalide ou
+réutilisé avec d'autres filtres, authentification, compte hors tenant et
+absence d'effet sur le nombre d'événements Audit.
