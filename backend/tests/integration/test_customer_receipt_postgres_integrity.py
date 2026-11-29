@@ -52,6 +52,18 @@ async def insert_fixture(connection: asyncpg.Connection, suffix: str) -> None:
             f"Receipt allocation {label}",
             "not-a-real-password-hash",
         )
+
+    for actor_id in (user_id, issuer_id):
+        await connection.execute(
+            """
+            INSERT INTO organization_memberships (
+                id, user_id, organization_id, role, is_active
+            ) VALUES ($1, $2, $3, 'USER', TRUE)
+            """,
+            f"receipt-membership-{actor_id}",
+            actor_id,
+            organization_id,
+        )
     await connection.execute(
         """
         INSERT INTO customers (
@@ -141,6 +153,7 @@ async def insert_allocation(
     receipt_id: str | None = None,
     invoice_id: str | None = None,
     idempotency_key: str | None = None,
+    allocated_by: str | None = None,
 ) -> None:
     await connection.execute(
         """
@@ -159,7 +172,7 @@ async def insert_allocation(
         amount,
         idempotency_key or f"key-{allocation_id}",
         "a" * 64,
-        f"receipt-user-{suffix}",
+        allocated_by or f"receipt-user-{suffix}",
     )
 
 
@@ -228,6 +241,9 @@ async def test_customer_receipt_tables_constraints_and_triggers_are_deployed():
         assert "trg_customer_receipt_allocation_reversal_guard" in definitions
         assert "trg_customer_receipt_allocation_reversals_immutable" in definitions
         assert "trg_customer_invoices_issued_immutable" in definitions
+        assert "trg_customer_receipts_actor_membership_guard" in definitions
+        assert "trg_customer_receipt_allocations_actor_membership_guard" in definitions
+        assert "trg_customer_receipt_reversal_actor_guard" in definitions
     finally:
         await connection.close()
 
@@ -589,5 +605,139 @@ async def test_database_reversal_releases_balances_and_preserves_append_only_his
                         """
                     )
             assert delete_error.value.sqlstate == "55000"
+    finally:
+        await connection.close()
+
+
+
+async def insert_actor(
+    connection: asyncpg.Connection,
+    *,
+    actor_id: str,
+    organization_id: str,
+    user_active: bool = True,
+    membership_active: bool = True,
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO users (id, email, full_name, hashed_password, is_active, is_superuser)
+        VALUES ($1, $2, $3, $4, $5, FALSE)
+        """,
+        actor_id,
+        f"{actor_id}@example.invalid",
+        actor_id,
+        "not-a-real-password-hash",
+        user_active,
+    )
+    await connection.execute(
+        """
+        INSERT INTO organization_memberships (
+            id, user_id, organization_id, role, is_active
+        ) VALUES ($1, $2, $3, 'USER', $4)
+        """,
+        f"receipt-membership-{actor_id}",
+        actor_id,
+        organization_id,
+        membership_active,
+    )
+
+
+@pytest.mark.asyncio
+async def test_database_requires_active_tenant_actor_for_receipt_lifecycle_writes():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            suffix = "actor-boundary"
+            organization_id = f"receipt-org-{suffix}"
+            await insert_fixture(connection, suffix)
+
+            foreign_organization_id = f"receipt-foreign-org-{suffix}"
+            await connection.execute(
+                "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+                foreign_organization_id,
+                foreign_organization_id,
+            )
+
+            foreign_actor = f"receipt-foreign-actor-{suffix}"
+            inactive_membership_actor = f"receipt-inactive-membership-actor-{suffix}"
+            inactive_user_actor = f"receipt-inactive-user-actor-{suffix}"
+            await insert_actor(
+                connection,
+                actor_id=foreign_actor,
+                organization_id=foreign_organization_id,
+            )
+            await insert_actor(
+                connection,
+                actor_id=inactive_membership_actor,
+                organization_id=organization_id,
+                membership_active=False,
+            )
+            await insert_actor(
+                connection,
+                actor_id=inactive_user_actor,
+                organization_id=organization_id,
+                user_active=False,
+            )
+
+            invalid_actors = (
+                foreign_actor,
+                inactive_membership_actor,
+                inactive_user_actor,
+            )
+
+            for index, actor_id in enumerate(invalid_actors):
+                with pytest.raises(asyncpg.PostgresError) as receipt_error:
+                    async with connection.transaction():
+                        await connection.execute(
+                            """
+                            INSERT INTO customer_receipts (
+                                id, organization_id, customer_id, receipt_number,
+                                receipt_date, currency_code, amount, created_by
+                            ) VALUES (
+                                $1, $2, $3, $4, DATE '2026-11-21', 'XAF', 10.00, $5
+                            )
+                            """,
+                            f"receipt-rejected-actor-{index}-{suffix}",
+                            organization_id,
+                            f"receipt-customer-{suffix}",
+                            f"RCPT-REJECTED-ACTOR-{index}-{suffix}",
+                            actor_id,
+                        )
+                assert receipt_error.value.sqlstate == "23514"
+
+            for index, actor_id in enumerate(invalid_actors):
+                with pytest.raises(asyncpg.PostgresError) as allocation_error:
+                    async with connection.transaction():
+                        await insert_allocation(
+                            connection,
+                            suffix=suffix,
+                            allocation_id=f"receipt-allocation-rejected-actor-{index}-{suffix}",
+                            amount="10.00",
+                            allocated_by=actor_id,
+                        )
+                assert allocation_error.value.sqlstate == "23514"
+
+            valid_allocation_id = f"receipt-allocation-valid-actor-{suffix}"
+            await insert_allocation(
+                connection,
+                suffix=suffix,
+                allocation_id=valid_allocation_id,
+                amount="10.00",
+            )
+
+            for index, actor_id in enumerate(invalid_actors):
+                with pytest.raises(asyncpg.PostgresError) as reversal_error:
+                    async with connection.transaction():
+                        await insert_reversal(
+                            connection,
+                            suffix=suffix,
+                            reversal_id=f"receipt-reversal-rejected-actor-{index}-{suffix}",
+                            allocation_id=valid_allocation_id,
+                            amount="10.00",
+                            reversed_by=actor_id,
+                        )
+                assert reversal_error.value.sqlstate == "23514"
     finally:
         await connection.close()
