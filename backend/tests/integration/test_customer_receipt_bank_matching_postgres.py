@@ -2323,6 +2323,89 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             )
             assert foreign_account.status_code == 404
 
+            summary_path = (
+                "/api/v1/treasury/bank-statements/accounts/"
+                f"{context['bank_account_id']}/customer-reconciliation/summary"
+            )
+            summary_response = await client.get(summary_path, headers=headers)
+            assert summary_response.status_code == 200, summary_response.text
+            summary = summary_response.json()
+            assert summary["currency_code"] == "XAF"
+            assert summary["transaction_count"] == 4
+            assert summary["inflow_count"] == 3
+            assert summary["outflow_count"] == 1
+            assert Decimal(summary["inflow_amount"]) == Decimal("250.00")
+            assert Decimal(summary["outflow_amount"]) == Decimal("25.00")
+            assert Decimal(summary["net_movement"]) == Decimal("225.00")
+            status_totals = {
+                item["status"]: item for item in summary["status_totals"]
+            }
+            assert status_totals["PROPOSAL_PENDING"]["transaction_count"] == 1
+            assert Decimal(
+                status_totals["PROPOSAL_PENDING"]["signed_amount"]
+            ) == Decimal("125.00")
+            assert status_totals["UNMATCHED"]["transaction_count"] == 2
+            assert Decimal(status_totals["UNMATCHED"]["signed_amount"]) == Decimal(
+                "125.00"
+            )
+            assert status_totals["NOT_APPLICABLE"]["transaction_count"] == 1
+            assert Decimal(
+                status_totals["NOT_APPLICABLE"]["signed_amount"]
+            ) == Decimal("-25.00")
+
+            filtered_summary_response = await client.get(
+                summary_path,
+                params={"start_date": "2026-11-27", "end_date": "2026-11-28"},
+                headers=headers,
+            )
+            assert filtered_summary_response.status_code == 200
+            filtered_summary = filtered_summary_response.json()
+            assert filtered_summary["transaction_count"] == 2
+            assert filtered_summary["inflow_count"] == 2
+            assert filtered_summary["outflow_count"] == 0
+            assert Decimal(filtered_summary["inflow_amount"]) == Decimal("200.00")
+            assert Decimal(filtered_summary["outflow_amount"]) == Decimal("0.00")
+            assert Decimal(filtered_summary["net_movement"]) == Decimal("200.00")
+
+            empty_summary_response = await client.get(
+                summary_path,
+                params={"start_date": "2026-11-29"},
+                headers=headers,
+            )
+            assert empty_summary_response.status_code == 200
+            empty_summary = empty_summary_response.json()
+            assert empty_summary["transaction_count"] == 0
+            assert empty_summary["inflow_count"] == 0
+            assert empty_summary["outflow_count"] == 0
+            assert Decimal(empty_summary["inflow_amount"]) == Decimal("0.00")
+            assert Decimal(empty_summary["outflow_amount"]) == Decimal("0.00")
+            assert Decimal(empty_summary["net_movement"]) == Decimal("0.00")
+            assert all(
+                item["transaction_count"] == 0
+                and Decimal(item["signed_amount"]) == Decimal("0.00")
+                for item in empty_summary["status_totals"]
+            )
+
+            invalid_summary_range = await client.get(
+                summary_path,
+                params={"start_date": "2026-11-29", "end_date": "2026-11-28"},
+                headers=headers,
+            )
+            assert invalid_summary_range.status_code == 422
+
+            unauthenticated_summary = await client.get(summary_path)
+            assert unauthenticated_summary.status_code == 401
+
+            foreign_summary_path = (
+                "/api/v1/treasury/bank-statements/accounts/"
+                f"{foreign_context['bank_account_id']}/customer-reconciliation/summary"
+            )
+            foreign_summary = await client.get(
+                foreign_summary_path,
+                headers=headers,
+            )
+            assert foreign_summary.status_code == 404
+
         audit_count_after = await session.scalar(
             text(
                 "SELECT COUNT(*) FROM audit_logs WHERE organization_id = :organization_id"
