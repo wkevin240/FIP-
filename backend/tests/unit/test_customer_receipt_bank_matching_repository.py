@@ -100,8 +100,10 @@ async def create_context(session: AsyncSession, suffix: str):
 
 
 @pytest.mark.asyncio
-async def test_repository_uses_tenant_currency_amount_date_and_exact_reference(db_session: AsyncSession):
-    organization, actor, customer, bank_account, statement_import, transaction = await create_context(
+async def test_repository_uses_tenant_currency_amount_date_and_exact_reference(
+    db_session: AsyncSession,
+):
+    organization, actor, customer, bank_account, _, transaction = await create_context(
         db_session, "primary"
     )
     exact_receipt = CustomerReceipt(
@@ -206,7 +208,7 @@ async def test_competing_bank_transaction_prevents_unique_candidate_status(db_se
 
 @pytest.mark.asyncio
 async def test_bank_account_lookup_does_not_cross_tenant_boundary(db_session: AsyncSession):
-    organization, _, _, bank_account, _, transaction = await create_context(db_session, "tenant")
+    _, _, _, bank_account, _, transaction = await create_context(db_session, "tenant")
     other_organization = Organization(name="Unrelated matching organization", is_active=True)
     db_session.add(other_organization)
     await db_session.flush()
