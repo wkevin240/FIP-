@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict
 
 
 ReconciliationWorklistStatus = Literal[
+    "NOT_APPLICABLE",
     "UNMATCHED",
     "PROPOSAL_PENDING",
     "REJECTED",
