@@ -96,3 +96,30 @@ claim bank settlement, or automatically match a payment to an imported bank
 debit. Those steps require a separately reviewed accounting-posting and
 Treasury provenance workflow. No tax rate, tax treatment, OHADA account mapping
 or exchange rate is inferred here.
+
+
+### Supplier payment worklist
+
+`GET /api/v1/supplier-payments/` provides a tenant-scoped, read-only payment
+register. It supports `supplier_id`, `status`, `payment_method`, inclusive
+`start_date` / `end_date` filters, a page size from 1 to 100, and an opaque
+`cursor`.
+
+The worklist is ordered by `payment_date DESC, id DESC` and uses keyset
+pagination. A cursor is bound to the organization and the complete filter
+set; reusing it with another tenant or different filters is rejected. The
+response contains the supplier code/name and the same effective allocation
+semantics as the single-payment read model:
+
+- `UNAPPLIED`: no allocations;
+- `PARTIALLY_ALLOCATED`: allocations are positive but below the payment amount;
+- `FULLY_ALLOCATED`: allocations equal the recorded payment amount;
+- `REVERSED`: a reversal exists; effective allocated/unapplied amounts and
+  allocation count are reported as zero while the reversal timestamp remains
+  visible.
+
+The list is derived in one SQL statement, including supplier identity,
+allocation aggregates and reversal state. It does not create audit events,
+change allocations, or imply that a bank transfer settled. It is an operational
+register for the payment records already captured, not a bank reconciliation
+result.
