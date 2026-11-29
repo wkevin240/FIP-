@@ -153,6 +153,25 @@ class SupplierPaymentService:
         supplier = await self.supplier_repository.get_for_update(organization_id, data.supplier_id)
         if supplier is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier not found")
+
+        # Serialize same-supplier retries on the supplier row, then re-check
+        # the idempotency key under that lock. Without this second read, two
+        # concurrent identical requests could turn the retry into a duplicate
+        # payment-reference conflict instead of returning the first payment.
+        existing = await self.session.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.idempotency_key == key,
+            )
+        )
+        if existing is not None:
+            if not self._same_payment(existing, data):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency-Key was already used with a different payment",
+                )
+            return await self._payment_response(organization_id, existing.id)
+
         if not supplier.is_active:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier is inactive")
         duplicate_reference = await self.session.scalar(
