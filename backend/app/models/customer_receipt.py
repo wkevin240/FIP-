@@ -41,6 +41,13 @@ class CustomerReceipt(Base):
         ),
         CheckConstraint("amount > 0", name="ck_customer_receipts_amount_positive"),
         Index("ix_customer_receipts_org_customer_date", "organization_id", "customer_id", "receipt_date"),
+        Index(
+            "ix_customer_receipts_org_currency_date_amount",
+            "organization_id",
+            "currency_code",
+            "receipt_date",
+            "amount",
+        ),
     )
 
     organization_id = Column(String, ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False)
