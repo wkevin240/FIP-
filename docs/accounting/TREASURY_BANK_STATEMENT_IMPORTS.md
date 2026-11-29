@@ -47,6 +47,10 @@ Le CSV doit utiliser exactement cet en-tête, dans cet ordre :
 
 Les colonnes supplémentaires, colonnes manquantes, lignes mal formées, identifiants répétés dans le fichier, montants non finis ou montants qui exigeraient un arrondi provoquent un rejet 422 sans import partiel. CSV_V1 ne transporte pas de solde d'ouverture, de solde de clôture ni de solde après mouvement : FIP ne vérifie donc pas encore la continuité arithmétique du relevé.
 
+## Restituer le fichier source original
+
+`GET /api/v1/treasury/bank-statements/imports/{import_id}/source` restitue les octets exacts du CSV conservé. L'endpoint exige `bank_statement:read`, vérifie à nouveau le SHA-256 avant l'envoi, utilise `Content-Disposition` en pièce jointe et des en-têtes `no-store` / `nosniff`. Chaque accès autorisé réussi ajoute `BANK_STATEMENT_SOURCE_ACCESSED` à la chaîne Audit. Les anciens lots dont `source_available` vaut `false` répondent 404 : aucun fichier n'est reconstruit à partir des lignes normalisées.
+
 ## Idempotence et doublons
 
 Le SHA-256 du fichier brut et le compte bancaire déterminent la requête idempotente. La répétition de la même clé avec le même compte et le même contenu retourne le lot initial. La réutilisation de la clé avec un autre compte ou un autre contenu est rejetée 409.
@@ -68,6 +72,7 @@ Les verrous transactionnels PostgreSQL sérialisent les imports concurrents par 
 
 - GET /api/v1/treasury/bank-accounts/
 - GET /api/v1/treasury/bank-statements/imports/{import_id}
+- GET /api/v1/treasury/bank-statements/imports/{import_id}/source (restitution du fichier original, si disponible)
 - GET /api/v1/treasury/bank-statements/accounts/{treasury_bank_account_id}/transactions
 
 Les rôles Manager et Auditor disposent uniquement des permissions de lecture. Les rôles Accountant, Admin et Owner peuvent enregistrer un profil bancaire et importer un relevé.
