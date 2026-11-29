@@ -2153,3 +2153,153 @@ async def test_postgres_ledger_link_status_api_tracks_reconciliation_lifecycle()
             context["organization_id"]
         )
         assert audit_valid is True
+
+
+
+@pytest.mark.asyncio
+async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_and_keyset_paginated():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        older_transaction_id = await add_bank_movement(
+            session,
+            context,
+            suffix=f"{suffix}-older",
+            reference=None,
+            amount=Decimal("75.00"),
+            transaction_date=date(2026, 11, 27),
+        )
+        oldest_transaction_id = await add_bank_movement(
+            session,
+            context,
+            suffix=f"{suffix}-oldest",
+            reference=None,
+            amount=Decimal("50.00"),
+            transaction_date=date(2026, 11, 26),
+        )
+        receipt_id = await add_receipt(
+            session,
+            context,
+            suffix=f"{suffix}-worklist",
+            receipt_number=f"RCPT-WORKLIST-{suffix[:8].upper()}",
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+        proposal = await CustomerReceiptReconciliationService(session).propose(
+            context["organization_id"],
+            context["actor_id"],
+            context["bank_account_id"],
+            transaction_id,
+            receipt_id,
+            f"worklist-proposal-{suffix}",
+        )
+        assert proposal["event_type"] == "PROPOSED"
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+        audit_count_before = await session.scalar(
+            text(
+                "SELECT COUNT(*) FROM audit_logs WHERE organization_id = :organization_id"
+            ),
+            {"organization_id": context["organization_id"]},
+        )
+        token = create_access_token(
+            context["actor_id"],
+            context["organization_id"],
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        path = (
+            "/api/v1/treasury/bank-statements/accounts/"
+            f"{context['bank_account_id']}/customer-reconciliation/worklist"
+        )
+
+        async with authenticated_api_client(session) as client:
+            first_page = await client.get(path, params={"limit": 2}, headers=headers)
+            assert first_page.status_code == 200, first_page.text
+            first_body = first_page.json()
+            assert first_body["item_count"] == 2
+            assert [
+                item["bank_transaction_id"] for item in first_body["items"]
+            ] == [transaction_id, older_transaction_id]
+            assert first_body["items"][0]["status"] == "PROPOSAL_PENDING"
+            assert first_body["items"][0]["latest_event_id"] == proposal["id"]
+            assert first_body["next_cursor"]
+
+            second_page = await client.get(
+                path,
+                params={"limit": 2, "cursor": first_body["next_cursor"]},
+                headers=headers,
+            )
+            assert second_page.status_code == 200, second_page.text
+            second_body = second_page.json()
+            assert [
+                item["bank_transaction_id"] for item in second_body["items"]
+            ] == [oldest_transaction_id]
+            assert second_body["next_cursor"] is None
+
+            pending_only = await client.get(
+                path,
+                params={"status": "PROPOSAL_PENDING"},
+                headers=headers,
+            )
+            assert pending_only.status_code == 200, pending_only.text
+            assert [
+                item["bank_transaction_id"]
+                for item in pending_only.json()["items"]
+            ] == [transaction_id]
+
+            date_window = await client.get(
+                path,
+                params={
+                    "start_date": "2026-11-27",
+                    "end_date": "2026-11-28",
+                },
+                headers=headers,
+            )
+            assert date_window.status_code == 200, date_window.text
+            assert [
+                item["bank_transaction_id"]
+                for item in date_window.json()["items"]
+            ] == [transaction_id, older_transaction_id]
+
+            invalid_cursor = await client.get(
+                path,
+                params={"cursor": "not-a-valid-cursor"},
+                headers=headers,
+            )
+            assert invalid_cursor.status_code == 422
+
+            incompatible_cursor = await client.get(
+                path,
+                params={
+                    "status": "PROPOSAL_PENDING",
+                    "cursor": first_body["next_cursor"],
+                },
+                headers=headers,
+            )
+            assert incompatible_cursor.status_code == 422
+
+            invalid_status = await client.get(
+                path,
+                params={"status": "UNKNOWN"},
+                headers=headers,
+            )
+            assert invalid_status.status_code == 422
+
+            unauthenticated = await client.get(path)
+            assert unauthenticated.status_code == 401
+
+            foreign_account = await client.get(
+                path.replace(context["bank_account_id"], "another-tenant-account"),
+                headers=headers,
+            )
+            assert foreign_account.status_code == 404
+
+        audit_count_after = await session.scalar(
+            text(
+                "SELECT COUNT(*) FROM audit_logs WHERE organization_id = :organization_id"
+            ),
+            {"organization_id": context["organization_id"]},
+        )
+        assert audit_count_after == audit_count_before
