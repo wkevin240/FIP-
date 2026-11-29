@@ -1,3 +1,6 @@
+from datetime import date
+from decimal import Decimal
+
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,8 +59,8 @@ class CustomerReceiptBankMatchingRepository:
         organization_id: str,
         *,
         currency_code: str,
-        transaction_date,
-        amount,
+        transaction_date: date,
+        amount: Decimal,
         reference_values: set[str],
         limit: int,
     ) -> list[CustomerReceipt]:
@@ -92,8 +95,8 @@ class CustomerReceiptBankMatchingRepository:
         treasury_bank_account_id: str,
         *,
         transaction_id: str,
-        transaction_date,
-        amount,
+        transaction_date: date,
+        amount: Decimal,
     ) -> int:
         value = await self.session.scalar(
             select(func.count(BankTransaction.id)).where(
