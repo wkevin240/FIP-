@@ -2181,6 +2181,14 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             amount=Decimal("50.00"),
             transaction_date=date(2026, 11, 26),
         )
+        outflow_transaction_id = await add_bank_movement(
+            session,
+            context,
+            suffix=f"{suffix}-outflow",
+            reference=None,
+            amount=Decimal("-25.00"),
+            transaction_date=date(2026, 11, 25),
+        )
         receipt_id = await add_receipt(
             session,
             context,
@@ -2237,9 +2245,21 @@ async def test_postgres_customer_reconciliation_worklist_api_is_tenant_scoped_an
             second_body = second_page.json()
             assert [
                 item["bank_transaction_id"] for item in second_body["items"]
-            ] == [oldest_transaction_id]
+            ] == [oldest_transaction_id, outflow_transaction_id]
             assert second_body["items"][0]["status"] == "UNMATCHED"
+            assert second_body["items"][1]["status"] == "NOT_APPLICABLE"
             assert second_body["next_cursor"] is None
+
+            not_applicable_only = await client.get(
+                path,
+                params={"status": "NOT_APPLICABLE"},
+                headers=headers,
+            )
+            assert not_applicable_only.status_code == 200, not_applicable_only.text
+            assert [
+                item["bank_transaction_id"]
+                for item in not_applicable_only.json()["items"]
+            ] == [outflow_transaction_id]
 
             pending_only = await client.get(
                 path,
