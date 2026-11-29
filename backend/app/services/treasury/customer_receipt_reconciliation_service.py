@@ -824,7 +824,7 @@ class CustomerReceiptReconciliationService:
                 if isinstance(journal_status, JournalEntryStatus)
                 else (str(journal_status) if journal_status is not None else None)
             )
-            if status_value == "INTEGRITY_CONFLICT" and Decimal(transaction.amount) <= 0:
+            if status_value == "INTEGRITY_CONFLICT" and transaction.amount <= 0:
                 blockers = ["CUSTOMER_RECONCILIATION_EVENT_ON_BANK_OUTFLOW"]
             elif status_value == "INTEGRITY_CONFLICT":
                 blockers = ["LEDGER_LINK_AND_RECONCILIATION_STATE_INCONSISTENT"]
