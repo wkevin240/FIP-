@@ -340,9 +340,9 @@ Paramètres :
 - `cursor` : curseur opaque renvoyé par la page précédente.
 
 La pagination est keyset, triée par date d'opération décroissante puis par
-identifiant décroissant. Le curseur est lié au compte, au filtre d'état et aux
+identifiant décroissant. Le curseur est lié au tenant, au compte, au filtre d'état et aux
 bornes de dates utilisés lors de la première requête ; il est rejeté (422) s'il
-est réutilisé avec d'autres filtres. Il ne remplace jamais le contrôle tenant :
+est réutilisé avec un autre périmètre. Il ne remplace jamais le contrôle tenant :
 chaque requête vérifie l'appartenance du compte à l'organisation authentifiée.
 
 États de la file :
