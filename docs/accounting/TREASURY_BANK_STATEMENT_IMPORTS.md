@@ -346,12 +346,17 @@ est réutilisé avec un autre périmètre. Il ne remplace jamais le contrôle te
 chaque requête vérifie l'appartenance du compte à l'organisation authentifiée.
 
 États de la file :
+- `NOT_APPLICABLE` désigne un débit bancaire (montant négatif) sans
+  événement de rapprochement client : un débit ne constitue pas un encaissement
+  client et ne doit pas apparaître comme `UNMATCHED` dans cette file ;
 - `UNMATCHED`, `PROPOSAL_PENDING`, `REJECTED`,
   `CONFIRMED_NOT_LINKED`, `LINKED_TO_POSTED_ENTRY`,
-  `LINKED_ENTRY_REVERSED` et `REVERSED` reprennent le cycle existant ;
-- `INTEGRITY_CONFLICT` signale qu'une liaison pointe vers une écriture
-  absente ou dans un état incompatible avec l'événement de rapprochement.
-  Le blocage est exposé explicitement au lieu d'être masqué par un état normal.
+  `LINKED_ENTRY_REVERSED` et `REVERSED` décrivent le cycle des crédits
+  bancaires et les événements persistés ;
+- `INTEGRITY_CONFLICT` signale soit une liaison qui pointe vers une écriture
+  absente ou dans un état incompatible, soit un événement de rapprochement client
+  attaché à un débit bancaire. Dans ce dernier cas, le blocker
+  `CUSTOMER_RECONCILIATION_EVENT_ON_BANK_OUTFLOW` est exposé explicitement.
 
 Chaque page est lue dans une seule instruction SQL : les mouvements, le dernier
 événement, la dernière liaison et le statut de l'écriture sont observés dans le
