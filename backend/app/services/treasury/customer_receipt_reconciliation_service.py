@@ -901,23 +901,11 @@ class CustomerReceiptReconciliationService:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> dict:
-        """Return account-wide signed movement and reconciliation totals in one SQL snapshot."""
+        """Return account-wide movement and reconciliation totals from one SQL snapshot."""
         if start_date is not None and end_date is not None and start_date > end_date:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="start_date must not be after end_date",
-            )
-
-        currency_code = await self.session.scalar(
-            select(TreasuryBankAccount.currency_code).where(
-                TreasuryBankAccount.organization_id == organization_id,
-                TreasuryBankAccount.id == treasury_bank_account_id,
-            )
-        )
-        if currency_code is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Treasury bank account not found",
             )
 
         (
@@ -927,8 +915,23 @@ class CustomerReceiptReconciliationService:
             latest_link_id,
             reconciliation_status,
         ) = self._reconciliation_status_components(organization_id)
+
+        transaction_conditions = [
+            BankTransaction.organization_id == organization_id,
+            BankTransaction.treasury_bank_account_id == treasury_bank_account_id,
+        ]
+        if start_date is not None:
+            transaction_conditions.append(
+                BankTransaction.transaction_date >= start_date
+            )
+        if end_date is not None:
+            transaction_conditions.append(
+                BankTransaction.transaction_date <= end_date
+            )
+
         statement = (
             select(
+                TreasuryBankAccount.currency_code.label("currency_code"),
                 reconciliation_status.label("status"),
                 func.count(BankTransaction.id).label("transaction_count"),
                 func.coalesce(
@@ -960,14 +963,8 @@ class CustomerReceiptReconciliationService:
                     Decimal("0.00"),
                 ).label("outflow_amount"),
             )
-            .select_from(BankTransaction)
-            .join(
-                TreasuryBankAccount,
-                and_(
-                    TreasuryBankAccount.organization_id == BankTransaction.organization_id,
-                    TreasuryBankAccount.id == BankTransaction.treasury_bank_account_id,
-                ),
-            )
+            .select_from(TreasuryBankAccount)
+            .outerjoin(BankTransaction, and_(*transaction_conditions))
             .outerjoin(latest_event, latest_event.id == latest_event_id)
             .outerjoin(latest_link, latest_link.id == latest_link_id)
             .outerjoin(
@@ -978,18 +975,18 @@ class CustomerReceiptReconciliationService:
                 ),
             )
             .where(
-                BankTransaction.organization_id == organization_id,
-                BankTransaction.treasury_bank_account_id == treasury_bank_account_id,
+                TreasuryBankAccount.organization_id == organization_id,
+                TreasuryBankAccount.id == treasury_bank_account_id,
             )
+            .group_by(TreasuryBankAccount.currency_code, reconciliation_status)
         )
-        if start_date is not None:
-            statement = statement.where(BankTransaction.transaction_date >= start_date)
-        if end_date is not None:
-            statement = statement.where(BankTransaction.transaction_date <= end_date)
+        rows = (await self.session.execute(statement)).all()
+        if not rows:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Treasury bank account not found",
+            )
 
-        rows = (
-            await self.session.execute(statement.group_by(reconciliation_status))
-        ).all()
         statuses = (
             "NOT_APPLICABLE",
             "UNMATCHED",
@@ -1032,7 +1029,7 @@ class CustomerReceiptReconciliationService:
         return {
             "organization_id": organization_id,
             "treasury_bank_account_id": treasury_bank_account_id,
-            "currency_code": currency_code,
+            "currency_code": rows[0].currency_code,
             "start_date": start_date,
             "end_date": end_date,
             "transaction_count": transaction_count,
