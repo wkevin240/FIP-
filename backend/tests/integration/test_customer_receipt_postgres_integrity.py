@@ -49,7 +49,7 @@ async def insert_fixture(connection: asyncpg.Connection, suffix: str) -> None:
         """,
         customer_id,
         organization_id,
-        f"C-{suffix}",
+        f"C-{suffix.upper()}",
         "Receipt allocation customer",
         user_id,
     )
