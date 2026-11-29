@@ -224,7 +224,7 @@ jobs:
           POSTGRES_USER: fip_user
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
-        run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py
+        run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py -k "not ledger_link"
       - name: Verify reconciliation-to-ledger provenance PostgreSQL contract
         env:
           POSTGRES_SERVER: localhost
@@ -232,7 +232,7 @@ jobs:
           POSTGRES_USER: fip_user
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
-        run: pytest -q backend/tests/integration/test_customer_receipt_ledger_link_postgres.py
+        run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py -k ledger_link
       - name: Verify latest migration downgrade and re-upgrade
         env:
           POSTGRES_SERVER: localhost

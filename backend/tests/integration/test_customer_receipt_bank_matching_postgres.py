@@ -971,7 +971,7 @@ async def create_journal_entry_for_bank_receipt(
         {
             "id": counterpart_account_id,
             "organization_id": context["organization_id"],
-            "code": f"R{suffix[:10].upper()}",
+            "code": f"R{hashlib.sha256(suffix.encode('utf-8')).hexdigest()[:12].upper()}",
         },
     )
 
