@@ -243,7 +243,7 @@ async def test_customer_receipt_tables_constraints_and_triggers_are_deployed():
         assert "trg_customer_invoices_issued_immutable" in definitions
         assert "trg_customer_receipts_actor_membership_guard" in definitions
         assert "trg_customer_receipt_allocations_actor_membership_guard" in definitions
-        assert "trg_customer_receipt_allocation_reversals_actor_membership_guard" in definitions
+        assert "trg_customer_receipt_reversal_actor_guard" in definitions
     finally:
         await connection.close()
 

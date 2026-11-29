@@ -85,7 +85,7 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        CREATE TRIGGER trg_customer_receipt_allocation_reversals_actor_membership_guard
+        CREATE TRIGGER trg_customer_receipt_reversal_actor_guard
         BEFORE INSERT ON customer_receipt_allocation_reversals
         FOR EACH ROW
         EXECUTE FUNCTION fip_enforce_customer_receipt_actor_membership('reversed_by');
@@ -95,7 +95,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute(
-        "DROP TRIGGER IF EXISTS trg_customer_receipt_allocation_reversals_actor_membership_guard "
+        "DROP TRIGGER IF EXISTS trg_customer_receipt_reversal_actor_guard "
         "ON customer_receipt_allocation_reversals"
     )
     op.execute(
