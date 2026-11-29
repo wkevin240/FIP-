@@ -5,6 +5,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     String,
     UniqueConstraint,
 )
@@ -46,6 +47,10 @@ class BankStatementImport(Base):
             "content_hash ~ '^[0-9a-f]{64}$'",
             name="ck_bank_statement_imports_content_hash_sha256",
         ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "source_content IS NULL OR octet_length(source_content) <= 5242880",
+            name="ck_bank_statement_imports_source_content_size",
+        ).ddl_if(dialect="postgresql"),
         Index(
             "ix_bank_statement_imports_org_account_created",
             "organization_id",
@@ -68,6 +73,7 @@ class BankStatementImport(Base):
     idempotency_key = Column(String(255), nullable=False)
     content_hash = Column(String(64), nullable=False)
     source_filename = Column(String(255), nullable=False)
+    source_content = Column(LargeBinary, nullable=True)
     format_version = Column(String(32), nullable=False, default="CSV_V1")
     row_count = Column(Integer, nullable=False)
     imported_count = Column(Integer, nullable=False)
