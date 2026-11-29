@@ -266,3 +266,32 @@ temporairement un tenant isolé et valide ses fixtures. Un nettoyage ciblé
 supprime ensuite toutes les lignes de ce tenant et ses utilisateurs. Le
 nettoyage est limité au test PostgreSQL CI ; il ne fait pas partie du code
 applicatif et n'est jamais exécuté sur une base métier.
+
+## Course concurrent : création d'un lien comptable contre renversement du rapprochement
+
+Un test PostgreSQL multi-connexion démarre simultanément deux commandes sur le
+même mouvement bancaire : la création d'un lien vers une écriture déjà postée
+et le renversement de la confirmation de rapprochement.
+
+Les deux commandes utilisent des sessions SQLAlchemy et des PID PostgreSQL
+distincts. Elles doivent toutes deux être prêtes avant le déclenchement de la
+barrière de départ.
+
+Le contrat attendu est exclusif :
+
+- si la création du lien obtient le verrou du mouvement en premier, elle est
+  validée ; le renversement attend, constate le lien vers une écriture encore
+  POSTED et répond HTTP 409 ;
+- si le renversement obtient le verrou en premier, il est validé ; la création
+  du lien attend, constate que la confirmation n'est plus l'événement actif
+  et répond HTTP 409.
+
+Dans les deux ordres possibles, exactement une commande réussit. Le registre
+ne peut donc pas contenir simultanément un lien actif créé après un
+renversement, ni un renversement validé malgré un lien actif. Le test vérifie
+également l'unicité de l'événement d'audit correspondant et l'intégrité de la
+chaîne Audit après la course.
+
+Le tenant de test est temporairement validé pour être visible par les deux
+connexions, puis supprimé par le nettoyage dédié du test PostgreSQL CI. Aucun
+enregistrement métier n'est conservé.
