@@ -892,6 +892,7 @@ class CustomerReceiptReconciliationService:
             "next_cursor": next_cursor,
             "items": items,
         }
+
     async def reconciliation_summary(
         self,
         organization_id: str,
@@ -919,9 +920,13 @@ class CustomerReceiptReconciliationService:
                 detail="Treasury bank account not found",
             )
 
-        latest_event, latest_link, latest_event_id, latest_link_id, reconciliation_status = (
-            self._reconciliation_status_components(organization_id)
-        )
+        (
+            latest_event,
+            latest_link,
+            latest_event_id,
+            latest_link_id,
+            reconciliation_status,
+        ) = self._reconciliation_status_components(organization_id)
         statement = (
             select(
                 reconciliation_status.label("status"),
