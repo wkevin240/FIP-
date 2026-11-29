@@ -19,6 +19,8 @@ class PermissionService:
             "customer:create", "customer:read", "customer:update",
             "customer_invoice:create", "customer_invoice:read", "customer_invoice:update", "customer_invoice:issue",
             "customer_receipt:create", "customer_receipt:read", "customer_receipt:allocate", "customer_receipt:reverse_allocation",
+            "treasury_bank_account:create", "treasury_bank_account:read",
+            "bank_statement:import", "bank_statement:read",
         }),
         MembershipRole.MANAGER.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
@@ -27,6 +29,8 @@ class PermissionService:
             "customer:read",
             "customer_invoice:read",
             "customer_receipt:read",
+            "treasury_bank_account:read",
+            "bank_statement:read",
         }),
         MembershipRole.USER.value: frozenset(),
         MembershipRole.AUDITOR.value: frozenset({
@@ -36,6 +40,8 @@ class PermissionService:
             "customer:read",
             "customer_invoice:read",
             "customer_receipt:read",
+            "treasury_bank_account:read",
+            "bank_statement:read",
         }),
     }
 

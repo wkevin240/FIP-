@@ -1,0 +1,497 @@
+import os
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import asyncpg
+import pytest
+
+
+async def connect_postgres() -> asyncpg.Connection | None:
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        return None
+    return await asyncpg.connect(
+        host=server,
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        user=os.getenv("POSTGRES_USER", "fip_user"),
+        password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+
+
+@asynccontextmanager
+async def rollback_transaction(connection: asyncpg.Connection):
+    transaction = connection.transaction()
+    await transaction.start()
+    try:
+        yield
+    finally:
+        await transaction.rollback()
+
+
+async def create_bank_profile(
+    connection: asyncpg.Connection,
+    *,
+    organization_id: str | None = None,
+    actor_id: str | None = None,
+) -> tuple[str, str, str, str]:
+    suffix = uuid4().hex
+    organization_id = organization_id or f"bank-org-{suffix}"
+    actor_id = actor_id or f"bank-user-{suffix}"
+    ledger_account_id = f"bank-ledger-{suffix}"
+    bank_account_id = f"bank-profile-{suffix}"
+
+    if await connection.fetchval("SELECT 1 FROM organizations WHERE id = $1", organization_id) is None:
+        await connection.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id,
+            organization_id,
+        )
+    if await connection.fetchval("SELECT 1 FROM users WHERE id = $1", actor_id) is None:
+        await connection.execute(
+            """
+            INSERT INTO users (id, email, full_name, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'Bank import integration actor', 'not-a-real-password-hash', TRUE, FALSE)
+            """,
+            actor_id,
+            f"{actor_id}@example.invalid",
+        )
+    if await connection.fetchval(
+        "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+        organization_id,
+        actor_id,
+    ) is None:
+        await connection.execute(
+            """
+            INSERT INTO organization_memberships (id, user_id, organization_id, role, is_active)
+            VALUES ($1, $2, $3, 'ACCOUNTANT', TRUE)
+            """,
+            f"bank-membership-{suffix}",
+            actor_id,
+            organization_id,
+        )
+
+    await connection.execute(
+        """
+        INSERT INTO accounts (
+            id, organization_id, code, name, is_active, account_type, level, path
+        ) VALUES ($1, $2, $3, 'Bank ledger account', TRUE, 'ASSET', 1, '/BANK/')
+        """,
+        ledger_account_id,
+        organization_id,
+        f"B{suffix[:10].upper()}",
+    )
+    await connection.execute(
+        """
+        INSERT INTO treasury_bank_accounts (
+            id, organization_id, ledger_account_id, bank_name, account_name,
+            currency_code, is_active, created_by
+        ) VALUES ($1, $2, $3, 'Integration bank', 'Operating account', 'XAF', TRUE, $4)
+        """,
+        bank_account_id,
+        organization_id,
+        ledger_account_id,
+        actor_id,
+    )
+    return organization_id, actor_id, bank_account_id, ledger_account_id
+
+
+async def insert_import(
+    connection: asyncpg.Connection,
+    *,
+    organization_id: str,
+    actor_id: str,
+    bank_account_id: str,
+    import_id: str,
+    idempotency_key: str,
+    row_count: int = 1,
+    imported_count: int = 1,
+    duplicate_count: int = 0,
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO bank_statement_imports (
+            id, organization_id, treasury_bank_account_id, imported_by_user_id,
+            idempotency_key, content_hash, source_filename, format_version,
+            row_count, imported_count, duplicate_count, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'statement.csv', 'CSV_V1', $7, $8, $9, 'COMPLETED')
+        """,
+        import_id,
+        organization_id,
+        bank_account_id,
+        actor_id,
+        idempotency_key,
+        "a" * 64,
+        row_count,
+        imported_count,
+        duplicate_count,
+    )
+
+
+async def insert_transaction(
+    connection: asyncpg.Connection,
+    *,
+    organization_id: str,
+    bank_account_id: str,
+    import_id: str,
+    transaction_id: str,
+    external_id: str,
+    row_hash: str,
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO bank_transactions (
+            id, organization_id, treasury_bank_account_id, source_import_id,
+            transaction_date, value_date, amount, description, reference,
+            external_id, row_hash
+        ) VALUES ($1, $2, $3, $4, DATE '2026-11-28', NULL, 125.00,
+                  'Statement movement', NULL, $5, $6)
+        """,
+        transaction_id,
+        organization_id,
+        bank_account_id,
+        import_id,
+        external_id,
+        row_hash,
+    )
+
+
+async def insert_line(
+    connection: asyncpg.Connection,
+    *,
+    organization_id: str,
+    import_id: str,
+    line_id: str,
+    transaction_id: str,
+    external_id: str,
+    row_hash: str,
+    line_number: int = 2,
+    status: str = "IMPORTED",
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO bank_statement_import_lines (
+            id, organization_id, statement_import_id, line_number,
+            external_id, bank_transaction_id, row_hash, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        """,
+        line_id,
+        organization_id,
+        import_id,
+        line_number,
+        external_id,
+        transaction_id,
+        row_hash,
+        status,
+    )
+
+
+@pytest.mark.asyncio
+async def test_bank_statement_schema_constraints_and_triggers_are_deployed():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            table_names = (
+                "treasury_bank_accounts",
+                "bank_statement_imports",
+                "bank_transactions",
+                "bank_statement_import_lines",
+            )
+            for table_name in table_names:
+                assert await connection.fetchval(
+                    "SELECT to_regclass($1)",
+                    f"public.{table_name}",
+                ) == table_name
+
+            rows = await connection.fetch(
+                """
+                SELECT conname, contype::text AS contype, convalidated
+                FROM pg_constraint
+                WHERE conrelid IN (
+                    'public.accounts'::regclass,
+                    'public.treasury_bank_accounts'::regclass,
+                    'public.bank_statement_imports'::regclass,
+                    'public.bank_transactions'::regclass,
+                    'public.bank_statement_import_lines'::regclass
+                )
+                """
+            )
+            constraints = {row["conname"]: row for row in rows}
+            required = {
+                "uq_accounts_organization_id_id": "u",
+                "uq_treasury_bank_accounts_org_id": "u",
+                "uq_treasury_bank_accounts_org_ledger": "u",
+                "fk_treasury_bank_accounts_org_ledger": "f",
+                "uq_bank_statement_imports_org_idempotency": "u",
+                "fk_bank_statement_imports_org_account": "f",
+                "uq_bank_transactions_org_account_external": "u",
+                "fk_bank_transactions_org_source_import": "f",
+                "fk_bank_transactions_org_bank_account": "f",
+                "uq_bank_statement_import_lines_org_number": "u",
+                "fk_bank_statement_import_lines_org_import": "f",
+                "fk_bank_statement_import_lines_org_transaction": "f",
+                "ck_bank_statement_imports_count_reconciliation": "c",
+            }
+            for name, kind in required.items():
+                assert name in constraints, f"missing constraint: {name}"
+                assert constraints[name]["contype"] == kind
+                assert constraints[name]["convalidated"] is True
+
+            trigger_rows = await connection.fetch(
+                """
+                SELECT tgname
+                FROM pg_trigger
+                WHERE NOT tgisinternal
+                  AND tgrelid IN (
+                    'public.treasury_bank_accounts'::regclass,
+                    'public.bank_statement_imports'::regclass,
+                    'public.bank_transactions'::regclass,
+                    'public.bank_statement_import_lines'::regclass
+                  )
+                """
+            )
+            trigger_names = {row["tgname"] for row in trigger_rows}
+            assert {
+                "trg_treasury_bank_account_actor",
+                "trg_treasury_bank_account_ledger",
+                "trg_treasury_bank_account_config",
+                "trg_bank_statement_import_actor",
+                "trg_bank_statement_import_source",
+                "trg_bank_transaction_source",
+                "trg_bank_statement_import_line_guard",
+                "trg_bank_import_counts_batch",
+                "trg_bank_import_counts_line",
+                "trg_bank_transactions_immutable",
+                "trg_bank_imports_immutable",
+                "trg_bank_import_lines_immutable",
+            }.issubset(trigger_names)
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_import_requires_active_tenant_actor_and_bank_profile():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(connection)
+            await connection.execute(
+                """
+                UPDATE organization_memberships
+                   SET is_active = FALSE
+                 WHERE organization_id = $1 AND user_id = $2
+                """,
+                organization_id,
+                actor_id,
+            )
+            with pytest.raises(asyncpg.CheckViolationError):
+                async with connection.transaction():
+                    await insert_import(
+                        connection,
+                        organization_id=organization_id,
+                        actor_id=actor_id,
+                        bank_account_id=bank_account_id,
+                        import_id=f"bank-import-{uuid4().hex}",
+                        idempotency_key=f"bank-key-{uuid4().hex}",
+                    )
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_import_lines_must_match_the_bank_account_and_source_transaction():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, first_account_id, _ = await create_bank_profile(connection)
+            _, _, second_account_id, _ = await create_bank_profile(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+            )
+            first_import_id = f"bank-import-{uuid4().hex}"
+            second_import_id = f"bank-import-{uuid4().hex}"
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=first_account_id,
+                import_id=first_import_id,
+                idempotency_key=f"key-{uuid4().hex}",
+            )
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=second_account_id,
+                import_id=second_import_id,
+                idempotency_key=f"key-{uuid4().hex}",
+            )
+            first_transaction_id = f"bank-tx-{uuid4().hex}"
+            second_transaction_id = f"bank-tx-{uuid4().hex}"
+            first_hash = "b" * 64
+            second_hash = "c" * 64
+            await insert_transaction(
+                connection,
+                organization_id=organization_id,
+                bank_account_id=first_account_id,
+                import_id=first_import_id,
+                transaction_id=first_transaction_id,
+                external_id="EXT-FIRST",
+                row_hash=first_hash,
+            )
+            await insert_transaction(
+                connection,
+                organization_id=organization_id,
+                bank_account_id=second_account_id,
+                import_id=second_import_id,
+                transaction_id=second_transaction_id,
+                external_id="EXT-SECOND",
+                row_hash=second_hash,
+            )
+            await insert_line(
+                connection,
+                organization_id=organization_id,
+                import_id=first_import_id,
+                line_id=f"bank-line-{uuid4().hex}",
+                transaction_id=first_transaction_id,
+                external_id="EXT-FIRST",
+                row_hash=first_hash,
+            )
+            await insert_line(
+                connection,
+                organization_id=organization_id,
+                import_id=second_import_id,
+                line_id=f"bank-line-{uuid4().hex}",
+                transaction_id=second_transaction_id,
+                external_id="EXT-SECOND",
+                row_hash=second_hash,
+            )
+
+            with pytest.raises(asyncpg.CheckViolationError):
+                async with connection.transaction():
+                    await insert_line(
+                        connection,
+                        organization_id=organization_id,
+                        import_id=first_import_id,
+                        line_id=f"bank-line-{uuid4().hex}",
+                        transaction_id=second_transaction_id,
+                        external_id="EXT-SECOND",
+                        row_hash=second_hash,
+                        line_number=3,
+                        status="DUPLICATE",
+                    )
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_bank_statement_source_records_are_append_only_and_counts_are_verified():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(connection)
+            import_id = f"bank-import-{uuid4().hex}"
+            transaction_id = f"bank-tx-{uuid4().hex}"
+            line_id = f"bank-line-{uuid4().hex}"
+            row_hash = "d" * 64
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                idempotency_key=f"key-{uuid4().hex}",
+            )
+            await insert_transaction(
+                connection,
+                organization_id=organization_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                transaction_id=transaction_id,
+                external_id="EXT-IMMUTABLE",
+                row_hash=row_hash,
+            )
+            await insert_line(
+                connection,
+                organization_id=organization_id,
+                import_id=import_id,
+                line_id=line_id,
+                transaction_id=transaction_id,
+                external_id="EXT-IMMUTABLE",
+                row_hash=row_hash,
+            )
+
+            with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
+                async with connection.transaction():
+                    await connection.execute(
+                        "UPDATE bank_transactions SET description = 'changed' WHERE id = $1",
+                        transaction_id,
+                    )
+            with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
+                async with connection.transaction():
+                    await connection.execute(
+                        "DELETE FROM bank_statement_imports WHERE id = $1",
+                        import_id,
+                    )
+            with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
+                async with connection.transaction():
+                    await connection.execute(
+                        "UPDATE bank_statement_import_lines SET status = 'DUPLICATE' WHERE id = $1",
+                        line_id,
+                    )
+            with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
+                async with connection.transaction():
+                    await connection.execute(
+                        "UPDATE treasury_bank_accounts SET currency_code = 'USD' WHERE id = $1",
+                        bank_account_id,
+                    )
+
+            incomplete_import_id = f"bank-import-{uuid4().hex}"
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=bank_account_id,
+                import_id=incomplete_import_id,
+                idempotency_key=f"key-{uuid4().hex}",
+                row_count=2,
+                imported_count=2,
+                duplicate_count=0,
+            )
+            with pytest.raises(asyncpg.CheckViolationError):
+                async with connection.transaction():
+                    await connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_bank_statement_import_cannot_cross_tenant_bank_profiles():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            first_org, first_actor, _, _ = await create_bank_profile(connection)
+            _, _, second_bank_account, _ = await create_bank_profile(connection)
+            with pytest.raises(asyncpg.CheckViolationError):
+                async with connection.transaction():
+                    await insert_import(
+                        connection,
+                        organization_id=first_org,
+                        actor_id=first_actor,
+                        bank_account_id=second_bank_account,
+                        import_id=f"bank-import-{uuid4().hex}",
+                        idempotency_key=f"bank-key-{uuid4().hex}",
+                    )
+    finally:
+        await connection.close()

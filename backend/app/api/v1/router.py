@@ -13,6 +13,8 @@ from app.api.v1.audit import router as audit_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.invoicing.customer_invoices import router as customer_invoices_router
 from app.api.v1.invoicing.customer_receipts import router as customer_receipts_router
+from app.api.v1.treasury.bank_accounts import router as treasury_bank_accounts_router
+from app.api.v1.treasury.bank_statement_imports import router as bank_statement_imports_router
 
 api_router = APIRouter()
 api_router.include_router(accounts_router, prefix="/accounting/accounts", tags=["Accounting - Accounts"])
@@ -28,3 +30,13 @@ api_router.include_router(audit_router, prefix="/accounting/audit", tags=["Accou
 api_router.include_router(customers_router, prefix="/customers", tags=["Customers"])
 api_router.include_router(customer_invoices_router, prefix="/customer-invoices", tags=["Customer Invoices"])
 api_router.include_router(customer_receipts_router, prefix="/customer-receipts", tags=["Customer Receipts"])
+api_router.include_router(
+    treasury_bank_accounts_router,
+    prefix="/treasury/bank-accounts",
+    tags=["Treasury - Bank Accounts"],
+)
+api_router.include_router(
+    bank_statement_imports_router,
+    prefix="/treasury/bank-statements",
+    tags=["Treasury - Bank Statements"],
+)

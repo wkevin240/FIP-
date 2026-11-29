@@ -1,11 +1,15 @@
 from sqlalchemy import Boolean, Column, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import relationship
+
 from app.db.base import Base
 
 
 class Account(Base):
     __tablename__ = "accounts"
-    __table_args__ = (UniqueConstraint("organization_id", "code", name="uq_account_organization_code"),)
+    __table_args__ = (
+        UniqueConstraint("organization_id", "code", name="uq_account_organization_code"),
+        UniqueConstraint("organization_id", "id", name="uq_accounts_organization_id_id"),
+    )
 
     organization_id = Column(String, ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False, index=True)
     code = Column(String(20), index=True, nullable=False)
