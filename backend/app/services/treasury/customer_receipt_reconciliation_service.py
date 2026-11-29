@@ -642,6 +642,7 @@ class CustomerReceiptReconciliationService:
     ) -> dict:
         """Return a tenant-scoped, keyset-paginated reconciliation queue in one SQL snapshot."""
         allowed_statuses = {
+            "NOT_APPLICABLE",
             "UNMATCHED",
             "PROPOSAL_PENDING",
             "REJECTED",
