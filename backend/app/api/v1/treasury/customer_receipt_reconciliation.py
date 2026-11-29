@@ -9,6 +9,7 @@ from app.schemas.treasury.bank_reconciliation_status import BankTransactionRecon
 from app.schemas.treasury.bank_reconciliation_worklist import (
     BankReconciliationWorklistResponse,
     BankReconciliationWorklistSummaryResponse,
+    BankReconciliationPortfolioSummaryResponse,
     ReconciliationWorklistStatus,
 )
 from app.schemas.treasury.bank_reconciliation_ledger_link import (
@@ -272,6 +273,25 @@ async def read_customer_receipt_reconciliation_summary(
     return await service.reconciliation_summary(
         tenant.organization_id,
         treasury_bank_account_id,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+@router.get(
+    "/customer-reconciliation/portfolio-summary",
+    response_model=BankReconciliationPortfolioSummaryResponse,
+)
+async def read_customer_receipt_reconciliation_portfolio_summary(
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    tenant: CurrentTenant = Depends(
+        require_permission("treasury_receipt_matching:read")
+    ),
+    service: CustomerReceiptReconciliationService = Depends(get_service),
+) -> BankReconciliationPortfolioSummaryResponse:
+    return await service.reconciliation_portfolio_summary(
+        tenant.organization_id,
         start_date=start_date,
         end_date=end_date,
     )
