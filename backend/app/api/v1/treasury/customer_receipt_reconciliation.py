@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import CurrentTenant, require_permission
 from app.db.session import get_db
+from app.schemas.treasury.bank_reconciliation_status import BankTransactionReconciliationStatusResponse
 from app.schemas.treasury.bank_reconciliation_ledger_link import (
     BankReconciliationLedgerLinkCreate,
     BankReconciliationLedgerLinkResponse,
@@ -140,6 +141,25 @@ async def read_customer_receipt_reconciliation_history(
     service: CustomerReceiptReconciliationService = Depends(get_service),
 ) -> list[BankReconciliationEventResponse]:
     return await service.history(
+        tenant.organization_id,
+        treasury_bank_account_id,
+        transaction_id,
+    )
+
+
+@router.get(
+    "/accounts/{treasury_bank_account_id}/transactions/{transaction_id}/customer-reconciliation/status",
+    response_model=BankTransactionReconciliationStatusResponse,
+)
+async def read_customer_receipt_reconciliation_status(
+    treasury_bank_account_id: str,
+    transaction_id: str,
+    tenant: CurrentTenant = Depends(
+        require_permission("treasury_receipt_matching:read")
+    ),
+    service: CustomerReceiptReconciliationService = Depends(get_service),
+) -> BankTransactionReconciliationStatusResponse:
+    return await service.reconciliation_status(
         tenant.organization_id,
         treasury_bank_account_id,
         transaction_id,
