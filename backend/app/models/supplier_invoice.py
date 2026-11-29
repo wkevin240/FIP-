@@ -1,7 +1,20 @@
 from decimal import Decimal
 from enum import Enum
 
-from sqlalchemy import CheckConstraint, Column, Date, DateTime, Enum as SQLEnum, ForeignKey, ForeignKeyConstraint, Index, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    Date,
+    DateTime,
+    Enum as SQLEnum,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 
 from app.db.base import Base
@@ -21,7 +34,7 @@ class SupplierInvoice(Base):
         CheckConstraint("invoice_date <= due_date", name="ck_supplier_invoice_due_on_or_after_invoice"),
         CheckConstraint("subtotal >= 0 AND tax_amount >= 0 AND total_amount >= 0", name="ck_supplier_invoice_amounts_non_negative"),
         CheckConstraint("total_amount = subtotal + tax_amount", name="ck_supplier_invoice_total_matches_components"),
-        CheckConstraint("currency_code ~ '^[A-Z]{3}$'", name="ck_supplier_invoice_currency_code_canonical"),
+        CheckConstraint("currency_code ~ '^[A-Z]{3}$'", name="ck_supplier_invoice_currency_code_canonical").ddl_if(dialect="postgresql"),
         CheckConstraint(
             "(status = 'APPROVED' AND approved_by IS NOT NULL) OR (status <> 'APPROVED' AND approved_by IS NULL)",
             name="ck_supplier_invoice_approval_identity",
@@ -49,7 +62,7 @@ class SupplierInvoice(Base):
     created_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
     updated_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
     approved_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True, index=True)
-    approved_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    approved_at = Column(DateTime(timezone=True), nullable=True)
 
     organization = relationship("Organization")
     supplier = relationship("Supplier", overlaps="organization")

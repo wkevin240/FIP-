@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -18,7 +18,7 @@ class SupplierInvoiceBase(BaseModel):
     total_amount: Decimal = Field(..., ge=Decimal("0.00"))
     description: str | None = None
 
-    @field_validator("supplier_id", "invoice_number", "currency_code", "description")
+    @field_validator("supplier_id", "invoice_number", "description")
     @classmethod
     def normalize_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -33,9 +33,11 @@ class SupplierInvoiceBase(BaseModel):
             raise ValueError("Invoice number cannot be blank")
         return value
 
-    @field_validator("currency_code")
+    @field_validator("currency_code", mode="before")
     @classmethod
-    def normalize_currency_code(cls, value: str) -> str:
+    def normalize_currency_code(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
         value = value.strip().upper()
         if not re.fullmatch(r"[A-Z]{3}", value):
             raise ValueError("Currency code must be a three-letter code")
@@ -72,11 +74,11 @@ class SupplierInvoiceUpdate(BaseModel):
         value = value.strip()
         return value or None
 
-    @field_validator("currency_code")
+    @field_validator("currency_code", mode="before")
     @classmethod
-    def normalize_currency_code(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+    def normalize_currency_code(cls, value: object) -> object:
+        if value is None or not isinstance(value, str):
+            return value
         value = value.strip().upper()
         if not re.fullmatch(r"[A-Z]{3}", value):
             raise ValueError("Currency code must be a three-letter code")
@@ -98,9 +100,11 @@ class SupplierInvoiceResponse(SupplierInvoiceBase):
 
     @field_validator("approved_at")
     @classmethod
-    def require_timezone_aware_approval_timestamp(cls, value: datetime | None) -> datetime | None:
-        if value is not None and value.tzinfo is None:
-            raise ValueError("Approval timestamp must be timezone-aware")
-        if value is not None and value.utcoffset() is None:
-            raise ValueError("Approval timestamp must be timezone-aware")
+    def require_utc_approval_timestamp(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Approval timestamp must be timezone-aware UTC")
+        if value.utcoffset().total_seconds() != 0:
+            raise ValueError("Approval timestamp must be UTC")
         return value
