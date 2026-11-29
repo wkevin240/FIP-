@@ -18,7 +18,7 @@ class SupplierInvoiceBase(BaseModel):
     total_amount: Decimal = Field(..., ge=Decimal("0.00"))
     description: str | None = None
 
-    @field_validator("supplier_id", "invoice_number", "currency_code", "description")
+    @field_validator("supplier_id", "invoice_number", "description")
     @classmethod
     def normalize_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -33,9 +33,11 @@ class SupplierInvoiceBase(BaseModel):
             raise ValueError("Invoice number cannot be blank")
         return value
 
-    @field_validator("currency_code")
+    @field_validator("currency_code", mode="before")
     @classmethod
-    def normalize_currency_code(cls, value: str) -> str:
+    def normalize_currency_code(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
         value = value.strip().upper()
         if not re.fullmatch(r"[A-Z]{3}", value):
             raise ValueError("Currency code must be a three-letter code")
@@ -72,11 +74,11 @@ class SupplierInvoiceUpdate(BaseModel):
         value = value.strip()
         return value or None
 
-    @field_validator("currency_code")
+    @field_validator("currency_code", mode="before")
     @classmethod
-    def normalize_currency_code(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+    def normalize_currency_code(cls, value: object) -> object:
+        if value is None or not isinstance(value, str):
+            return value
         value = value.strip().upper()
         if not re.fullmatch(r"[A-Z]{3}", value):
             raise ValueError("Currency code must be a three-letter code")
