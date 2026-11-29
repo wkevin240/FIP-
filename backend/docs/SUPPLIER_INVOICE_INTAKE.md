@@ -64,6 +64,12 @@ bank has settled the payment and it does not create a journal entry.
 
 - Payment references and idempotency keys are unique within an organization
   (payment references are additionally scoped to the supplier).
+- Payment creation rechecks the idempotency key after acquiring the supplier row
+  lock. Concurrent same-supplier retries with the same key return the original
+  payment and do not append a second audit event; reuse with a different payload
+  remains a conflict. A PostgreSQL integration test holds the supplier lock
+  until both independent service sessions are waiting, then verifies one
+  persisted payment and one `SUPPLIER_PAYMENT_RECORDED` audit event.
 - Payments, allocations and reversals are append-only. Corrections are made by
   reversing a payment and recording a new one; existing allocation rows are
   retained as history.
