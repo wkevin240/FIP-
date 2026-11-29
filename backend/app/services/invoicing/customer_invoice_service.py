@@ -198,13 +198,16 @@ class CustomerInvoiceService:
                 debit=invoice.total_amount,
                 credit=Decimal("0.00"),
             ),
-            JournalEntryLineCreate(
-                account_id=mapping.revenue_account_id,
-                description=f"Revenue - customer invoice {invoice.invoice_number}",
-                debit=Decimal("0.00"),
-                credit=invoice.subtotal,
-            ),
         ]
+        if invoice.subtotal > 0:
+            lines.append(
+                JournalEntryLineCreate(
+                    account_id=mapping.revenue_account_id,
+                    description=f"Revenue - customer invoice {invoice.invoice_number}",
+                    debit=Decimal("0.00"),
+                    credit=invoice.subtotal,
+                )
+            )
         if invoice.tax_amount > 0:
             lines.append(
                 JournalEntryLineCreate(
