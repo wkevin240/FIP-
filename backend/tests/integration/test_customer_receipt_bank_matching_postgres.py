@@ -1271,3 +1271,155 @@ async def test_postgres_ledger_link_rejects_unposted_and_mismatched_journal_entr
             {"organization_id": context["organization_id"]},
         )
         assert link_count == 0
+
+
+# Exercise the real FastAPI router and JWT/tenant dependencies against PostgreSQL.
+from httpx import ASGITransport, AsyncClient
+
+from app.core.security import create_access_token
+from app.db.session import get_db
+from app.main import app
+
+
+@asynccontextmanager
+async def authenticated_api_client(session: AsyncSession):
+    previous_overrides = app.dependency_overrides.copy()
+
+    async def override_get_db():
+        yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://fip.test",
+        ) as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+
+
+def ledger_link_api_path(
+    bank_account_id: str,
+    transaction_id: str,
+    confirmation_event_id: str,
+) -> str:
+    return (
+        "/api/v1/treasury/bank-statements/accounts/"
+        f"{bank_account_id}/transactions/{transaction_id}/customer-reconciliation/"
+        f"confirmations/{confirmation_event_id}/ledger-links"
+    )
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_api_creates_idempotently_and_reads_history():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        _, confirmation, _ = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-api-linker",
+            role="ACCOUNTANT",
+        )
+        journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-api-first"
+        )
+        conflicting_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-api-conflict"
+        )
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+        token = create_access_token(linker_id, context["organization_id"])
+        headers = {"Authorization": f"Bearer {token}"}
+        path = ledger_link_api_path(
+            context["bank_account_id"],
+            f"match-transaction-{suffix}-initial",
+            confirmation["id"],
+        )
+        payload = {
+            "journal_entry_id": journal_entry_id,
+            "idempotency_key": f"api-ledger-link-{suffix}",
+        }
+
+        async with authenticated_api_client(session) as client:
+            created = await client.post(path, json=payload, headers=headers)
+            assert created.status_code == 201, created.text
+            created_body = created.json()
+            assert created_body["journal_entry_id"] == journal_entry_id
+            assert created_body["journal_entry_status"] == "POSTED"
+            assert created_body["link_sequence"] == 1
+            assert created_body["evidence"]["verification"]["source_sha256_verified"] is True
+
+            repeated = await client.post(path, json=payload, headers=headers)
+            assert repeated.status_code == 201, repeated.text
+            assert repeated.json()["id"] == created_body["id"]
+
+            conflicting_retry = await client.post(
+                path,
+                json={
+                    "journal_entry_id": conflicting_entry_id,
+                    "idempotency_key": payload["idempotency_key"],
+                },
+                headers=headers,
+            )
+            assert conflicting_retry.status_code == 409, conflicting_retry.text
+
+            history = await client.get(path, headers=headers)
+            assert history.status_code == 200, history.text
+            history_body = history.json()
+            assert len(history_body) == 1
+            assert history_body[0]["id"] == created_body["id"]
+
+
+@pytest.mark.asyncio
+async def test_postgres_ledger_link_api_enforces_authentication_permissions_and_tenant_scope():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix_a = uuid4().hex
+        suffix_b = uuid4().hex
+        tenant_a = await create_bank_context(session, suffix_a)
+        tenant_b = await create_bank_context(session, suffix_b)
+        _, confirmation, manager_id = await create_confirmed_receipt_match(
+            session, tenant_a, suffix_a
+        )
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+        manager_token = create_access_token(manager_id, tenant_a["organization_id"])
+        manager_headers = {"Authorization": f"Bearer {manager_token}"}
+        own_path = ledger_link_api_path(
+            tenant_a["bank_account_id"],
+            f"match-transaction-{suffix_a}-initial",
+            confirmation["id"],
+        )
+        foreign_path = ledger_link_api_path(
+            tenant_b["bank_account_id"],
+            f"match-transaction-{suffix_b}-initial",
+            "foreign-confirmation-id",
+        )
+
+        async with authenticated_api_client(session) as client:
+            unauthenticated = await client.get(own_path)
+            assert unauthenticated.status_code == 401
+
+            manager_write = await client.post(
+                own_path,
+                json={
+                    "journal_entry_id": "not-reached-because-of-rbac",
+                    "idempotency_key": f"manager-must-not-link-{suffix_a}",
+                },
+                headers=manager_headers,
+            )
+            assert manager_write.status_code == 403
+
+            foreign_read = await client.get(foreign_path, headers=manager_headers)
+            assert foreign_read.status_code == 404
