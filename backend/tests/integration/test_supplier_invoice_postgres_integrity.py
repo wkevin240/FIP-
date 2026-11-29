@@ -141,8 +141,7 @@ async def test_supplier_invoice_currency_code_constraint_definition() -> None:
             FROM pg_constraint
             WHERE conname = 'ck_supplier_invoice_currency_code_canonical'
               AND conrelid = $1
-            """
-            ,
+            """,
             relation_oid,
         )
         assert row is not None
