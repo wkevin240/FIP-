@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import asyncpg
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.schemas.supplier_payment import SupplierPaymentCreate
@@ -299,8 +300,9 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
     idempotency_key = f"payment-idempotency-{suffix}"
     payment_reference = f"PAY-{suffix[:20].upper()}"
     blocker = await _connection(admin=True)
-    blocker_transaction = None
     tasks = []
+    barrier = asyncio.Event()
+    arrivals = 0
 
     try:
         await blocker.execute(
@@ -328,18 +330,6 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
             actor_id,
         )
 
-        blocker_transaction = blocker.transaction()
-        await blocker_transaction.start()
-        await blocker.fetchrow(
-            """
-            SELECT id FROM suppliers
-            WHERE organization_id = $1 AND id = $2
-            FOR UPDATE
-            """,
-            organization_id,
-            supplier_id,
-        )
-
         payment_data = SupplierPaymentCreate(
             supplier_id=supplier_id,
             payment_reference=payment_reference,
@@ -350,38 +340,46 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
         )
 
         async def record_payment():
+            nonlocal arrivals
             async with sessions() as session:
-                return await SupplierPaymentService(session).record_payment(
+                pid_result = await session.execute(text("SELECT pg_backend_pid()"))
+                backend_pid = pid_result.scalar_one()
+                original_scalar = session.scalar
+                scalar_calls = 0
+
+                class FirstLookupBarrier:
+                    def __init__(self, wrapped):
+                        self._wrapped = wrapped
+
+                    async def scalar(self, statement, *args, **kwargs):
+                        nonlocal arrivals, scalar_calls
+                        result = await original_scalar(statement, *args, **kwargs)
+                        scalar_calls += 1
+                        if scalar_calls == 1:
+                            arrivals += 1
+                            if arrivals == 2:
+                                barrier.set()
+                            await asyncio.wait_for(barrier.wait(), timeout=5)
+                        return result
+
+                    def __getattr__(self, name):
+                        return getattr(self._wrapped, name)
+
+                service = SupplierPaymentService(FirstLookupBarrier(session))
+                response = await service.record_payment(
                     organization_id, actor_id, payment_data, idempotency_key
                 )
+                return response, backend_pid
 
         tasks = [
             asyncio.create_task(record_payment()),
             asyncio.create_task(record_payment()),
         ]
+        first_result, second_result = await asyncio.gather(*tasks)
+        first, first_pid = first_result
+        second, second_pid = second_result
 
-        waiting = 0
-        for _ in range(200):
-            waiting = await blocker.fetchval(
-                """
-                SELECT count(*)
-                FROM pg_stat_activity
-                WHERE datname = current_database()
-                  AND pid <> pg_backend_pid()
-                  AND wait_event_type = 'Lock'
-                  AND query ILIKE '%FROM suppliers%'
-                  AND query ILIKE '%FOR UPDATE%'
-                """
-            )
-            if waiting >= 2:
-                break
-            await asyncio.sleep(0.025)
-        assert waiting >= 2, "Both payment requests must reach the supplier row lock before release"
-
-        await blocker_transaction.commit()
-        blocker_transaction = None
-        first, second = await asyncio.gather(*tasks)
-
+        assert first_pid != second_pid
         assert first["id"] == second["id"]
         assert first["status"] == second["status"] == "UNAPPLIED"
         assert await blocker.fetchval(
@@ -396,8 +394,6 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
             organization_id,
         ) == 1
     finally:
-        if blocker_transaction is not None:
-            await blocker_transaction.rollback()
         for task in tasks:
             if not task.done():
                 task.cancel()
