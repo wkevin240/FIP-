@@ -257,6 +257,7 @@ async def test_allocation_reversal_records_full_amount_and_audit_reason():
         invoice_id="invoice-1",
         customer_id="customer-1",
         amount=Decimal("30.00"),
+        allocated_by="cashier-1",
     )
     service = make_service(receipt=receipt_entity(), invoice=invoice_entity())
     service.repository.get_allocation_for_receipt = AsyncMock(return_value=allocation)
@@ -310,6 +311,7 @@ async def test_allocation_reversal_rejects_second_reversal():
         invoice_id="invoice-1",
         customer_id="customer-1",
         amount=Decimal("30.00"),
+        allocated_by="cashier-1",
     )
     service = make_service(receipt=receipt_entity(), invoice=invoice_entity())
     service.repository.get_allocation_for_receipt = AsyncMock(return_value=allocation)
@@ -340,3 +342,30 @@ async def test_receipt_detail_includes_immutable_reversal_history():
     result = await service.get("org-1", "receipt-1")
 
     assert result["reversals"] == [reversal]
+
+@pytest.mark.asyncio
+async def test_allocation_creator_cannot_reverse_own_allocation():
+    allocation = SimpleNamespace(
+        id="allocation-1",
+        invoice_id="invoice-1",
+        customer_id="customer-1",
+        amount=Decimal("30.00"),
+        allocated_by="cashier-2",
+    )
+    service = make_service(receipt=receipt_entity(), invoice=invoice_entity())
+    service.repository.get_allocation_for_receipt = AsyncMock(return_value=allocation)
+    service.repository.get_allocation_for_receipt_for_update = AsyncMock(return_value=allocation)
+
+    with pytest.raises(HTTPException) as error:
+        await service.reverse_allocation(
+            "org-1",
+            "cashier-2",
+            "receipt-1",
+            "allocation-1",
+            CustomerReceiptAllocationReversalCreate(reason="Correction"),
+        )
+
+    assert error.value.status_code == 403
+    service.repository.add_reversal.assert_not_called()
+    service.audit_repository.append.assert_not_awaited()
+    service.session.commit.assert_not_awaited()
