@@ -97,8 +97,8 @@ class SupplierPaymentAllocation(Base):
     created_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
 
     payment = relationship("SupplierPayment", back_populates="allocations")
-    invoice = relationship("SupplierInvoice")
-    supplier = relationship("Supplier")
+    invoice = relationship("SupplierInvoice", viewonly=True)
+    supplier = relationship("Supplier", viewonly=True)
     creator = relationship("User", foreign_keys=[created_by])
 
 

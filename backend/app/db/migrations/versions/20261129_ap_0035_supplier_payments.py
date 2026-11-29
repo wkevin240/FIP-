@@ -1,6 +1,6 @@
 """Add append-only supplier payments, allocations and reversals.
 
-Revision ID: 20261129_0035
+Revision ID: 20261129_ap_0035
 Revises: 20260916_0034
 """
 
@@ -10,7 +10,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "20261129_0035"
+revision: str = "20261129_ap_0035"
 down_revision: Union[str, None] = "20260916_0034"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
