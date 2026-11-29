@@ -29,6 +29,12 @@ class CustomerInvoice(Base):
     __table_args__ = (
         UniqueConstraint("organization_id", "invoice_number", name="uq_customer_invoice_organization_number"),
         UniqueConstraint("organization_id", "id", name="uq_customer_invoices_organization_id_id"),
+        UniqueConstraint(
+            "organization_id",
+            "id",
+            "customer_id",
+            name="uq_customer_invoices_org_customer_id",
+        ),
         ForeignKeyConstraint(
             ["organization_id", "customer_id"],
             ["customers.organization_id", "customers.id"],
@@ -44,6 +50,10 @@ class CustomerInvoice(Base):
             "(status = 'DRAFT' AND issued_by IS NULL AND issued_at IS NULL) OR "
             "(status = 'ISSUED' AND issued_by IS NOT NULL AND issued_at IS NOT NULL)",
             name="ck_customer_invoices_issue_metadata",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "status = 'DRAFT' OR issued_by <> created_by",
+            name="ck_customer_invoice_issuer_differs_from_creator",
         ).ddl_if(dialect="postgresql"),
         Index("ix_customer_invoices_org_status_due_date", "organization_id", "status", "due_date"),
     )
