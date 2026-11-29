@@ -1,4 +1,4 @@
-"""Import mapped models so Alembic discovers the complete accounting metadata."""
+"""Import mapped models so Alembic discovers the complete financial metadata."""
 
 from app.models.organization import Organization
 from app.models.user import User
@@ -18,6 +18,9 @@ from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine
 from app.models.accounting.ledger_posting import LedgerPosting
 from app.models.accounting.profitability_mapping import ProfitabilityAccountMapping
 from app.models.accounting.balance_sheet_mapping import BalanceSheetAccountMapping
+from app.models.treasury.bank_account import TreasuryBankAccount
+from app.models.treasury.bank_transaction import BankTransaction
+from app.models.treasury.bank_statement_import import BankStatementImport, BankStatementImportLine
 
 __all__ = [
     "Organization",
@@ -40,4 +43,8 @@ __all__ = [
     "LedgerPosting",
     "ProfitabilityAccountMapping",
     "BalanceSheetAccountMapping",
+    "TreasuryBankAccount",
+    "BankTransaction",
+    "BankStatementImport",
+    "BankStatementImportLine",
 ]
