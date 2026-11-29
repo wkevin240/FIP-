@@ -4,7 +4,7 @@
 
 FIP peut enregistrer un profil de compte bancaire rattaché à un compte du grand livre, puis importer un relevé bancaire normalisé. Chaque lot, mouvement canonique et ligne source est conservé de façon append-only.
 
-L'import constitue une preuve de provenance fournie par l'opérateur, pas une confirmation directe de la banque. Il ne rapproche pas automatiquement les mouvements avec les reçus clients, les factures, les paiements fournisseurs ou le grand livre. Il ne crée aucune écriture comptable et ne déduit aucune règle OHADA ou fiscale.
+L'import constitue une preuve de provenance fournie par l'opérateur, pas une confirmation directe de la banque. Le fichier CSV brut n'est pas conservé dans la base à ce stade : FIP conserve son SHA-256, son nom, les lignes normalisées et leurs hashes. L'original doit donc rester archivé dans un stockage documentaire contrôlé ; le hash seul n'est pas une copie du relevé. L'import ne rapproche pas automatiquement les mouvements avec les reçus clients, les factures, les paiements fournisseurs ou le grand livre. Il ne crée aucune écriture comptable et ne déduit aucune règle OHADA ou fiscale.
 
 ## Enregistrer un compte bancaire
 
@@ -41,7 +41,7 @@ Le CSV doit utiliser exactement cet en-tête, dans cet ordre :
 | external_id | Identifiant source non vide, unique dans le fichier, 100 caractères maximum. |
 | transaction_date | Date ISO YYYY-MM-DD obligatoire. |
 | value_date | Date ISO facultative ; vide si inconnue. |
-| amount | Montant décimal non nul, au plus deux décimales, sans arrondi. Positif = crédit du compte bancaire ; négatif = débit. |
+| amount | Montant décimal non nul, représentable à deux décimales sans perte ni arrondi. Les zéros décimaux redondants sont acceptés. Positif = crédit du compte bancaire ; négatif = débit. |
 | description | Libellé non vide, 500 caractères maximum. |
 | reference | Référence facultative, 100 caractères maximum. |
 

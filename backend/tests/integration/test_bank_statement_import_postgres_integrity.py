@@ -442,6 +442,18 @@ async def test_bank_statement_source_records_are_append_only_and_counts_are_veri
                         "DELETE FROM bank_statement_imports WHERE id = $1",
                         import_id,
                     )
+            with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
+                async with connection.transaction():
+                    await connection.execute(
+                        "UPDATE bank_statement_import_lines SET status = 'DUPLICATE' WHERE id = $1",
+                        line_id,
+                    )
+            with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
+                async with connection.transaction():
+                    await connection.execute(
+                        "UPDATE treasury_bank_accounts SET currency_code = 'USD' WHERE id = $1",
+                        bank_account_id,
+                    )
 
             incomplete_import_id = f"bank-import-{uuid4().hex}"
             await insert_import(
@@ -458,5 +470,28 @@ async def test_bank_statement_source_records_are_append_only_and_counts_are_veri
             with pytest.raises(asyncpg.CheckViolationError):
                 async with connection.transaction():
                     await connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_bank_statement_import_cannot_cross_tenant_bank_profiles():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            first_org, first_actor, _, _ = await create_bank_profile(connection)
+            _, _, second_bank_account, _ = await create_bank_profile(connection)
+            with pytest.raises(asyncpg.CheckViolationError):
+                async with connection.transaction():
+                    await insert_import(
+                        connection,
+                        organization_id=first_org,
+                        actor_id=first_actor,
+                        bank_account_id=second_bank_account,
+                        import_id=f"bank-import-{uuid4().hex}",
+                        idempotency_key=f"bank-key-{uuid4().hex}",
+                    )
     finally:
         await connection.close()

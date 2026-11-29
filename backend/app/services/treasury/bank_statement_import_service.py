@@ -99,7 +99,7 @@ class BankStatementImportService:
                     raise ValueError(f"CSV line {line_number} exceeds field length limits")
                 if reference is not None and len(reference) > 100:
                     raise ValueError(f"CSV line {line_number} reference exceeds 100 characters")
-                if any(ord(char) < 32 and char not in "\t" for char in external_id + description):
+                if any(ord(char) < 32 and char not in "\t" for char in external_id + description + (reference or "")):
                     raise ValueError(f"CSV line {line_number} contains control characters")
 
                 try:
