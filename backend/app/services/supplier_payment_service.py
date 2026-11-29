@@ -203,7 +203,7 @@ class SupplierPaymentService:
                 )
             )
             if existing is not None and self._same_payment(existing, data):
-                return await self._payment_response(existing)
+                return await self._payment_response(organization_id, existing.id)
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier payment conflicts with existing data") from exc
         except Exception:
             await self.session.rollback()
@@ -395,4 +395,4 @@ class SupplierPaymentService:
         except Exception:
             await self.session.rollback()
             raise
-        return await self._payment_response(payment)
+        return await self._payment_response(organization_id, payment.id)
