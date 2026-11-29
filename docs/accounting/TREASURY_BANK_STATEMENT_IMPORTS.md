@@ -19,7 +19,7 @@ Exemple de corps JSON :
       "currency_code": "XAF"
     }
 
-Le compte du grand livre doit exister dans la même organisation et être actif. Un seul profil bancaire peut être associé à un compte du grand livre. La devise et l'identité du profil sont immuables ; le profil peut être désactivé sans supprimer l'historique.
+Le compte du grand livre doit exister dans la même organisation et être actif. Un seul profil bancaire peut être associé à un compte du grand livre. Le profil est créé actif ; l'API actuelle ne fournit pas encore son cycle de désactivation. Son identité et sa devise sont immuables.
 
 ## Importer un relevé
 
@@ -45,7 +45,7 @@ Le CSV doit utiliser exactement cet en-tête, dans cet ordre :
 | description | Libellé non vide, 500 caractères maximum. |
 | reference | Référence facultative, 100 caractères maximum. |
 
-Les colonnes supplémentaires, colonnes manquantes, lignes mal formées, identifiants répétés dans le fichier, montants non finis ou montants qui exigeraient un arrondi provoquent un rejet 422 sans import partiel.
+Les colonnes supplémentaires, colonnes manquantes, lignes mal formées, identifiants répétés dans le fichier, montants non finis ou montants qui exigeraient un arrondi provoquent un rejet 422 sans import partiel. CSV_V1 ne transporte pas de solde d'ouverture, de solde de clôture ni de solde après mouvement : FIP ne vérifie donc pas encore la continuité arithmétique du relevé.
 
 ## Idempotence et doublons
 
