@@ -18,7 +18,7 @@ class PermissionService:
             "balance_sheet_mapping:create", "balance_sheet_mapping:read",
             "customer:create", "customer:read", "customer:update",
             "customer_invoice:create", "customer_invoice:read", "customer_invoice:update", "customer_invoice:issue",
-            "customer_receipt:create", "customer_receipt:read", "customer_receipt:allocate",
+            "customer_receipt:create", "customer_receipt:read", "customer_receipt:allocate", "customer_receipt:reverse_allocation",
         }),
         MembershipRole.MANAGER.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",

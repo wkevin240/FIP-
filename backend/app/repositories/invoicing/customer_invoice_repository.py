@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
+from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 
 
 class CustomerInvoiceRepository:
@@ -58,10 +59,19 @@ class CustomerInvoiceRepository:
         return list(result.all())
 
     async def sum_allocated_for_invoice(self, organization_id: str, invoice_id: str) -> Decimal:
+        reversal_exists = (
+            select(CustomerReceiptAllocationReversal.id)
+            .where(
+                CustomerReceiptAllocationReversal.organization_id == CustomerReceiptAllocation.organization_id,
+                CustomerReceiptAllocationReversal.allocation_id == CustomerReceiptAllocation.id,
+            )
+            .exists()
+        )
         value = await self.session.scalar(
             select(func.coalesce(func.sum(CustomerReceiptAllocation.amount), 0)).where(
                 CustomerReceiptAllocation.organization_id == organization_id,
                 CustomerReceiptAllocation.invoice_id == invoice_id,
+                ~reversal_exists,
             )
         )
         return Decimal(value or 0)
@@ -76,11 +86,20 @@ class CustomerInvoiceRepository:
         status: CustomerInvoiceStatus | None = None,
         due_before: date | None = None,
     ) -> List[Tuple[CustomerInvoice, Decimal]]:
+        reversal_exists = (
+            select(CustomerReceiptAllocationReversal.id)
+            .where(
+                CustomerReceiptAllocationReversal.organization_id == CustomerReceiptAllocation.organization_id,
+                CustomerReceiptAllocationReversal.allocation_id == CustomerReceiptAllocation.id,
+            )
+            .exists()
+        )
         allocated = (
             select(func.coalesce(func.sum(CustomerReceiptAllocation.amount), 0))
             .where(
                 CustomerReceiptAllocation.organization_id == CustomerInvoice.organization_id,
                 CustomerReceiptAllocation.invoice_id == CustomerInvoice.id,
+                ~reversal_exists,
             )
             .correlate(CustomerInvoice)
             .scalar_subquery()

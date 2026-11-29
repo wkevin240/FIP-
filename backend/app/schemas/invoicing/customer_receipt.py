@@ -63,6 +63,35 @@ class CustomerReceiptAllocationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class CustomerReceiptAllocationReversalCreate(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("reason")
+    @classmethod
+    def trim_reason(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("reason must not be blank")
+        return value
+
+
+class CustomerReceiptAllocationReversalResponse(BaseModel):
+    id: str
+    organization_id: str
+    allocation_id: str
+    receipt_id: str
+    invoice_id: str
+    customer_id: str
+    amount: Decimal
+    reason: str
+    reversed_by: str
+    reversed_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class CustomerReceiptResponse(BaseModel):
     id: str
     organization_id: str
@@ -80,3 +109,4 @@ class CustomerReceiptResponse(BaseModel):
 
 class CustomerReceiptDetailResponse(CustomerReceiptResponse):
     allocations: list[CustomerReceiptAllocationResponse]
+    reversals: list[CustomerReceiptAllocationReversalResponse] = Field(default_factory=list)

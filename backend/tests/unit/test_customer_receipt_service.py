@@ -7,7 +7,11 @@ import pytest
 from fastapi import HTTPException
 
 from app.models.customer_invoice import CustomerInvoiceStatus
-from app.schemas.invoicing.customer_receipt import CustomerReceiptAllocationCreate, CustomerReceiptCreate
+from app.schemas.invoicing.customer_receipt import (
+    CustomerReceiptAllocationCreate,
+    CustomerReceiptAllocationReversalCreate,
+    CustomerReceiptCreate,
+)
 from app.services.invoicing.customer_receipt_service import CustomerReceiptService
 
 
@@ -62,12 +66,17 @@ def make_service(
         get_receipt_for_update=AsyncMock(return_value=receipt),
         get_invoice_for_update=AsyncMock(return_value=invoice),
         get_allocation_by_key=AsyncMock(return_value=existing),
+        get_allocation_for_receipt=AsyncMock(return_value=None),
+        get_allocation_for_receipt_for_update=AsyncMock(return_value=None),
+        get_reversal_by_allocation=AsyncMock(return_value=None),
+        list_reversals_for_receipt=AsyncMock(return_value=[]),
         sum_allocated_for_receipt=AsyncMock(return_value=receipt_allocated),
         sum_allocated_for_invoice=AsyncMock(return_value=invoice_allocated),
         list_with_allocated=AsyncMock(return_value=[]),
         list_allocations_for_receipt=AsyncMock(return_value=[]),
         add_receipt=Mock(),
         add_allocation=Mock(),
+        add_reversal=Mock(),
     )
     service.audit_repository = SimpleNamespace(append=AsyncMock())
     return service
@@ -239,3 +248,124 @@ async def test_receipt_detail_derives_partial_allocation_state():
     assert result["allocated_amount"] == Decimal("35.00")
     assert result["unapplied_amount"] == Decimal("65.00")
     assert result["allocation_status"] == "PARTIALLY_APPLIED"
+
+
+@pytest.mark.asyncio
+async def test_allocation_reversal_records_full_amount_and_audit_reason():
+    allocation = SimpleNamespace(
+        id="allocation-1",
+        invoice_id="invoice-1",
+        customer_id="customer-1",
+        amount=Decimal("30.00"),
+        allocated_by="cashier-1",
+    )
+    service = make_service(receipt=receipt_entity(), invoice=invoice_entity())
+    service.repository.get_allocation_for_receipt = AsyncMock(return_value=allocation)
+    service.repository.get_allocation_for_receipt_for_update = AsyncMock(return_value=allocation)
+
+    result = await service.reverse_allocation(
+        "org-1",
+        "manager-2",
+        "receipt-1",
+        "allocation-1",
+        CustomerReceiptAllocationReversalCreate(reason="  Wrong invoice selected  "),
+    )
+
+    assert result.amount == Decimal("30.00")
+    assert result.reason == "Wrong invoice selected"
+    assert result.reversed_by == "manager-2"
+    service.repository.get_receipt_for_update.assert_awaited_once_with("org-1", "receipt-1")
+    service.repository.get_invoice_for_update.assert_awaited_once_with("org-1", "invoice-1")
+    service.repository.get_allocation_for_receipt_for_update.assert_awaited_once_with(
+        "org-1", "receipt-1", "allocation-1"
+    )
+    service.repository.add_reversal.assert_called_once()
+    service.audit_repository.append.assert_awaited_once()
+    assert service.audit_repository.append.await_args.args[0].action == "CUSTOMER_RECEIPT_ALLOCATION_REVERSED"
+    service.session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_allocation_reversal_rejects_unknown_tenant_scoped_allocation():
+    service = make_service(receipt=receipt_entity(), invoice=invoice_entity())
+
+    with pytest.raises(HTTPException) as error:
+        await service.reverse_allocation(
+            "org-1",
+            "manager-2",
+            "receipt-1",
+            "allocation-outside-tenant",
+            CustomerReceiptAllocationReversalCreate(reason="Correction"),
+        )
+
+    assert error.value.status_code == 404
+    service.repository.get_receipt_for_update.assert_not_awaited()
+    service.repository.add_reversal.assert_not_called()
+    service.audit_repository.append.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_allocation_reversal_rejects_second_reversal():
+    allocation = SimpleNamespace(
+        id="allocation-1",
+        invoice_id="invoice-1",
+        customer_id="customer-1",
+        amount=Decimal("30.00"),
+        allocated_by="cashier-1",
+    )
+    service = make_service(receipt=receipt_entity(), invoice=invoice_entity())
+    service.repository.get_allocation_for_receipt = AsyncMock(return_value=allocation)
+    service.repository.get_allocation_for_receipt_for_update = AsyncMock(return_value=allocation)
+    service.repository.get_reversal_by_allocation = AsyncMock(return_value=SimpleNamespace(id="reversal-1"))
+
+    with pytest.raises(HTTPException) as error:
+        await service.reverse_allocation(
+            "org-1",
+            "manager-2",
+            "receipt-1",
+            "allocation-1",
+            CustomerReceiptAllocationReversalCreate(reason="Correction"),
+        )
+
+    assert error.value.status_code == 409
+    service.repository.add_reversal.assert_not_called()
+    service.audit_repository.append.assert_not_awaited()
+    service.session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_receipt_detail_includes_immutable_reversal_history():
+    reversal = SimpleNamespace(id="reversal-1", allocation_id="allocation-1")
+    service = make_service(receipt=receipt_entity())
+    service.repository.list_reversals_for_receipt = AsyncMock(return_value=[reversal])
+
+    result = await service.get("org-1", "receipt-1")
+
+    assert result["reversals"] == [reversal]
+
+@pytest.mark.asyncio
+async def test_allocation_creator_cannot_reverse_own_allocation():
+    allocation = SimpleNamespace(
+        id="allocation-1",
+        invoice_id="invoice-1",
+        customer_id="customer-1",
+        amount=Decimal("30.00"),
+        allocated_by="cashier-2",
+    )
+    service = make_service(receipt=receipt_entity(), invoice=invoice_entity())
+    service.repository.get_allocation_for_receipt = AsyncMock(return_value=allocation)
+    service.repository.get_allocation_for_receipt_for_update = AsyncMock(return_value=allocation)
+
+    with pytest.raises(HTTPException) as error:
+        await service.reverse_allocation(
+            "org-1",
+            "cashier-2",
+            "receipt-1",
+            "allocation-1",
+            CustomerReceiptAllocationReversalCreate(reason="Correction"),
+        )
+
+    assert error.value.status_code == 403
+    service.repository.add_reversal.assert_not_called()
+    service.audit_repository.append.assert_not_awaited()
+    service.session.commit.assert_not_awaited()

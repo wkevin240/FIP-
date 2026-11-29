@@ -14,6 +14,7 @@ from app.models import (
     CustomerInvoice,
     CustomerReceipt,
     CustomerReceiptAllocation,
+    CustomerReceiptAllocationReversal,
     FiscalPeriod,
     FiscalYear,
     JournalEntry,

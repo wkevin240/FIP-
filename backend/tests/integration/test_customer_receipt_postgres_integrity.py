@@ -99,6 +99,39 @@ async def insert_fixture(connection: asyncpg.Connection, suffix: str) -> None:
     )
 
 
+async def insert_reversal(
+    connection: asyncpg.Connection,
+    *,
+    suffix: str,
+    reversal_id: str,
+    allocation_id: str,
+    amount: str,
+    reason: str = "Correction of an erroneous allocation",
+    organization_id: str | None = None,
+    reversed_by: str | None = None,
+) -> None:
+    await connection.execute(
+        """
+        INSERT INTO customer_receipt_allocation_reversals (
+            id, organization_id, allocation_id, receipt_id, invoice_id,
+            customer_id, amount, reason, reversed_by, reversed_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9,
+            TIMESTAMPTZ '2026-11-29 12:00:00+00'
+        )
+        """,
+        reversal_id,
+        organization_id or f"receipt-org-{suffix}",
+        allocation_id,
+        f"receipt-source-{suffix}",
+        f"receipt-invoice-{suffix}",
+        f"receipt-customer-{suffix}",
+        amount,
+        reason,
+        reversed_by or f"receipt-issuer-{suffix}",
+    )
+
+
 async def insert_allocation(
     connection: asyncpg.Connection,
     *,
@@ -136,7 +169,7 @@ async def test_customer_receipt_tables_constraints_and_triggers_are_deployed():
     if connection is None:
         pytest.skip("PostgreSQL integration environment is not configured")
     try:
-        for table_name in ("customer_receipts", "customer_receipt_allocations"):
+        for table_name in ("customer_receipts", "customer_receipt_allocations", "customer_receipt_allocation_reversals"):
             table = await connection.fetchval("SELECT to_regclass($1)", f"public.{table_name}")
             assert table == table_name
 
@@ -147,6 +180,7 @@ async def test_customer_receipt_tables_constraints_and_triggers_are_deployed():
             WHERE conrelid IN (
                 'public.customer_receipts'::regclass,
                 'public.customer_receipt_allocations'::regclass,
+                'public.customer_receipt_allocation_reversals'::regclass,
                 'public.customer_invoices'::regclass
             )
             """
@@ -160,6 +194,12 @@ async def test_customer_receipt_tables_constraints_and_triggers_are_deployed():
             "fk_customer_receipt_allocations_receipt_customer": "f",
             "fk_customer_receipt_allocations_invoice_customer": "f",
             "ck_customer_receipt_allocations_amount_positive": "c",
+            "uq_customer_receipt_allocations_organization_id": "u",
+            "uq_customer_receipt_allocation_reversals_org_allocation": "u",
+            "fk_customer_receipt_allocation_reversals_allocation": "f",
+            "fk_customer_receipt_allocation_reversals_receipt_customer": "f",
+            "fk_customer_receipt_allocation_reversals_invoice_customer": "f",
+            "ck_customer_receipt_allocation_reversals_amount_positive": "c",
             "uq_customer_invoices_org_customer_id": "u",
             "ck_customer_invoice_issuer_differs_from_creator": "c",
         }
@@ -176,6 +216,7 @@ async def test_customer_receipt_tables_constraints_and_triggers_are_deployed():
               AND tgrelid IN (
                   'public.customer_receipts'::regclass,
                   'public.customer_receipt_allocations'::regclass,
+                  'public.customer_receipt_allocation_reversals'::regclass,
                   'public.customer_invoices'::regclass
               )
             """
@@ -184,6 +225,8 @@ async def test_customer_receipt_tables_constraints_and_triggers_are_deployed():
         assert "trg_customer_receipt_allocation_guard" in definitions
         assert "trg_customer_receipts_immutable" in definitions
         assert "trg_customer_receipt_allocations_immutable" in definitions
+        assert "trg_customer_receipt_allocation_reversal_guard" in definitions
+        assert "trg_customer_receipt_allocation_reversals_immutable" in definitions
         assert "trg_customer_invoices_issued_immutable" in definitions
     finally:
         await connection.close()
@@ -433,5 +476,118 @@ async def test_database_rejects_draft_invoice_currency_mismatch_and_mutation_dur
                         """
                     )
             assert issue_error.value.sqlstate == "55000"
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_database_reversal_releases_balances_and_preserves_append_only_history():
+    connection = await connect_postgres()
+    if connection is None:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    try:
+        async with rollback_transaction(connection):
+            await insert_fixture(connection, "reversal")
+            await insert_allocation(
+                connection,
+                suffix="reversal",
+                allocation_id="receipt-allocation-to-reverse",
+                amount="60.00",
+            )
+            with pytest.raises(asyncpg.PostgresError) as same_actor_error:
+                async with connection.transaction():
+                    await insert_reversal(
+                        connection,
+                        suffix="reversal",
+                        reversal_id="receipt-allocation-reversal-same-actor",
+                        allocation_id="receipt-allocation-to-reverse",
+                        amount="60.00",
+                        reversed_by="receipt-user-reversal",
+                    )
+            assert same_actor_error.value.sqlstate == "23514"
+
+            await insert_reversal(
+                connection,
+                suffix="reversal",
+                reversal_id="receipt-allocation-reversal-1",
+                allocation_id="receipt-allocation-to-reverse",
+                amount="60.00",
+            )
+
+            active_total = await connection.fetchval(
+                """
+                SELECT COALESCE(SUM(a.amount), 0)
+                FROM customer_receipt_allocations AS a
+                WHERE a.organization_id = 'receipt-org-reversal'
+                  AND a.receipt_id = 'receipt-source-reversal'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM customer_receipt_allocation_reversals AS r
+                      WHERE r.organization_id = a.organization_id
+                        AND r.allocation_id = a.id
+                  )
+                """
+            )
+            assert active_total == 0
+
+            # The full reversal releases both receipt and invoice capacity.
+            await insert_allocation(
+                connection,
+                suffix="reversal",
+                allocation_id="receipt-allocation-after-reversal",
+                amount="100.00",
+            )
+
+            with pytest.raises(asyncpg.PostgresError) as over_allocation:
+                async with connection.transaction():
+                    await insert_allocation(
+                        connection,
+                        suffix="reversal",
+                        allocation_id="receipt-allocation-after-reversal-over",
+                        amount="0.01",
+                    )
+            assert over_allocation.value.sqlstate == "23514"
+
+            with pytest.raises(asyncpg.UniqueViolationError):
+                async with connection.transaction():
+                    await insert_reversal(
+                        connection,
+                        suffix="reversal",
+                        reversal_id="receipt-allocation-reversal-duplicate",
+                        allocation_id="receipt-allocation-to-reverse",
+                        amount="60.00",
+                    )
+
+            with pytest.raises(asyncpg.PostgresError) as amount_error:
+                async with connection.transaction():
+                    await insert_reversal(
+                        connection,
+                        suffix="reversal",
+                        reversal_id="receipt-allocation-reversal-wrong-amount",
+                        allocation_id="receipt-allocation-after-reversal",
+                        amount="99.99",
+                    )
+            assert amount_error.value.sqlstate == "23514"
+
+            with pytest.raises(asyncpg.PostgresError) as update_error:
+                async with connection.transaction():
+                    await connection.execute(
+                        """
+                        UPDATE customer_receipt_allocation_reversals
+                           SET reason = 'Edited after the fact'
+                         WHERE id = 'receipt-allocation-reversal-1'
+                        """
+                    )
+            assert update_error.value.sqlstate == "55000"
+
+            with pytest.raises(asyncpg.PostgresError) as delete_error:
+                async with connection.transaction():
+                    await connection.execute(
+                        """
+                        DELETE FROM customer_receipt_allocation_reversals
+                         WHERE id = 'receipt-allocation-reversal-1'
+                        """
+                    )
+            assert delete_error.value.sqlstate == "55000"
     finally:
         await connection.close()

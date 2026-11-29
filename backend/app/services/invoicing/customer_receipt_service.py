@@ -13,9 +13,14 @@ from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoiceStatus
 from app.models.customer_receipt import CustomerReceipt
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
+from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.invoicing.customer_receipt_repository import CustomerReceiptRepository
-from app.schemas.invoicing.customer_receipt import CustomerReceiptAllocationCreate, CustomerReceiptCreate
+from app.schemas.invoicing.customer_receipt import (
+    CustomerReceiptAllocationCreate,
+    CustomerReceiptAllocationReversalCreate,
+    CustomerReceiptCreate,
+)
 
 
 class CustomerReceiptService:
@@ -158,8 +163,10 @@ class CustomerReceiptService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
         allocated = await self.repository.sum_allocated_for_receipt(organization_id, receipt_id)
         allocations = await self.repository.list_allocations_for_receipt(organization_id, receipt_id)
+        reversals = await self.repository.list_reversals_for_receipt(organization_id, receipt_id)
         payload = self._receipt_payload(receipt, allocated)
         payload["allocations"] = allocations
+        payload["reversals"] = reversals
         return payload
 
     async def allocate(
@@ -259,3 +266,102 @@ class CustomerReceiptService:
             raise
         await self.session.refresh(allocation)
         return allocation
+
+    @staticmethod
+    def _reversal_audit_payload(reversal: CustomerReceiptAllocationReversal) -> dict:
+        return {
+            "reversal_id": reversal.id,
+            "allocation_id": reversal.allocation_id,
+            "receipt_id": reversal.receipt_id,
+            "invoice_id": reversal.invoice_id,
+            "customer_id": reversal.customer_id,
+            "amount": str(reversal.amount),
+            "reason": reversal.reason,
+            "reversed_at": reversal.reversed_at.isoformat(),
+        }
+
+    async def reverse_allocation(
+        self,
+        organization_id: str,
+        actor_id: str,
+        receipt_id: str,
+        allocation_id: str,
+        data: CustomerReceiptAllocationReversalCreate,
+    ) -> CustomerReceiptAllocationReversal:
+        allocation_reference = await self.repository.get_allocation_for_receipt(
+            organization_id, receipt_id, allocation_id
+        )
+        if allocation_reference is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Customer receipt allocation not found",
+            )
+
+        # Allocation and reversal writers share the same lock order:
+        # receipt -> invoice -> allocation.
+        receipt = await self.repository.get_receipt_for_update(organization_id, receipt_id)
+        if receipt is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
+        invoice = await self.repository.get_invoice_for_update(
+            organization_id, allocation_reference.invoice_id
+        )
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        allocation = await self.repository.get_allocation_for_receipt_for_update(
+            organization_id, receipt_id, allocation_id
+        )
+        if allocation is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Customer receipt allocation not found",
+            )
+        if allocation.allocated_by == actor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Allocation creator cannot reverse the same allocation",
+            )
+
+        existing = await self.repository.get_reversal_by_allocation(organization_id, allocation_id)
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer receipt allocation has already been reversed",
+            )
+
+        reversal = CustomerReceiptAllocationReversal(
+            organization_id=organization_id,
+            allocation_id=allocation.id,
+            receipt_id=receipt_id,
+            invoice_id=invoice.id,
+            customer_id=allocation.customer_id,
+            amount=Decimal(allocation.amount),
+            reason=data.reason,
+            reversed_by=actor_id,
+            reversed_at=datetime.now(timezone.utc),
+        )
+        self.repository.add_reversal(reversal)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="CUSTOMER_RECEIPT_ALLOCATION_REVERSED",
+                ),
+                entity_type="customer_receipt_allocation_reversal",
+                entity_id=reversal.id,
+                payload=self._reversal_audit_payload(reversal),
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Allocation reversal conflicts with the current financial state",
+            ) from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        await self.session.refresh(reversal)
+        return reversal
