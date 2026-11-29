@@ -1,5 +1,6 @@
 import hashlib
 import os
+from decimal import Decimal
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -136,8 +137,8 @@ async def insert_import(
         duplicate_count,
         source_content,
         source_size_bytes,
-        opening_balance,
-        closing_balance,
+        Decimal(opening_balance) if opening_balance is not None else None,
+        Decimal(closing_balance) if closing_balance is not None else None,
     )
 
 
@@ -166,10 +167,10 @@ async def insert_transaction(
         organization_id,
         bank_account_id,
         import_id,
-        amount,
+        Decimal(amount),
         external_id,
         row_hash,
-        running_balance,
+        Decimal(running_balance) if running_balance is not None else None,
     )
 
 
