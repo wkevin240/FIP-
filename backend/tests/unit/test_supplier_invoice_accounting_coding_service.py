@@ -49,9 +49,9 @@ def _invoice():
 
 def _accounts():
     return [
-        SimpleNamespace(id="payable-1", is_active=True, account_type="LIABILITY"),
-        SimpleNamespace(id="expense-1", is_active=True, account_type="EXPENSE"),
-        SimpleNamespace(id="tax-1", is_active=True, account_type="ASSET"),
+        SimpleNamespace(id="payable-1", is_active=True, account_type="PAYABLE_BUCKET"),
+        SimpleNamespace(id="expense-1", is_active=True, account_type="OPERATING_BUCKET"),
+        SimpleNamespace(id="tax-1", is_active=True, account_type="TAX_BUCKET"),
     ]
 
 
