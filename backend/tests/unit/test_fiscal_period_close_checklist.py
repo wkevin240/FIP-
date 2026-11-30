@@ -5,6 +5,7 @@ import pytest
 
 from app.core.enums.accounting import FiscalPeriodStatus
 from app.models import Organization
+from app.models.audit.audit_log import AuditLog
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.fiscal_year import FiscalYear
@@ -29,6 +30,8 @@ async def _seed_posted_invoice(
     period: FiscalPeriod,
     creator: User,
     approver: User,
+    journal_creator: User,
+    journal_poster: User,
     debit_account: Account,
     payable_account: Account,
     amount: Decimal,
@@ -62,9 +65,9 @@ async def _seed_posted_invoice(
         idempotency_key=f"journal-{journal_id}",
         idempotency_hash="b" * 64,
         status=JournalEntryStatus.POSTED,
-        created_by=creator.id,
+        created_by=journal_creator.id,
         posted_at=datetime(period.start_date.year, period.start_date.month, period.start_date.day, 12, 0, tzinfo=timezone.utc),
-        posted_by=approver.id,
+        posted_by=journal_poster.id,
     )
     db_session.add(journal)
     await db_session.flush()
@@ -122,7 +125,7 @@ async def _seed_posted_invoice(
                 journal_entry_id=journal.id,
                 idempotency_key=f"source-link-{journal_id}",
                 request_hash="c" * 64,
-                created_by=creator.id,
+                created_by=journal_creator.id,
             ),
         ]
     )
@@ -140,6 +143,16 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
     approver = User(
         id="close-checklist-approver",
         email="close-checklist-approver@example.invalid",
+        hashed_password="test-only-hash",
+    )
+    journal_creator = User(
+        id="close-checklist-journal-creator",
+        email="close-checklist-journal-creator@example.invalid",
+        hashed_password="test-only-hash",
+    )
+    journal_poster = User(
+        id="close-checklist-journal-poster",
+        email="close-checklist-journal-poster@example.invalid",
         hashed_password="test-only-hash",
     )
     supplier = Supplier(
@@ -188,7 +201,7 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         account_type="PAYABLE_BUCKET",
     )
     db_session.add_all(
-        [organization, creator, approver, supplier, year, january, february, debit_account, payable_account]
+        [organization, creator, approver, journal_creator, journal_poster, supplier, year, january, february, debit_account, payable_account]
     )
     await db_session.flush()
 
@@ -304,6 +317,8 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         period=january,
         creator=creator,
         approver=approver,
+        journal_creator=journal_creator,
+        journal_poster=journal_poster,
         debit_account=debit_account,
         payable_account=payable_account,
         amount=Decimal("100.00"),
@@ -323,7 +338,9 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
     )
     await db_session.commit()
 
+    audit_count_before = await db_session.scalar(select(func.count(AuditLog.id)))
     checklist = await FiscalPeriodService(db_session).close_checklist(organization_id, january.id)
+    audit_count_after = await db_session.scalar(select(func.count(AuditLog.id)))
     response = FiscalPeriodCloseChecklistResponse.model_validate(checklist)
     checks = {check.code: check for check in response.checks}
 
@@ -338,6 +355,7 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
     assert all(check.blocks_close for check in response.checks if check.severity == "BLOCKER")
     assert all(not check.blocks_close for check in response.checks if check.severity == "REVIEW")
     assert january.status == FiscalPeriodStatus.OPEN
+    assert audit_count_after == audit_count_before
 
 
 @pytest.mark.asyncio
