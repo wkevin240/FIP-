@@ -328,3 +328,10 @@ async def test_close_checklist_has_no_review_items_when_period_has_no_supplier_i
     assert checklist["ledger_gate_passed"] is True
     assert checklist["review_required"] is False
     assert all(check["passed"] for check in checklist["checks"])
+
+
+def test_close_checklist_route_is_registered():
+    from app.main import app
+
+    expected_path = "/api/v1/accounting/fiscal-periods/{period_id}/close-checklist"
+    assert any(route.path == expected_path for route in app.routes)
