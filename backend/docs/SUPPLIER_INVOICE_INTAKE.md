@@ -311,3 +311,26 @@ as `payment_reversed`; it is not conflated with bank-reconciliation status.
 The endpoint is tenant-scoped and uses the existing
 `supplier_payment_reconciliation:read` permission. It is read-only and does
 not append AuditLog events.
+
+
+### Cross-domain customer/supplier ledger-link exclusivity
+
+The PostgreSQL integration suite also exercises the shared journal-entry claim
+across Accounts Receivable and Accounts Payable. It prepares one already-POSTED,
+balanced journal entry whose two bank-account lines satisfy the respective
+customer-inflow and supplier-outflow link contracts, then starts the actual AR
+and AP ledger-link services in independent PostgreSQL sessions.
+
+A third session holds the journal_entries row lock while both link requests
+start. The test inspects pg_stat_activity and pg_blocking_pids to prove that
+both requests are waiting in the same journal-entry row-lock queue before
+releasing it (one waiter can be queued behind the other).
+Exactly one link and its corresponding AuditLog event may persist; the losing
+domain must return HTTP 409. The final AuditLog hash chain is verified.
+
+This is a concurrency/integrity test, not a claim that one real-world business
+event can simultaneously represent a customer receipt and a supplier payment.
+All fixtures are isolated to a generated test tenant and removed after the test.
+The test proves the database serialization and cross-domain exclusivity
+mechanism; it does not replace independent accounting review of the journal's
+business substance.

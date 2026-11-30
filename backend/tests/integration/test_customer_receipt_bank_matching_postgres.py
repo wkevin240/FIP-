@@ -2616,3 +2616,569 @@ async def test_postgres_customer_reconciliation_portfolio_summary_keeps_accounts
             {"organization_id": context["organization_id"]},
         )
         assert audit_count_after == audit_count_before
+
+
+@pytest.mark.asyncio
+async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_journal_entry():
+    """A posted journal entry can be claimed by AR or AP, never by both concurrently."""
+    from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
+    from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
+
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    suffix = uuid4().hex
+    bank_date = date(2026, 11, 20)
+    amount = Decimal("100.00")
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+        pool_size=4,
+        max_overflow=0,
+    )
+    session_factory = async_sessionmaker(
+        engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+
+    organization_id: str | None = None
+    lock_session: AsyncSession | None = None
+    lock_released = False
+    tasks: list[asyncio.Task] = []
+
+    try:
+        async with session_factory() as setup_session:
+            receipt_reference = f"AR-CROSS-DOMAIN-{suffix[:12].upper()}"
+            context = await create_bank_context(
+                setup_session,
+                suffix,
+                reference=receipt_reference,
+                amount=amount,
+                transaction_date=bank_date,
+            )
+            organization_id = context["organization_id"]
+            ar_bank_ledger_account_id = await setup_session.scalar(
+                text(
+                    "SELECT ledger_account_id FROM treasury_bank_accounts "
+                    "WHERE organization_id = :organization_id AND id = :bank_account_id"
+                ),
+                {"organization_id": organization_id, "bank_account_id": context["bank_account_id"]},
+            )
+            assert ar_bank_ledger_account_id is not None
+            receipt_id = await add_receipt(
+                setup_session,
+                context,
+                suffix=f"{suffix}-cross-domain",
+                receipt_number=receipt_reference,
+                amount=amount,
+                receipt_date=bank_date,
+                currency_code="XAF",
+            )
+            confirmer_id = await add_matching_actor(
+                setup_session,
+                organization_id,
+                f"{suffix}-cross-domain-confirmer",
+                role="MANAGER",
+            )
+            ar_transaction_id = f"match-transaction-{suffix}-initial"
+            ar_reconciliation = CustomerReceiptReconciliationService(setup_session)
+            ar_proposal = await ar_reconciliation.propose(
+                organization_id,
+                context["actor_id"],
+                context["bank_account_id"],
+                ar_transaction_id,
+                receipt_id,
+                f"cross-domain-ar-proposal-{suffix}",
+            )
+            ar_confirmation = await ar_reconciliation.confirm(
+                organization_id,
+                confirmer_id,
+                context["bank_account_id"],
+                ar_transaction_id,
+                ar_proposal["id"],
+                f"cross-domain-ar-confirm-{suffix}",
+            )
+
+            supplier_id = f"cross-domain-supplier-{suffix}"
+            ap_bank_ledger_account_id = f"cross-domain-ap-bank-ledger-{suffix}"
+            ap_bank_account_id = f"cross-domain-ap-bank-{suffix}"
+            payment_id = f"cross-domain-payment-{suffix}"
+            payment_reference = f"AP-CROSS-DOMAIN-{suffix[:12].upper()}"
+            ap_import_id = f"cross-domain-ap-import-{suffix}"
+            ap_transaction_id = f"cross-domain-ap-transaction-{suffix}"
+            ap_external_id = f"AP-CROSS-DOMAIN-EXT-{suffix[:12].upper()}"
+            ap_source_content = f"temporary AP statement bytes {suffix}".encode("utf-8")
+            ap_content_hash = hashlib.sha256(ap_source_content).hexdigest()
+            ap_row_hash = hashlib.sha256(
+                f"temporary AP statement row {suffix}".encode("utf-8")
+            ).hexdigest()
+
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO suppliers (
+                        id, organization_id, code, legal_name, is_active, created_by, updated_by
+                    ) VALUES (
+                        :id, :organization_id, :code, 'Temporary cross-domain supplier',
+                        TRUE, :actor_id, :actor_id
+                    )
+                    """
+                ),
+                {
+                    "id": supplier_id,
+                    "organization_id": organization_id,
+                    "code": f"CD{suffix[:10].upper()}",
+                    "actor_id": context["actor_id"],
+                },
+            )
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO accounts (
+                        id, organization_id, code, name, is_active,
+                        account_type, level, path
+                    ) VALUES (
+                        :id, :organization_id, :code, 'Temporary AP bank ledger account',
+                        TRUE, 'ASSET', 1, '/TEST/CROSS-DOMAIN/AP-BANK/'
+                    )
+                    """
+                ),
+                {
+                    "id": ap_bank_ledger_account_id,
+                    "organization_id": organization_id,
+                    "code": f"AP{suffix[:10].upper()}",
+                },
+            )
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO treasury_bank_accounts (
+                        id, organization_id, ledger_account_id, bank_name,
+                        account_name, currency_code, is_active, created_by
+                    ) VALUES (
+                        :id, :organization_id, :ledger_account_id, 'Integration bank',
+                        'Temporary AP account', 'XAF', TRUE, :actor_id
+                    )
+                    """
+                ),
+                {
+                    "id": ap_bank_account_id,
+                    "organization_id": organization_id,
+                    "ledger_account_id": ap_bank_ledger_account_id,
+                    "actor_id": context["actor_id"],
+                },
+            )
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO supplier_payments (
+                        id, organization_id, supplier_id, payment_reference, payment_date,
+                        currency_code, amount, payment_method, idempotency_key, created_by
+                    ) VALUES (
+                        :id, :organization_id, :supplier_id, :payment_reference, :payment_date,
+                        'XAF', :amount, 'BANK_TRANSFER', :idempotency_key, :actor_id
+                    )
+                    """
+                ),
+                {
+                    "id": payment_id,
+                    "organization_id": organization_id,
+                    "supplier_id": supplier_id,
+                    "payment_reference": payment_reference,
+                    "payment_date": bank_date,
+                    "amount": amount,
+                    "idempotency_key": f"cross-domain-payment-key-{suffix}",
+                    "actor_id": context["actor_id"],
+                },
+            )
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO bank_statement_imports (
+                        id, organization_id, treasury_bank_account_id, imported_by_user_id,
+                        idempotency_key, content_hash, source_filename, source_content,
+                        source_size_bytes, format_version, row_count, imported_count,
+                        duplicate_count, status
+                    ) VALUES (
+                        :id, :organization_id, :bank_account_id, :actor_id, :idempotency_key,
+                        :content_hash, 'temporary-ap-cross-domain.csv', :source_content,
+                        :source_size_bytes, 'CSV_V1', 1, 1, 0, 'COMPLETED'
+                    )
+                    """
+                ),
+                {
+                    "id": ap_import_id,
+                    "organization_id": organization_id,
+                    "bank_account_id": ap_bank_account_id,
+                    "actor_id": context["actor_id"],
+                    "idempotency_key": f"cross-domain-ap-import-key-{suffix}",
+                    "content_hash": ap_content_hash,
+                    "source_content": ap_source_content,
+                    "source_size_bytes": len(ap_source_content),
+                },
+            )
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO bank_transactions (
+                        id, organization_id, treasury_bank_account_id, source_import_id,
+                        transaction_date, value_date, amount, description, reference,
+                        external_id, row_hash
+                    ) VALUES (
+                        :id, :organization_id, :bank_account_id, :import_id,
+                        :transaction_date, NULL, :amount, 'Temporary AP debit',
+                        :reference, :external_id, :row_hash
+                    )
+                    """
+                ),
+                {
+                    "id": ap_transaction_id,
+                    "organization_id": organization_id,
+                    "bank_account_id": ap_bank_account_id,
+                    "import_id": ap_import_id,
+                    "transaction_date": bank_date,
+                    "amount": -amount,
+                    "reference": payment_reference,
+                    "external_id": ap_external_id,
+                    "row_hash": ap_row_hash,
+                },
+            )
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO bank_statement_import_lines (
+                        id, organization_id, statement_import_id, line_number,
+                        external_id, bank_transaction_id, row_hash, status
+                    ) VALUES (
+                        :id, :organization_id, :import_id, 2,
+                        :external_id, :transaction_id, :row_hash, 'IMPORTED'
+                    )
+                    """
+                ),
+                {
+                    "id": f"cross-domain-ap-line-{suffix}",
+                    "organization_id": organization_id,
+                    "import_id": ap_import_id,
+                    "external_id": ap_external_id,
+                    "transaction_id": ap_transaction_id,
+                    "row_hash": ap_row_hash,
+                },
+            )
+
+            ap_reconciliation = SupplierPaymentReconciliationService(setup_session)
+            ap_proposal = await ap_reconciliation.propose(
+                organization_id,
+                context["actor_id"],
+                payment_id,
+                ap_transaction_id,
+                f"cross-domain-ap-proposal-{suffix}",
+            )
+            ap_confirmation = await ap_reconciliation.confirm(
+                organization_id,
+                confirmer_id,
+                payment_id,
+                ap_transaction_id,
+                ap_proposal["id"],
+                f"cross-domain-ap-confirm-{suffix}",
+            )
+
+            fiscal_year_id = f"cross-domain-year-{suffix}"
+            fiscal_period_id = f"cross-domain-period-{suffix}"
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO fiscal_years (
+                        id, name, start_date, end_date, organization_id, status,
+                        created_at, updated_at
+                    ) VALUES (
+                        :id, 'FY-2026', '2026-01-01', '2026-12-31',
+                        :organization_id, 'OPEN', NOW(), NOW()
+                    )
+                    """
+                ),
+                {"id": fiscal_year_id, "organization_id": organization_id},
+            )
+            await setup_session.execute(
+                text(
+                    """
+                    INSERT INTO fiscal_periods (
+                        id, name, start_date, end_date, status, fiscal_year_id,
+                        organization_id, created_at, updated_at
+                    ) VALUES (
+                        :id, 'November-2026', '2026-11-01', '2026-11-30', 'OPEN',
+                        :fiscal_year_id, :organization_id, NOW(), NOW()
+                    )
+                    """
+                ),
+                {
+                    "id": fiscal_period_id,
+                    "fiscal_year_id": fiscal_year_id,
+                    "organization_id": organization_id,
+                },
+            )
+            poster_id = await add_matching_actor(
+                setup_session,
+                organization_id,
+                f"{suffix}-cross-domain-poster",
+                role="ACCOUNTANT",
+            )
+            journal_entry = await JournalEntryService(setup_session).create(
+                organization_id,
+                context["actor_id"],
+                JournalEntryCreate(
+                    fiscal_period_id=fiscal_period_id,
+                    entry_date=bank_date,
+                    reference=f"CD-{suffix[:12].upper()}",
+                    description="Temporary cross-domain ledger-link concurrency fixture",
+                    idempotency_key=f"cross-domain-journal-{suffix}",
+                    lines=[
+                        JournalEntryLineCreate(
+                            account_id=ar_bank_ledger_account_id,
+                            debit=amount,
+                            credit=Decimal("0.00"),
+                        ),
+                        JournalEntryLineCreate(
+                            account_id=ap_bank_ledger_account_id,
+                            debit=Decimal("0.00"),
+                            credit=amount,
+                        ),
+                    ],
+                ),
+            )
+            await JournalEntryService(setup_session).post(
+                organization_id,
+                journal_entry.id,
+                poster_id,
+            )
+            await setup_session.commit()
+
+        lock_session = session_factory()
+        lock_backend_pid = int(
+            await lock_session.scalar(text("SELECT pg_backend_pid()"))
+        )
+        await lock_session.execute(
+            text(
+                """
+                SELECT id FROM journal_entries
+                 WHERE organization_id = :organization_id
+                   AND id = :journal_entry_id
+                 FOR UPDATE
+                """
+            ),
+            {
+                "organization_id": organization_id,
+                "journal_entry_id": journal_entry.id,
+            },
+        )
+
+        start = asyncio.Event()
+        ready: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+
+        async def link_customer_receipt():
+            async with session_factory() as session:
+                backend_pid = int(await session.scalar(text("SELECT pg_backend_pid()")))
+                await ready.put(("customer", backend_pid))
+                await start.wait()
+                try:
+                    result = await CustomerReceiptLedgerLinkService(session).link_posted_entry(
+                        organization_id,
+                        context["actor_id"],
+                        context["bank_account_id"],
+                        ar_transaction_id,
+                        ar_confirmation["id"],
+                        journal_entry.id,
+                        f"cross-domain-ar-link-{suffix}",
+                    )
+                    return "customer", backend_pid, result
+                except HTTPException as exc:
+                    return "customer", backend_pid, exc.status_code
+
+        async def link_supplier_payment():
+            async with session_factory() as session:
+                backend_pid = int(await session.scalar(text("SELECT pg_backend_pid()")))
+                await ready.put(("supplier", backend_pid))
+                await start.wait()
+                try:
+                    result = await SupplierPaymentLedgerLinkService(session).link_posted_entry(
+                        organization_id,
+                        context["actor_id"],
+                        payment_id,
+                        ap_transaction_id,
+                        ap_confirmation["id"],
+                        journal_entry.id,
+                        f"cross-domain-ap-link-{suffix}",
+                    )
+                    return "supplier", backend_pid, result
+                except HTTPException as exc:
+                    return "supplier", backend_pid, exc.status_code
+
+        tasks = [
+            asyncio.create_task(link_customer_receipt()),
+            asyncio.create_task(link_supplier_payment()),
+        ]
+        ready_items = [await asyncio.wait_for(ready.get(), timeout=8) for _ in range(2)]
+        assert {name for name, _ in ready_items} == {"customer", "supplier"}
+        backend_pids = [pid for _, pid in ready_items]
+        assert len(set(backend_pids)) == 2
+        assert lock_backend_pid not in backend_pids
+
+        start.set()
+        deadline = asyncio.get_running_loop().time() + 10
+        blockers_by_pid: dict[int, list[int]] = {}
+        async with session_factory() as observer:
+            while asyncio.get_running_loop().time() < deadline:
+                blockers_by_pid.clear()
+                for backend_pid in backend_pids:
+                    wait_state = (
+                        await observer.execute(
+                            text(
+                                """
+                                SELECT wait_event_type, pg_blocking_pids(pid) AS blocking_pids
+                                  FROM pg_stat_activity
+                                 WHERE pid = :pid
+                                """
+                            ),
+                            {"pid": backend_pid},
+                        )
+                    ).mappings().one_or_none()
+                    if (
+                        wait_state is not None
+                        and wait_state["wait_event_type"] == "Lock"
+                    ):
+                        blockers_by_pid[backend_pid] = list(wait_state["blocking_pids"] or [])
+                all_waiting_on_same_lock_queue = (
+                    set(blockers_by_pid) == set(backend_pids)
+                    and lock_backend_pid
+                    in {blocker for blockers in blockers_by_pid.values() for blocker in blockers}
+                    and all(
+                        any(
+                            blocker == lock_backend_pid or blocker in backend_pids
+                            for blocker in blockers_by_pid[backend_pid]
+                        )
+                        for backend_pid in backend_pids
+                    )
+                )
+                if all_waiting_on_same_lock_queue:
+                    break
+                await asyncio.sleep(0.02)
+
+        assert (
+            set(blockers_by_pid) == set(backend_pids)
+            and lock_backend_pid
+            in {blocker for blockers in blockers_by_pid.values() for blocker in blockers}
+            and all(
+                any(
+                    blocker == lock_backend_pid or blocker in backend_pids
+                    for blocker in blockers_by_pid[backend_pid]
+                )
+                for backend_pid in backend_pids
+            )
+        ), (
+            "Both domain services must be waiting in the same journal_entries "
+            f"lock queue before either insert is allowed; observed blockers={blockers_by_pid}"
+        )
+        await lock_session.commit()
+        lock_released = True
+
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=30,
+        )
+        unexpected = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+        assert not unexpected, unexpected
+        successes = [
+            outcome for outcome in outcomes
+            if isinstance(outcome, tuple) and isinstance(outcome[2], dict)
+        ]
+        conflicts = [
+            outcome for outcome in outcomes
+            if isinstance(outcome, tuple) and outcome[2] == 409
+        ]
+        assert len(successes) == 1, outcomes
+        assert len(conflicts) == 1, outcomes
+
+        async with session_factory() as verify_session:
+            customer_link_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*) FROM bank_reconciliation_ledger_links
+                     WHERE organization_id = :organization_id
+                       AND journal_entry_id = :journal_entry_id
+                    """
+                ),
+                {"organization_id": organization_id, "journal_entry_id": journal_entry.id},
+            )
+            supplier_link_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*) FROM supplier_payment_bank_reconciliation_ledger_links
+                     WHERE organization_id = :organization_id
+                       AND journal_entry_id = :journal_entry_id
+                    """
+                ),
+                {"organization_id": organization_id, "journal_entry_id": journal_entry.id},
+            )
+            customer_audit_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*) FROM audit_logs
+                     WHERE organization_id = :organization_id
+                       AND action = 'BANK_RECONCILIATION_LEDGER_LINKED'
+                    """
+                ),
+                {"organization_id": organization_id},
+            )
+            supplier_audit_count = await verify_session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*) FROM audit_logs
+                     WHERE organization_id = :organization_id
+                       AND action = 'SUPPLIER_PAYMENT_BANK_RECONCILIATION_LEDGER_LINKED'
+                    """
+                ),
+                {"organization_id": organization_id},
+            )
+            audit_valid, _ = await AuditLogRepository(
+                verify_session
+            ).inspect_organization_chain(organization_id)
+
+        assert customer_link_count + supplier_link_count == 1
+        assert customer_audit_count + supplier_audit_count == 1
+        assert audit_valid is True
+        if customer_link_count == 1:
+            assert supplier_link_count == 0
+            assert customer_audit_count == 1
+            assert supplier_audit_count == 0
+            assert successes[0][0] == "customer"
+        else:
+            assert customer_link_count == 0
+            assert supplier_link_count == 1
+            assert customer_audit_count == 0
+            assert supplier_audit_count == 1
+            assert successes[0][0] == "supplier"
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if lock_session is not None:
+            if not lock_released:
+                try:
+                    await lock_session.rollback()
+                except Exception:
+                    pass
+            await lock_session.close()
+        if organization_id is not None:
+            await cleanup_committed_test_tenant(engine, organization_id)
+        await engine.dispose()
