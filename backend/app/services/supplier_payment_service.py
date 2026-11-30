@@ -80,12 +80,21 @@ class SupplierPaymentService:
             await self.session.execute(
                 select(
                     SupplierPayment,
+                    Supplier.code,
+                    Supplier.legal_name,
                     SupplierPaymentReversal.id,
                     SupplierPaymentReversal.reversed_at,
                     SupplierPaymentReversal.reason,
                     SupplierPaymentReversal.reversed_by,
                     allocation_summary.c.allocated_amount,
                     allocation_summary.c.allocation_count,
+                )
+                .join(
+                    Supplier,
+                    and_(
+                        Supplier.organization_id == SupplierPayment.organization_id,
+                        Supplier.id == SupplierPayment.supplier_id,
+                    ),
                 )
                 .outerjoin(
                     SupplierPaymentReversal,
@@ -112,6 +121,8 @@ class SupplierPaymentService:
 
         (
             payment,
+            current_supplier_code,
+            current_supplier_name,
             reversal_id,
             reversed_at,
             reversal_reason,
@@ -144,6 +155,13 @@ class SupplierPaymentService:
             "id": payment.id,
             "organization_id": payment.organization_id,
             "supplier_id": payment.supplier_id,
+            "supplier_code": payment.supplier_code_snapshot or current_supplier_code,
+            "supplier_name": payment.supplier_name_snapshot or current_supplier_name,
+            "supplier_identity_source": (
+                "PAYMENT_SNAPSHOT"
+                if payment.supplier_code_snapshot is not None
+                else "CURRENT_SUPPLIER_MASTER"
+            ),
             "payment_reference": payment.payment_reference,
             "payment_date": payment.payment_date,
             "currency_code": payment.currency_code,
@@ -332,8 +350,12 @@ class SupplierPaymentService:
         statement = (
             select(
                 SupplierPayment,
-                Supplier.code,
-                Supplier.legal_name,
+                func.coalesce(SupplierPayment.supplier_code_snapshot, Supplier.code).label("supplier_code"),
+                func.coalesce(SupplierPayment.supplier_name_snapshot, Supplier.legal_name).label("supplier_name"),
+                case(
+                    (SupplierPayment.supplier_code_snapshot.is_not(None), "PAYMENT_SNAPSHOT"),
+                    else_="CURRENT_SUPPLIER_MASTER",
+                ).label("supplier_identity_source"),
                 SupplierPaymentReversal.id,
                 SupplierPaymentReversal.reversed_at,
                 SupplierPaymentReversal.reason,
@@ -404,6 +426,7 @@ class SupplierPaymentService:
             payment,
             supplier_code,
             supplier_name,
+            supplier_identity_source,
             reversal_id,
             reversed_at,
             reversal_reason,
@@ -435,6 +458,7 @@ class SupplierPaymentService:
                     "supplier_id": payment.supplier_id,
                     "supplier_code": supplier_code,
                     "supplier_name": supplier_name,
+                    "supplier_identity_source": supplier_identity_source,
                     "payment_reference": payment.payment_reference,
                     "payment_date": payment.payment_date,
                     "currency_code": payment.currency_code,
@@ -517,6 +541,8 @@ class SupplierPaymentService:
         payment = SupplierPayment(
             organization_id=organization_id,
             supplier_id=data.supplier_id,
+            supplier_code_snapshot=supplier.code,
+            supplier_name_snapshot=supplier.legal_name,
             payment_reference=data.payment_reference,
             payment_date=data.payment_date,
             currency_code=data.currency_code,
@@ -535,6 +561,8 @@ class SupplierPaymentService:
                 entity_id=payment.id,
                 payload={
                     "supplier_id": payment.supplier_id,
+                    "supplier_code_snapshot": payment.supplier_code_snapshot,
+                    "supplier_name_snapshot": payment.supplier_name_snapshot,
                     "payment_reference": payment.payment_reference,
                     "payment_date": payment.payment_date,
                     "currency_code": payment.currency_code,
