@@ -498,7 +498,6 @@ def upgrade() -> None:
             v_organization_id text;
             v_coding_id text;
             v_status text;
-            v_account_type text;
             v_account_active boolean;
         BEGIN
             IF TG_OP = 'DELETE' THEN
