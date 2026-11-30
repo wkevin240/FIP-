@@ -1,5 +1,6 @@
 import os
 import uuid
+from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
@@ -13,6 +14,19 @@ async def _connection() -> asyncpg.Connection:
         password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
         database=os.getenv("POSTGRES_DB", "fip_db"),
     )
+
+
+
+
+
+@asynccontextmanager
+async def _isolated(conn: asyncpg.Connection):
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        yield
+    finally:
+        await transaction.rollback()
 
 
 async def _insert_user(conn: asyncpg.Connection, organization_id: str, role: str, label: str) -> str:
@@ -259,7 +273,7 @@ async def test_supplier_invoice_accounting_coding_schema_and_guards_are_deployed
 async def test_supplier_invoice_accounting_coding_is_tenant_scoped_and_immutable_after_approval() -> None:
     conn = await _connection()
     try:
-        async with conn.transaction():
+        async with _isolated(conn):
             fixture = await _insert_coding_fixture(conn)
             await conn.execute(
                 """
@@ -320,7 +334,7 @@ async def test_supplier_invoice_accounting_coding_is_tenant_scoped_and_immutable
 async def test_supplier_invoice_accounting_coding_rejects_incomplete_subtotal_allocation() -> None:
     conn = await _connection()
     try:
-        async with conn.transaction():
+        async with _isolated(conn):
             fixture = await _insert_coding_fixture(conn)
             with pytest.raises(asyncpg.PostgresError, match="must equal the invoice subtotal"):
                 async with conn.transaction():
@@ -343,7 +357,7 @@ async def test_supplier_invoice_accounting_coding_rejects_incomplete_subtotal_al
 async def test_active_supplier_invoice_coding_blocks_invoice_cancellation() -> None:
     conn = await _connection()
     try:
-        async with conn.transaction():
+        async with _isolated(conn):
             fixture = await _insert_coding_fixture(conn)
             with pytest.raises(asyncpg.PostgresError, match="active accounting coding cannot be cancelled"):
                 async with conn.transaction():
@@ -364,7 +378,7 @@ async def test_active_supplier_invoice_coding_blocks_invoice_cancellation() -> N
 async def test_active_supplier_invoice_coding_is_unique_per_invoice() -> None:
     conn = await _connection()
     try:
-        async with conn.transaction():
+        async with _isolated(conn):
             fixture = await _insert_coding_fixture(conn)
             with pytest.raises(asyncpg.PostgresError):
                 async with conn.transaction():
@@ -397,7 +411,7 @@ async def test_active_supplier_invoice_coding_is_unique_per_invoice() -> None:
 async def test_supplier_invoice_coding_rejects_cross_tenant_debit_account() -> None:
     conn = await _connection()
     try:
-        async with conn.transaction():
+        async with _isolated(conn):
             fixture = await _insert_coding_fixture(conn)
             foreign_organization_id = str(uuid.uuid4())
             await conn.execute(
