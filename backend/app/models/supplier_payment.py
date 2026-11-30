@@ -30,6 +30,12 @@ class SupplierPayment(Base):
         ),
         CheckConstraint("amount > 0", name="ck_supplier_payment_amount_positive"),
         CheckConstraint(
+            "(supplier_code_snapshot IS NULL AND supplier_name_snapshot IS NULL) OR "
+            "(supplier_code_snapshot IS NOT NULL AND length(trim(supplier_code_snapshot)) > 0 "
+            "AND supplier_name_snapshot IS NOT NULL AND length(trim(supplier_name_snapshot)) > 0)",
+            name="ck_supplier_payment_identity_snapshot_pair",
+        ),
+        CheckConstraint(
             "payment_method IN ('BANK_TRANSFER','CASH','CHEQUE','MOBILE_MONEY','OTHER')",
             name="ck_supplier_payment_method",
         ),
@@ -41,6 +47,8 @@ class SupplierPayment(Base):
 
     organization_id = Column(String, ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False, index=True)
     supplier_id = Column(String, nullable=False, index=True)
+    supplier_code_snapshot = Column(String(50), nullable=True)
+    supplier_name_snapshot = Column(String(255), nullable=True)
     payment_reference = Column(String(128), nullable=False)
     payment_date = Column(Date, nullable=False, index=True)
     currency_code = Column(String(3), nullable=False)
