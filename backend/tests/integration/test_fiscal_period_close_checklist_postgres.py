@@ -17,9 +17,12 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.schemas.accounting.fiscal_period import FiscalPeriodCloseChecklistResponse
+from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntryLineCreate
 from app.services.accounting.fiscal_period_service import FiscalPeriodService
+from app.services.accounting.journal_entry_service import JournalEntryService
 from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
 from app.services.treasury.customer_receipt_reconciliation_service import CustomerReceiptReconciliationService
+from app.services.treasury.customer_receipt_ledger_link_service import CustomerReceiptLedgerLinkService
 
 
 @asynccontextmanager
@@ -170,6 +173,8 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
         actor_id = f"close-treasury-user-{suffix}"
         checker_id = f"close-treasury-checker-{suffix}"
         reverser_id = f"close-treasury-reverser-{suffix}"
+        poster_id = f"close-treasury-poster-{suffix}"
+        linker_id = f"close-treasury-linker-{suffix}"
         account_id = f"close-treasury-ledger-account-{suffix}"
         bank_account_id = f"close-treasury-bank-account-{suffix}"
         import_id = f"close-treasury-import-{suffix}"
@@ -181,8 +186,8 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
         await session.execute(
             text(
                 """
-                INSERT INTO organizations (id, name, is_active)
-                VALUES (:id, :name, TRUE)
+                INSERT INTO organizations (id, name, is_active, functional_currency_code)
+                VALUES (:id, :name, TRUE, 'XAF')
                 """
             ),
             {"id": organization_id, "name": organization_id},
@@ -191,6 +196,8 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
             (actor_id, f"{actor_id}@example.invalid", "Close checklist proposal actor"),
             (checker_id, f"{checker_id}@example.invalid", "Close checklist confirmation actor"),
             (reverser_id, f"{reverser_id}@example.invalid", "Close checklist reversal actor"),
+            (poster_id, f"{poster_id}@example.invalid", "Close checklist journal poster"),
+            (linker_id, f"{linker_id}@example.invalid", "Close checklist ledger linker"),
         ):
             await session.execute(
                 text(
@@ -449,13 +456,71 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
             confirmed_receipt_id,
             f"receipt-confirmed-proposal-{suffix}",
         )
-        await receipt_reconciliation.confirm(
+        receipt_confirmation = await receipt_reconciliation.confirm(
             organization_id,
             checker_id,
             bank_account_id,
             movement_ids["receipt-confirmed"],
             receipt_proposal["id"],
             f"receipt-confirmed-decision-{suffix}",
+        )
+
+        # Create and post a balanced journal, then link it to the confirmed receipt.
+        counterpart_account_id = f"close-treasury-counterpart-{suffix}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active,
+                    account_type, level, path
+                ) VALUES (
+                    :id, :organization_id, :code, 'Receipt counterpart account',
+                    TRUE, 'LIABILITY', 1, '/RECEIPT/'
+                )
+                """
+            ),
+            {
+                "id": counterpart_account_id,
+                "organization_id": organization_id,
+                "code": f"R{suffix[:12].upper()}",
+            },
+        )
+        journal_entry = await JournalEntryService(session).create(
+            organization_id,
+            actor_id,
+            JournalEntryCreate(
+                fiscal_period_id=period_id,
+                entry_date=date(2026, 1, 12),
+                reference=f"RCPT-{suffix[:12].upper()}",
+                description="Posted receipt journal for Treasury close checklist",
+                idempotency_key=f"close-treasury-journal-{suffix}",
+                lines=[
+                    JournalEntryLineCreate(
+                        account_id=account_id,
+                        debit=Decimal("125.00"),
+                        credit=Decimal("0.00"),
+                    ),
+                    JournalEntryLineCreate(
+                        account_id=counterpart_account_id,
+                        debit=Decimal("0.00"),
+                        credit=Decimal("125.00"),
+                    ),
+                ],
+            ),
+        )
+        await JournalEntryService(session).post(
+            organization_id,
+            journal_entry.id,
+            poster_id,
+        )
+        await CustomerReceiptLedgerLinkService(session).link_posted_entry(
+            organization_id,
+            linker_id,
+            bank_account_id,
+            movement_ids["receipt-confirmed"],
+            receipt_confirmation["id"],
+            journal_entry.id,
+            f"close-treasury-ledger-link-{suffix}",
         )
 
         # Reverse a previously confirmed receipt match with a third actor.
@@ -509,7 +574,7 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
         other_import_id = f"close-treasury-other-import-{suffix}"
         await session.execute(
             text(
-                "INSERT INTO organizations (id, name, is_active) VALUES (:id, :name, TRUE)"
+                "INSERT INTO organizations (id, name, is_active, functional_currency_code) VALUES (:id, :name, TRUE, 'XAF')"
             ),
             {"id": other_org_id, "name": other_org_id},
         )
@@ -637,7 +702,7 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
         assert response.ledger_gate_passed is True
         assert response.review_required is True
         assert checks["BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH"].count == 3
-        assert checks["CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK"].count == 2
+        assert checks["CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK"].count == 1
         assert checks["BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH"].scope == "TREASURY"
         assert checks["CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK"].scope == "TREASURY"
         assert checks["BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH"].blocks_close is False
