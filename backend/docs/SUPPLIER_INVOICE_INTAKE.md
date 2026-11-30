@@ -323,7 +323,8 @@ and AP ledger-link services in independent PostgreSQL sessions.
 
 A third session holds the journal_entries row lock while both link requests
 start. The test inspects pg_stat_activity and pg_blocking_pids to prove that
-both requests are waiting on that same journal-entry row before releasing it.
+both requests are waiting in the same journal-entry row-lock queue before
+releasing it (one waiter can be queued behind the other).
 Exactly one link and its corresponding AuditLog event may persist; the losing
 domain must return HTTP 409. The final AuditLog hash chain is verified.
 
