@@ -304,7 +304,7 @@ A read-only status endpoint is available at
 the payment, its latest reconciliation event, the associated bank transaction,
 the latest ledger link and the linked journal-entry status in one SQL statement,
 so concurrent decisions cannot be combined into a mixed read-committed snapshot.
-It reports `UNMATCHED`, `PROPOSAL_PENDING`, `REJECTED`,
+It reports `NOT_APPLICABLE` for non-bank payment methods, plus `UNMATCHED`, `PROPOSAL_PENDING`, `REJECTED`,
 `CONFIRMED_NOT_LINKED`, `LINKED_TO_POSTED_ENTRY`,
 `LINKED_ENTRY_REVERSED` or `REVERSED`. Payment reversal is exposed separately
 as `payment_reversed`; it is not conflated with bank-reconciliation status.
