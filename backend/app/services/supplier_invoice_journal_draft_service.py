@@ -6,7 +6,7 @@ import uuid
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -256,29 +256,31 @@ class SupplierInvoiceJournalDraftService:
                 detail="All approved coding accounts must remain active and belong to this organization",
             )
 
-        existing_invoice_links = list(
-            await self.session.scalars(
-                select(SupplierInvoiceJournalDraft).where(
-                    SupplierInvoiceJournalDraft.organization_id == organization_id,
-                    SupplierInvoiceJournalDraft.invoice_id == invoice_id,
-                )
+        latest_void_event_type = (
+            select(SupplierInvoiceJournalDraftVoidEvent.event_type)
+            .where(
+                SupplierInvoiceJournalDraftVoidEvent.organization_id
+                == SupplierInvoiceJournalDraft.organization_id,
+                SupplierInvoiceJournalDraftVoidEvent.draft_id == SupplierInvoiceJournalDraft.id,
             )
+            .order_by(SupplierInvoiceJournalDraftVoidEvent.sequence_number.desc())
+            .limit(1)
+            .scalar_subquery()
         )
-        for previous_draft in existing_invoice_links:
-            last_event_type = await self.session.scalar(
-                select(SupplierInvoiceJournalDraftVoidEvent.event_type)
-                .where(
-                    SupplierInvoiceJournalDraftVoidEvent.organization_id == organization_id,
-                    SupplierInvoiceJournalDraftVoidEvent.draft_id == previous_draft.id,
-                )
-                .order_by(SupplierInvoiceJournalDraftVoidEvent.sequence_number.desc())
-                .limit(1)
+        active_invoice_draft_id = await self.session.scalar(
+            select(SupplierInvoiceJournalDraft.id)
+            .where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.invoice_id == invoice_id,
+                func.coalesce(latest_void_event_type, "") != "VOID_APPROVED",
             )
-            if last_event_type != "VOID_APPROVED":
-                raise HTTPException(
-                    status_code=409,
-                    detail="Supplier invoice already has an active or unresolved journal draft",
-                )
+            .limit(1)
+        )
+        if active_invoice_draft_id is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Supplier invoice already has an active or unresolved journal draft",
+            )
 
         journal_idempotency_key = f"ap-invoice:{normalized_key}"
         existing_journal = await self.session.scalar(
