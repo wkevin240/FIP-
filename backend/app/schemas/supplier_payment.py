@@ -136,8 +136,8 @@ class SupplierPaymentBankMatchCandidate(BaseModel):
     source_format_version: str
     source_content_hash: str
     source_available: bool
-    source_line_number: int | None
-    source_row_hash: str | None
+    source_line_number: int | None = Field(ge=2)
+    source_row_hash: str | None = Field(pattern=r"^[0-9a-f]{64}$")
     source_line_status: Literal["IMPORTED", "DUPLICATE"] | None
     source_line_available: bool
     transaction_date: date
@@ -175,7 +175,6 @@ class SupplierPaymentReconciliationResponse(BaseModel):
         "AMBIGUOUS",
         "REFERENCE_CONFLICT",
         "EVIDENCE_INCOMPLETE",
-        "CANDIDATE_UNAVAILABLE",
     ]
     candidate_count: int = Field(ge=0)
     candidates_truncated: bool
