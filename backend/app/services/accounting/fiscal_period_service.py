@@ -15,6 +15,10 @@ from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine, JournalEntryStatus
 from app.models.accounting.ledger_posting import LedgerPosting
+from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.customer_receipt import CustomerReceipt
+from app.models.customer_receipt_allocation import CustomerReceiptAllocation
+from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_invoice_journal_draft import SupplierInvoiceJournalDraft
 from app.models.supplier_payment_bank_reconciliation_event import (
@@ -378,6 +382,52 @@ class FiscalPeriodService:
             .scalar_subquery()
         )
 
+        draft_customer_invoices = (
+            select(func.count(CustomerInvoice.id))
+            .where(
+                CustomerInvoice.organization_id == organization_id,
+                CustomerInvoice.invoice_date >= FiscalPeriod.start_date,
+                CustomerInvoice.invoice_date <= FiscalPeriod.end_date,
+                CustomerInvoice.status == CustomerInvoiceStatus.DRAFT,
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+
+        # Match CustomerReceiptRepository.sum_allocated_for_receipt semantics:
+        # fully reversed allocations do not consume the receipt's available amount.
+        reversed_allocation_exists = (
+            select(CustomerReceiptAllocationReversal.id)
+            .where(
+                CustomerReceiptAllocationReversal.organization_id
+                == CustomerReceiptAllocation.organization_id,
+                CustomerReceiptAllocationReversal.allocation_id
+                == CustomerReceiptAllocation.id,
+            )
+            .exists()
+        )
+        active_receipt_allocated_amount = (
+            select(func.coalesce(func.sum(CustomerReceiptAllocation.amount), 0))
+            .where(
+                CustomerReceiptAllocation.organization_id == organization_id,
+                CustomerReceiptAllocation.receipt_id == CustomerReceipt.id,
+                ~reversed_allocation_exists,
+            )
+            .correlate(CustomerReceipt)
+            .scalar_subquery()
+        )
+        customer_receipts_with_unapplied_balance = (
+            select(func.count(CustomerReceipt.id))
+            .where(
+                CustomerReceipt.organization_id == organization_id,
+                CustomerReceipt.receipt_date >= FiscalPeriod.start_date,
+                CustomerReceipt.receipt_date <= FiscalPeriod.end_date,
+                CustomerReceipt.amount > active_receipt_allocated_amount,
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+
         def latest_confirmed_event_exists(event_model):
             event_alias = aliased(event_model)
             latest_alias = aliased(event_model)
@@ -501,6 +551,10 @@ class FiscalPeriodService:
                 trial_balance_row_count.label("trial_balance_row_count"),
                 trial_balance_debit.label("trial_balance_total_debit"),
                 trial_balance_credit.label("trial_balance_total_credit"),
+                draft_customer_invoices.label("draft_customer_invoices"),
+                customer_receipts_with_unapplied_balance.label(
+                    "customer_receipts_with_unapplied_balance"
+                ),
                 draft_supplier_invoices.label("draft_supplier_invoices"),
                 approved_supplier_invoices_without_posted_journal.label(
                     "approved_supplier_invoices_without_posted_journal"
@@ -597,6 +651,28 @@ class FiscalPeriodService:
                 "blocks_close": True,
                 "message": "The selected period trial balance must be balanced.",
                 "details": balance_control,
+            },
+            {
+                "code": "DRAFT_CUSTOMER_INVOICES",
+                "scope": "ACCOUNTS_RECEIVABLE",
+                "severity": "REVIEW",
+                "count": int(row["draft_customer_invoices"] or 0),
+                "passed": int(row["draft_customer_invoices"] or 0) == 0,
+                "blocks_close": False,
+                "message": "Customer invoices dated in this period are still in DRAFT and have not been issued.",
+                "details": {},
+            },
+            {
+                "code": "CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE",
+                "scope": "ACCOUNTS_RECEIVABLE",
+                "severity": "REVIEW",
+                "count": int(row["customer_receipts_with_unapplied_balance"] or 0),
+                "passed": int(row["customer_receipts_with_unapplied_balance"] or 0) == 0,
+                "blocks_close": False,
+                "message": "Customer receipts dated in this period retain an unapplied balance after excluding reversed allocations.",
+                "details": {
+                    "allocation_semantics": "Active allocations are summed per receipt; allocations with an append-only reversal are excluded. Counts are receipts, not cross-currency amounts."
+                },
             },
             {
                 "code": "DRAFT_SUPPLIER_INVOICES",
