@@ -137,38 +137,30 @@ class SupplierInvoiceAccountingCodingService:
         tax_component_account_id: str | None,
         debit_account_ids: list[str],
     ) -> None:
-        expected: dict[str, set[str]] = {
-            payable_account_id: {"LIABILITY"},
+        account_ids = {
+            payable_account_id,
+            *debit_account_ids,
+            *([tax_component_account_id] if tax_component_account_id is not None else []),
         }
-        for account_id in debit_account_ids:
-            expected.setdefault(account_id, set()).update({"ASSET", "EXPENSE"})
-        if tax_component_account_id is not None:
-            expected.setdefault(tax_component_account_id, set()).update({"ASSET", "EXPENSE"})
-
         accounts = list(
             await self.session.scalars(
                 select(Account)
                 .where(
                     Account.organization_id == organization_id,
-                    Account.id.in_(list(expected)),
+                    Account.id.in_(list(account_ids)),
                 )
                 .with_for_update()
             )
         )
         by_id = {account.id: account for account in accounts}
-        for account_id, allowed_types in expected.items():
+        for account_id in account_ids:
             account = by_id.get(account_id)
             if account is None or not account.is_active:
                 raise HTTPException(
                     status_code=422,
                     detail="All coding accounts must be active accounts belonging to this organization",
                 )
-            if account.account_type not in allowed_types:
-                if account_id == payable_account_id:
-                    detail = "Supplier payable account must be a liability account"
-                else:
-                    detail = "Debit allocation accounts must be asset or expense accounts"
-                raise HTTPException(status_code=422, detail=detail)
+
 
     async def create_coding(
         self,
