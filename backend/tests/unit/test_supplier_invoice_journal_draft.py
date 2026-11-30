@@ -12,7 +12,11 @@ from app.core.enums.accounting import FiscalPeriodStatus
 from app.core.enums.users import MembershipRole
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.supplier_invoice import SupplierInvoiceStatus
-from app.schemas.supplier_invoice_journal_draft import SupplierInvoiceJournalDraftCreate
+from app.schemas.supplier_invoice_journal_draft import (
+    SupplierInvoiceJournalDraftCreate,
+    SupplierInvoiceJournalDraftVoidDecision,
+    SupplierInvoiceJournalDraftVoidRequest,
+)
 from app.services.permission_service import PermissionService
 from app.services.supplier_invoice_journal_draft_service import SupplierInvoiceJournalDraftService
 
@@ -293,3 +297,61 @@ async def test_journal_draft_rejects_payable_account_reused_as_a_debit_allocatio
 
     assert exc_info.value.status_code == 409
     session.commit.assert_not_awaited()
+
+
+def test_journal_draft_void_routes_are_registered() -> None:
+    routes = {
+        (route.path, method)
+        for route in router.routes
+        for method in getattr(route, "methods", set())
+    }
+    assert (
+        "/{invoice_id}/accounting-journal-draft/{draft_id}/void-request",
+        "POST",
+    ) in routes
+    assert (
+        "/{invoice_id}/accounting-journal-draft/{draft_id}/void-decision",
+        "POST",
+    ) in routes
+    assert (
+        "/{invoice_id}/accounting-journal-draft/{draft_id}/void-lifecycle",
+        "GET",
+    ) in routes
+
+
+def test_journal_draft_void_permissions_preserve_maker_checker_roles() -> None:
+    assert PermissionService.role_allows(
+        MembershipRole.ACCOUNTANT.value,
+        "supplier_invoice:request_journal_draft_void",
+    )
+    assert not PermissionService.role_allows(
+        MembershipRole.ACCOUNTANT.value,
+        "supplier_invoice:decide_journal_draft_void",
+    )
+    assert PermissionService.role_allows(
+        MembershipRole.MANAGER.value,
+        "supplier_invoice:decide_journal_draft_void",
+    )
+    assert not PermissionService.role_allows(
+        MembershipRole.MANAGER.value,
+        "supplier_invoice:request_journal_draft_void",
+    )
+
+
+@pytest.mark.parametrize("schema", [SupplierInvoiceJournalDraftVoidRequest, SupplierInvoiceJournalDraftVoidDecision])
+@pytest.mark.parametrize("reason", ["", "   "])
+def test_journal_draft_void_contract_rejects_blank_reasons(schema, reason: str) -> None:
+    payload = {"reason": reason}
+    if schema is SupplierInvoiceJournalDraftVoidDecision:
+        payload["approve"] = False
+    with pytest.raises(ValidationError):
+        schema(**payload)
+
+
+def test_journal_draft_void_contract_normalizes_reason() -> None:
+    assert SupplierInvoiceJournalDraftVoidRequest(reason="  Correct the period  ").reason == "Correct the period"
+    decision = SupplierInvoiceJournalDraftVoidDecision(
+        approve=True,
+        reason="  Approved after review  ",
+    )
+    assert decision.reason == "Approved after review"
