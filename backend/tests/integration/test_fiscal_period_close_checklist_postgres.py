@@ -226,7 +226,7 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
                     "id": f"membership-{user_id}",
                     "user_id": user_id,
                     "organization_id": organization_id,
-                    "role": "ACCOUNTANT" if user_id == actor_id else "MANAGER",
+                    "role": "ACCOUNTANT" if user_id in {actor_id, poster_id, linker_id} else "MANAGER",
                 },
             )
         await session.execute(
