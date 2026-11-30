@@ -1,4 +1,4 @@
-# Period-end close checklist — v1
+# Period-end close checklist — v2
 
 ## API
 
@@ -50,7 +50,7 @@ These checks are based on the append-only reconciliation event histories and the
 
 AP and Treasury checks have severity `REVIEW` and `blocks_close=false` in v2. They set `review_required=true`, but do not change `ledger_gate_passed` and do not prevent the existing close endpoint from closing a period whose ledger hard gates pass.
 
-This is deliberate. The repository does not yet define a formally approved accounting policy that makes every invoice-date exception a legal close blocker. In particular, the endpoint does not infer an accrual, a cut-off adjustment, an accounting date, or a tax treatment. A finance reviewer must investigate the reported exceptions.
+This is deliberate. The repository does not yet define a formally approved accounting policy that makes every invoice-date or bank-reconciliation exception a close blocker. In particular, the endpoint does not infer an accrual, a cut-off adjustment, an accounting date, or a tax treatment. A finance reviewer must investigate the reported exceptions.
 
 The checklist is calculated on demand and is not a persisted sign-off. Its AP and Treasury counts are calculated in separate tenant-scoped SQL statements; v2 does not promise a single repeatable-read snapshot across every check. Concurrent invoice or journal changes can therefore be reflected at different points in the response. Re-run the checklist before acting on review items. The close endpoint re-evaluates its existing hard ledger controls at the time of closing; it does not require a review acknowledgement in this version.
 
