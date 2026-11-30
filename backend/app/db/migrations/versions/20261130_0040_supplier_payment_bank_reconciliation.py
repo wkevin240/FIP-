@@ -269,8 +269,8 @@ def upgrade() -> None:
                 END IF;
 
                 v_reference_matches :=
-                    v_transaction.reference = v_payment.payment_reference
-                    OR v_transaction.external_id = v_payment.payment_reference;
+                    COALESCE(v_transaction.reference = v_payment.payment_reference, FALSE)
+                    OR COALESCE(v_transaction.external_id = v_payment.payment_reference, FALSE);
                 IF (NEW.matching_basis = 'REFERENCE_AMOUNT_DATE' AND NOT v_reference_matches)
                    OR (NEW.matching_basis = 'AMOUNT_DATE' AND v_reference_matches) THEN
                     RAISE EXCEPTION 'Supplier reconciliation matching basis does not match the bank reference evidence'
