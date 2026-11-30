@@ -20,6 +20,7 @@ def _unmatched_status_payload():
         "payment_date": date(2026, 11, 20),
         "amount": Decimal("100.00"),
         "currency_code": "XAF",
+        "payment_method": "BANK_TRANSFER",
         "payment_reversed": False,
         "status": "UNMATCHED",
         "bank_transaction": None,
@@ -50,3 +51,12 @@ def test_supplier_payment_reconciliation_status_rejects_unexpected_fields():
     payload["journal_entry_created_automatically"] = True
     with pytest.raises(ValidationError):
         SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_supplier_payment_reconciliation_status_accepts_not_applicable_state():
+    payload = _unmatched_status_payload()
+    payload["payment_method"] = "CASH"
+    payload["status"] = "NOT_APPLICABLE"
+    result = SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+    assert result.payment_method.value == "CASH"
+    assert result.status == "NOT_APPLICABLE"
