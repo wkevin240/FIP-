@@ -709,3 +709,81 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
         assert checks["CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK"].blocks_close is False
         assert response.status.value == "OPEN"
         assert audit_count_after == audit_count_before
+
+@pytest.mark.asyncio
+async def test_close_checklist_reads_all_controls_in_one_postgresql_statement_snapshot():
+    """Every checklist section must be evaluated by one PostgreSQL SELECT."""
+    from sqlalchemy import event
+
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        organization_id = f"close-snapshot-org-{suffix}"
+        fiscal_year_id = f"close-snapshot-year-{suffix}"
+        period_id = f"close-snapshot-period-{suffix}"
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO organizations (id, name, is_active, functional_currency_code)
+                VALUES (:id, :name, TRUE, 'XAF')
+                """
+            ),
+            {"id": organization_id, "name": organization_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_years (
+                    id, organization_id, name, start_date, end_date, status
+                ) VALUES (
+                    :id, :organization_id, '2026', DATE '2026-01-01',
+                    DATE '2026-12-31', 'OPEN'
+                )
+                """
+            ),
+            {"id": fiscal_year_id, "organization_id": organization_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_periods (
+                    id, organization_id, fiscal_year_id, name,
+                    start_date, end_date, status
+                ) VALUES (
+                    :id, :organization_id, :year_id, 'January 2026',
+                    DATE '2026-01-01', DATE '2026-01-31', 'OPEN'
+                )
+                """
+            ),
+            {
+                "id": period_id,
+                "organization_id": organization_id,
+                "year_id": fiscal_year_id,
+            },
+        )
+
+        select_statements = []
+
+        def capture_select(_connection, _cursor, statement, _parameters, _context, _executemany):
+            if statement.lstrip().lower().startswith("select"):
+                select_statements.append(statement)
+
+        bind = session.get_bind()
+        event.listen(bind, "before_cursor_execute", capture_select)
+        try:
+            checklist = await FiscalPeriodService(session).close_checklist(
+                organization_id,
+                period_id,
+            )
+        finally:
+            event.remove(bind, "before_cursor_execute", capture_select)
+
+        assert len(select_statements) == 1
+        assert checklist["period_id"] == period_id
+        assert checklist["ledger_gate_passed"] is True
+        assert checklist["review_required"] is False
+        assert all(check["passed"] for check in checklist["checks"])
+

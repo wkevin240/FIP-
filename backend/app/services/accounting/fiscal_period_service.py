@@ -1,5 +1,8 @@
+import json
+from decimal import Decimal
+
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import JSON, and_, cast, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -7,9 +10,11 @@ from app.audit.audit_context import AuditContext
 from app.core.enums.accounting import FiscalPeriodStatus, FiscalYearStatus
 from app.domain.accounting.fiscal_year.rules import FiscalPeriodRules
 from app.domain.accounting.ledger.trial_balance_control import trial_balance_control
+from app.models.accounting.account import Account
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.fiscal_year import FiscalYear
-from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
+from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine, JournalEntryStatus
+from app.models.accounting.ledger_posting import LedgerPosting
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_invoice_journal_draft import SupplierInvoiceJournalDraft
 from app.models.supplier_payment_bank_reconciliation_event import (
@@ -128,20 +133,174 @@ class FiscalPeriodService:
         }
 
     async def close_checklist(self, organization_id: str, period_id: str) -> dict[str, object]:
-        """Return ledger blockers plus AP and Treasury review exceptions without mutating state."""
-        readiness = await self.close_readiness(organization_id, period_id)
-        period = await self.get_by_id(organization_id, period_id)
+        """Return all close controls from one database statement snapshot.
 
-        draft_supplier_invoices = int(
-            await self.session.scalar(
-                select(func.count(SupplierInvoice.id)).where(
-                    SupplierInvoice.organization_id == organization_id,
-                    SupplierInvoice.invoice_date >= period.start_date,
-                    SupplierInvoice.invoice_date <= period.end_date,
-                    SupplierInvoice.status == SupplierInvoiceStatus.DRAFT,
+        PostgreSQL READ COMMITTED assigns one MVCC snapshot to this SELECT. Keeping
+        the period, ledger, AP and Treasury reads in the same statement prevents
+        the checklist from combining counts observed before and after concurrent
+        commits. This is a statement-level snapshot, not a persisted close run.
+        """
+        dialect = self.session.get_bind().dialect.name
+        if dialect not in {"postgresql", "sqlite"}:
+            raise RuntimeError(
+                f"Single-statement close checklist JSON aggregation is unsupported for {dialect}"
+            )
+
+        def aggregate_ids(expression):
+            if dialect == "postgresql":
+                return cast(
+                    func.coalesce(
+                        func.json_agg(expression),
+                        cast(literal("[]"), JSON),
+                    ),
+                    JSON,
+                )
+            return func.coalesce(func.json_group_array(expression), literal("[]"))
+
+        def decode_ids(value) -> list[str]:
+            if value is None:
+                return []
+            if isinstance(value, str):
+                decoded = json.loads(value)
+                return [str(item) for item in decoded]
+            return [str(item) for item in value]
+
+        draft_count = (
+            select(func.count(JournalEntry.id))
+            .where(
+                JournalEntry.organization_id == organization_id,
+                JournalEntry.fiscal_period_id == FiscalPeriod.id,
+                JournalEntry.status == JournalEntryStatus.DRAFT,
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+
+        expected_lines = (
+            select(
+                JournalEntryLine.id.label("line_id"),
+                JournalEntryLine.account_id,
+                JournalEntryLine.debit,
+                JournalEntryLine.credit,
+                JournalEntry.fiscal_period_id,
+            )
+            .join(JournalEntry, JournalEntry.id == JournalEntryLine.journal_entry_id)
+            .where(
+                JournalEntry.organization_id == organization_id,
+                JournalEntry.status == JournalEntryStatus.POSTED,
+                JournalEntry.fiscal_period_id == FiscalPeriod.id,
+                JournalEntry.entry_date >= FiscalPeriod.start_date,
+                JournalEntry.entry_date <= FiscalPeriod.end_date,
+            )
+            .correlate(FiscalPeriod)
+            .subquery("close_expected_journal_lines")
+        )
+        actual_postings = (
+            select(
+                LedgerPosting.journal_entry_line_id.label("line_id"),
+                LedgerPosting.account_id,
+                LedgerPosting.debit,
+                LedgerPosting.credit,
+                LedgerPosting.fiscal_period_id,
+            )
+            .where(
+                LedgerPosting.organization_id == organization_id,
+                LedgerPosting.fiscal_period_id == FiscalPeriod.id,
+                LedgerPosting.posting_date >= FiscalPeriod.start_date,
+                LedgerPosting.posting_date <= FiscalPeriod.end_date,
+            )
+            .correlate(FiscalPeriod)
+            .subquery("close_actual_ledger_postings")
+        )
+
+        expected_count = (
+            select(func.count())
+            .select_from(expected_lines)
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        actual_count = (
+            select(func.count())
+            .select_from(actual_postings)
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        missing_postings = (
+            select(aggregate_ids(expected_lines.c.line_id))
+            .select_from(
+                expected_lines.outerjoin(
+                    actual_postings,
+                    actual_postings.c.line_id == expected_lines.c.line_id,
                 )
             )
-            or 0
+            .where(actual_postings.c.line_id.is_(None))
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        orphan_postings = (
+            select(aggregate_ids(actual_postings.c.line_id))
+            .select_from(
+                actual_postings.outerjoin(
+                    expected_lines,
+                    expected_lines.c.line_id == actual_postings.c.line_id,
+                )
+            )
+            .where(expected_lines.c.line_id.is_(None))
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        mismatched_postings = (
+            select(aggregate_ids(expected_lines.c.line_id))
+            .select_from(
+                expected_lines.join(
+                    actual_postings,
+                    actual_postings.c.line_id == expected_lines.c.line_id,
+                )
+            )
+            .where(
+                or_(
+                    expected_lines.c.account_id != actual_postings.c.account_id,
+                    func.coalesce(expected_lines.c.debit, 0)
+                    != func.coalesce(actual_postings.c.debit, 0),
+                    func.coalesce(expected_lines.c.credit, 0)
+                    != func.coalesce(actual_postings.c.credit, 0),
+                    expected_lines.c.fiscal_period_id != actual_postings.c.fiscal_period_id,
+                )
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+
+        trial_balance_filters = (
+            Account.organization_id == organization_id,
+            LedgerPosting.organization_id == organization_id,
+            LedgerPosting.fiscal_period_id == FiscalPeriod.id,
+            LedgerPosting.posting_date >= FiscalPeriod.start_date,
+            LedgerPosting.posting_date <= FiscalPeriod.end_date,
+        )
+        trial_balance_row_count = (
+            select(func.count(func.distinct(LedgerPosting.account_id)))
+            .select_from(LedgerPosting)
+            .join(Account, Account.id == LedgerPosting.account_id)
+            .where(*trial_balance_filters)
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        trial_balance_debit = (
+            select(func.coalesce(func.sum(LedgerPosting.debit), 0))
+            .select_from(LedgerPosting)
+            .join(Account, Account.id == LedgerPosting.account_id)
+            .where(*trial_balance_filters)
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        trial_balance_credit = (
+            select(func.coalesce(func.sum(LedgerPosting.credit), 0))
+            .select_from(LedgerPosting)
+            .join(Account, Account.id == LedgerPosting.account_id)
+            .where(*trial_balance_filters)
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
         )
 
         posted_journal_exists = (
@@ -158,6 +317,7 @@ class FiscalPeriodService:
                 SupplierInvoiceJournalDraft.invoice_id == SupplierInvoice.id,
                 JournalEntry.status == JournalEntryStatus.POSTED,
             )
+            .correlate(SupplierInvoice)
             .exists()
         )
         posted_journal_in_period_exists = (
@@ -173,37 +333,49 @@ class FiscalPeriodService:
                 SupplierInvoiceJournalDraft.organization_id == organization_id,
                 SupplierInvoiceJournalDraft.invoice_id == SupplierInvoice.id,
                 JournalEntry.status == JournalEntryStatus.POSTED,
-                JournalEntry.fiscal_period_id == period.id,
-                JournalEntry.entry_date >= period.start_date,
-                JournalEntry.entry_date <= period.end_date,
+                JournalEntry.fiscal_period_id == FiscalPeriod.id,
+                JournalEntry.entry_date >= FiscalPeriod.start_date,
+                JournalEntry.entry_date <= FiscalPeriod.end_date,
             )
+            .correlate(SupplierInvoice, FiscalPeriod)
             .exists()
         )
 
-        approved_supplier_invoices_without_posted_journal = int(
-            await self.session.scalar(
-                select(func.count(SupplierInvoice.id)).where(
-                    SupplierInvoice.organization_id == organization_id,
-                    SupplierInvoice.invoice_date >= period.start_date,
-                    SupplierInvoice.invoice_date <= period.end_date,
-                    SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
-                    ~posted_journal_exists,
-                )
+        draft_supplier_invoices = (
+            select(func.count(SupplierInvoice.id))
+            .where(
+                SupplierInvoice.organization_id == organization_id,
+                SupplierInvoice.invoice_date >= FiscalPeriod.start_date,
+                SupplierInvoice.invoice_date <= FiscalPeriod.end_date,
+                SupplierInvoice.status == SupplierInvoiceStatus.DRAFT,
             )
-            or 0
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
         )
-        approved_supplier_invoices_posted_outside_period = int(
-            await self.session.scalar(
-                select(func.count(SupplierInvoice.id)).where(
-                    SupplierInvoice.organization_id == organization_id,
-                    SupplierInvoice.invoice_date >= period.start_date,
-                    SupplierInvoice.invoice_date <= period.end_date,
-                    SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
-                    posted_journal_exists,
-                    ~posted_journal_in_period_exists,
-                )
+        approved_supplier_invoices_without_posted_journal = (
+            select(func.count(SupplierInvoice.id))
+            .where(
+                SupplierInvoice.organization_id == organization_id,
+                SupplierInvoice.invoice_date >= FiscalPeriod.start_date,
+                SupplierInvoice.invoice_date <= FiscalPeriod.end_date,
+                SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
+                ~posted_journal_exists,
             )
-            or 0
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        approved_supplier_invoices_posted_outside_period = (
+            select(func.count(SupplierInvoice.id))
+            .where(
+                SupplierInvoice.organization_id == organization_id,
+                SupplierInvoice.invoice_date >= FiscalPeriod.start_date,
+                SupplierInvoice.invoice_date <= FiscalPeriod.end_date,
+                SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
+                posted_journal_exists,
+                ~posted_journal_in_period_exists,
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
         )
 
         def latest_confirmed_event_exists(event_model):
@@ -276,21 +448,6 @@ class FiscalPeriodService:
         supplier_payment_match_confirmed = latest_confirmed_event_exists(
             SupplierPaymentBankReconciliationEvent
         )
-        bank_transaction_period_filters = (
-            BankTransaction.organization_id == organization_id,
-            BankTransaction.transaction_date >= period.start_date,
-            BankTransaction.transaction_date <= period.end_date,
-        )
-        bank_transactions_without_active_confirmed_match = int(
-            await self.session.scalar(
-                select(func.count(BankTransaction.id)).where(
-                    *bank_transaction_period_filters,
-                    ~or_(receipt_match_confirmed, supplier_payment_match_confirmed),
-                )
-            )
-            or 0
-        )
-
         receipt_match_without_posted_link = latest_confirmed_event_without_posted_link_exists(
             BankReconciliationEvent,
             BankReconciliationLedgerLink,
@@ -301,34 +458,122 @@ class FiscalPeriodService:
                 SupplierPaymentBankReconciliationLedgerLink,
             )
         )
-        confirmed_bank_matches_without_posted_ledger_link = int(
-            await self.session.scalar(
-                select(func.count(BankTransaction.id)).where(
-                    *bank_transaction_period_filters,
-                    or_(
-                        receipt_match_without_posted_link,
-                        supplier_payment_match_without_posted_link,
-                    ),
-                )
+        bank_transaction_filters = (
+            BankTransaction.organization_id == organization_id,
+            BankTransaction.transaction_date >= FiscalPeriod.start_date,
+            BankTransaction.transaction_date <= FiscalPeriod.end_date,
+        )
+        bank_transactions_without_active_confirmed_match = (
+            select(func.count(BankTransaction.id))
+            .where(
+                *bank_transaction_filters,
+                ~or_(receipt_match_confirmed, supplier_payment_match_confirmed),
             )
-            or 0
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        confirmed_bank_matches_without_posted_ledger_link = (
+            select(func.count(BankTransaction.id))
+            .where(
+                *bank_transaction_filters,
+                or_(
+                    receipt_match_without_posted_link,
+                    supplier_payment_match_without_posted_link,
+                ),
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
         )
 
-        reconciliation = readiness["reconciliation"]
-        reconciliation_exception_count = sum(
-            int(reconciliation.get(key, 0) or 0)
-            for key in ("missing_postings", "orphan_postings", "mismatched_postings")
+        statement = (
+            select(
+                FiscalPeriod.id.label("period_id"),
+                FiscalPeriod.organization_id.label("organization_id"),
+                FiscalPeriod.status.label("status"),
+                FiscalPeriod.start_date.label("start_date"),
+                FiscalPeriod.end_date.label("end_date"),
+                draft_count.label("draft_journal_entries"),
+                expected_count.label("expected_journal_lines"),
+                actual_count.label("actual_ledger_postings"),
+                missing_postings.label("missing_postings"),
+                orphan_postings.label("orphan_postings"),
+                mismatched_postings.label("mismatched_postings"),
+                trial_balance_row_count.label("trial_balance_row_count"),
+                trial_balance_debit.label("trial_balance_total_debit"),
+                trial_balance_credit.label("trial_balance_total_credit"),
+                draft_supplier_invoices.label("draft_supplier_invoices"),
+                approved_supplier_invoices_without_posted_journal.label(
+                    "approved_supplier_invoices_without_posted_journal"
+                ),
+                approved_supplier_invoices_posted_outside_period.label(
+                    "approved_supplier_invoices_posted_outside_period"
+                ),
+                bank_transactions_without_active_confirmed_match.label(
+                    "bank_transactions_without_active_confirmed_match"
+                ),
+                confirmed_bank_matches_without_posted_ledger_link.label(
+                    "confirmed_bank_matches_without_posted_ledger_link"
+                ),
+            )
+            .where(
+                FiscalPeriod.organization_id == organization_id,
+                FiscalPeriod.id == period_id,
+            )
         )
-        if not readiness["ledger_reconciled"] and reconciliation_exception_count == 0:
+        row = (await self.session.execute(statement)).mappings().one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Fiscal period not found")
+        if row["status"] != FiscalPeriodStatus.OPEN:
+            raise HTTPException(
+                status_code=409,
+                detail="Only an open fiscal period can be evaluated for closing",
+            )
+
+        missing_ids = sorted(decode_ids(row["missing_postings"]))
+        orphan_ids = sorted(decode_ids(row["orphan_postings"]))
+        mismatched_ids = sorted(decode_ids(row["mismatched_postings"]))
+        ledger_reconciled = not missing_ids and not orphan_ids and not mismatched_ids
+        reconciliation = {
+            "organization_id": organization_id,
+            "fiscal_period_id": period_id,
+            "start_date": row["start_date"],
+            "end_date": row["end_date"],
+            "expected_journal_lines": int(row["expected_journal_lines"] or 0),
+            "actual_ledger_postings": int(row["actual_ledger_postings"] or 0),
+            "missing_postings": missing_ids,
+            "orphan_postings": orphan_ids,
+            "mismatched_postings": mismatched_ids,
+            "is_reconciled": ledger_reconciled,
+        }
+        reconciliation_exception_count = (
+            len(missing_ids) + len(orphan_ids) + len(mismatched_ids)
+        )
+        if not ledger_reconciled and reconciliation_exception_count == 0:
             reconciliation_exception_count = 1
+
+        total_debit = Decimal(str(row["trial_balance_total_debit"] or 0))
+        total_credit = Decimal(str(row["trial_balance_total_credit"] or 0))
+        balance_difference = total_debit - total_credit
+        ledger_balanced = balance_difference == Decimal("0.00")
+        balance_control = {
+            "row_count": int(row["trial_balance_row_count"] or 0),
+            "total_debit": total_debit,
+            "total_credit": total_credit,
+            "balance_difference": balance_difference,
+            "is_balanced": ledger_balanced,
+        }
+        draft_journal_entries = int(row["draft_journal_entries"] or 0)
+        ledger_gate_passed = (
+            draft_journal_entries == 0 and ledger_reconciled and ledger_balanced
+        )
 
         checks = [
             {
                 "code": "UNPOSTED_JOURNAL_ENTRIES",
                 "scope": "GENERAL_LEDGER",
                 "severity": "BLOCKER",
-                "count": readiness["draft_journal_entries"],
-                "passed": readiness["draft_journal_entries"] == 0,
+                "count": draft_journal_entries,
+                "passed": draft_journal_entries == 0,
                 "blocks_close": True,
                 "message": "No draft journal entries may remain in the selected period.",
                 "details": {},
@@ -338,7 +583,7 @@ class FiscalPeriodService:
                 "scope": "GENERAL_LEDGER",
                 "severity": "BLOCKER",
                 "count": reconciliation_exception_count,
-                "passed": readiness["ledger_reconciled"],
+                "passed": ledger_reconciled,
                 "blocks_close": True,
                 "message": "Every posted journal line must have exactly one matching ledger posting.",
                 "details": reconciliation,
@@ -347,18 +592,18 @@ class FiscalPeriodService:
                 "code": "TRIAL_BALANCE",
                 "scope": "GENERAL_LEDGER",
                 "severity": "BLOCKER",
-                "count": 0 if readiness["ledger_balanced"] else 1,
-                "passed": readiness["ledger_balanced"],
+                "count": 0 if ledger_balanced else 1,
+                "passed": ledger_balanced,
                 "blocks_close": True,
                 "message": "The selected period trial balance must be balanced.",
-                "details": readiness["balance_control"],
+                "details": balance_control,
             },
             {
                 "code": "DRAFT_SUPPLIER_INVOICES",
                 "scope": "ACCOUNTS_PAYABLE",
                 "severity": "REVIEW",
-                "count": draft_supplier_invoices,
-                "passed": draft_supplier_invoices == 0,
+                "count": int(row["draft_supplier_invoices"] or 0),
+                "passed": int(row["draft_supplier_invoices"] or 0) == 0,
                 "blocks_close": False,
                 "message": "Supplier invoices dated in this period are still awaiting approval.",
                 "details": {},
@@ -367,8 +612,8 @@ class FiscalPeriodService:
                 "code": "APPROVED_SUPPLIER_INVOICES_WITHOUT_POSTED_JOURNAL",
                 "scope": "ACCOUNTS_PAYABLE",
                 "severity": "REVIEW",
-                "count": approved_supplier_invoices_without_posted_journal,
-                "passed": approved_supplier_invoices_without_posted_journal == 0,
+                "count": int(row["approved_supplier_invoices_without_posted_journal"] or 0),
+                "passed": int(row["approved_supplier_invoices_without_posted_journal"] or 0) == 0,
                 "blocks_close": False,
                 "message": "Approved supplier invoices dated in this period have no source-linked POSTED journal.",
                 "details": {},
@@ -377,8 +622,8 @@ class FiscalPeriodService:
                 "code": "APPROVED_SUPPLIER_INVOICES_POSTED_OUTSIDE_PERIOD",
                 "scope": "ACCOUNTS_PAYABLE",
                 "severity": "REVIEW",
-                "count": approved_supplier_invoices_posted_outside_period,
-                "passed": approved_supplier_invoices_posted_outside_period == 0,
+                "count": int(row["approved_supplier_invoices_posted_outside_period"] or 0),
+                "passed": int(row["approved_supplier_invoices_posted_outside_period"] or 0) == 0,
                 "blocks_close": False,
                 "message": "Approved supplier invoices dated in this period are linked only to POSTED journals in another period or outside the period dates.",
                 "details": {},
@@ -387,8 +632,8 @@ class FiscalPeriodService:
                 "code": "BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH",
                 "scope": "TREASURY",
                 "severity": "REVIEW",
-                "count": bank_transactions_without_active_confirmed_match,
-                "passed": bank_transactions_without_active_confirmed_match == 0,
+                "count": int(row["bank_transactions_without_active_confirmed_match"] or 0),
+                "passed": int(row["bank_transactions_without_active_confirmed_match"] or 0) == 0,
                 "blocks_close": False,
                 "message": "Imported bank movements dated in this period have no latest confirmed customer-receipt or supplier-payment reconciliation.",
                 "details": {
@@ -399,8 +644,8 @@ class FiscalPeriodService:
                 "code": "CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK",
                 "scope": "TREASURY",
                 "severity": "REVIEW",
-                "count": confirmed_bank_matches_without_posted_ledger_link,
-                "passed": confirmed_bank_matches_without_posted_ledger_link == 0,
+                "count": int(row["confirmed_bank_matches_without_posted_ledger_link"] or 0),
+                "passed": int(row["confirmed_bank_matches_without_posted_ledger_link"] or 0) == 0,
                 "blocks_close": False,
                 "message": "Confirmed bank reconciliations dated in this period have no linked journal entry currently in POSTED status.",
                 "details": {
@@ -410,12 +655,12 @@ class FiscalPeriodService:
         ]
 
         return {
-            "period_id": period.id,
+            "period_id": row["period_id"],
             "organization_id": organization_id,
-            "status": period.status,
-            "start_date": period.start_date,
-            "end_date": period.end_date,
-            "ledger_gate_passed": bool(readiness["ready_to_close"]),
+            "status": row["status"],
+            "start_date": row["start_date"],
+            "end_date": row["end_date"],
+            "ledger_gate_passed": ledger_gate_passed,
             "review_required": any(
                 check["severity"] == "REVIEW" and not check["passed"] for check in checks
             ),
