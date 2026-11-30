@@ -3250,6 +3250,36 @@ async def test_supplier_payment_reconciliation_status_tracks_latest_event_and_le
         assert unmatched["bank_transaction"] is None
         assert unmatched["latest_ledger_link"] is None
 
+        cash_payment_id = f"ap-ledger-link-cash-payment-{suffix}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO supplier_payments (
+                    id, organization_id, supplier_id, payment_reference, payment_date,
+                    currency_code, amount, payment_method, idempotency_key, created_by
+                ) VALUES (
+                    :id, :organization_id, :supplier_id, :payment_reference, :payment_date,
+                    'XAF', 25.00, 'CASH', :idempotency_key, :created_by
+                )
+                """
+            ),
+            {
+                "id": cash_payment_id,
+                "organization_id": fixture["organization_id"],
+                "supplier_id": fixture["supplier_id"],
+                "payment_reference": f"CASH-{suffix[:12].upper()}",
+                "payment_date": fixture["payment_date"],
+                "idempotency_key": f"cash-status-key-{suffix}",
+                "created_by": fixture["actor_id"],
+            },
+        )
+        cash_status = await status_service.get_status(
+            fixture["organization_id"], cash_payment_id
+        )
+        assert cash_status["status"] == "NOT_APPLICABLE"
+        assert cash_status["payment_method"] == "CASH"
+        assert cash_status["bank_transaction"] is None
+
         from fastapi import HTTPException
 
         with pytest.raises(HTTPException) as tenant_error:
