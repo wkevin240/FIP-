@@ -166,7 +166,7 @@ async def test_existing_journal_history_blocks_first_functional_currency_assignm
                 VALUES ($1, $2, $3, DATE '2026-01-02', NULL,
                         'currency configuration guard test', 'DRAFT',
                         'functional-currency-test', repeat('a', 64),
-                        NULL, NULL, NULL, NULL, now(), now())
+                        'functional-currency-test-actor', NULL, NULL, NULL, now(), now())
                 """,
                 journal_entry_id,
                 organization_id,
