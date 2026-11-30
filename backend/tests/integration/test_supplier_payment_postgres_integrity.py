@@ -1215,6 +1215,8 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             "conflict": f"ap-bank-preview-payment-conflict-{suffix}",
             "cash": f"ap-bank-preview-payment-cash-{suffix}",
             "reversed": f"ap-bank-preview-payment-reversed-{suffix}",
+            "evidence": f"ap-bank-preview-payment-evidence-{suffix}",
+            "none": f"ap-bank-preview-payment-none-{suffix}",
         }
         payment_specs = (
             ("exact", "SUP-TRF-EXACT", date(2026, 11, 20), "125.50", "BANK_TRANSFER"),
@@ -1222,6 +1224,7 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             ("cash", "SUP-CASH", date(2026, 11, 20), "20.00", "CASH"),
             ("reversed", "SUP-TRF-REVERSED", date(2026, 11, 20), "30.00", "BANK_TRANSFER"),
             ("evidence", "SUP-TRF-EVIDENCE", date(2026, 11, 22), "15.00", "BANK_TRANSFER"),
+            ("none", "SUP-TRF-NONE", date(2026, 11, 23), "10.00", "BANK_TRANSFER"),
         )
         for key, reference, payment_date, amount, method in payment_specs:
             await session.execute(
@@ -1341,6 +1344,27 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
                     "row_hash": hashlib.sha256(external_id.encode("utf-8")).hexdigest(),
                 },
             )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bank_statement_import_lines (
+                        id, organization_id, statement_import_id, line_number,
+                        external_id, bank_transaction_id, row_hash, status
+                    ) VALUES (
+                        :id, :organization_id, :import_id, 2,
+                        :external_id, :transaction_id, :row_hash, 'IMPORTED'
+                    )
+                    """
+                ),
+                {
+                    "id": f"ap-bank-preview-line-{key}-{suffix}",
+                    "organization_id": owner_id,
+                    "import_id": import_id,
+                    "external_id": external_id,
+                    "transaction_id": transaction_id,
+                    "row_hash": hashlib.sha256(external_id.encode("utf-8")).hexdigest(),
+                },
+            )
             return transaction_id
 
         exact_transaction_id = await add_bank_movement(
@@ -1441,9 +1465,13 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             transaction_date=date(2026, 11, 20),
             reference="UNRELATED-BANK-REFERENCE",
         )
-        ambiguous_preview = await service.preview(organization_id, payment_ids["exact"])
+        ambiguous_preview = await service.preview(
+            organization_id, payment_ids["exact"], limit=1
+        )
         assert ambiguous_preview.status == "AMBIGUOUS"
         assert ambiguous_preview.candidate_count == 2
+        assert ambiguous_preview.candidates_truncated is True
+        assert len(ambiguous_preview.candidates) == 1
         assert {
             candidate.bank_transaction_id for candidate in ambiguous_preview.candidates
         } == {exact_transaction_id, second_exact_transaction_id}
@@ -1457,6 +1485,13 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
         assert conflict_preview.candidates[0].date_difference_days == -1
         assert "BANK_DEBIT_AMOUNT_MISMATCH" in conflict_preview.blockers
         assert "BANK_DEBIT_DATE_MISMATCH" in conflict_preview.blockers
+
+        no_candidate_preview = await service.preview(
+            organization_id, payment_ids["none"]
+        )
+        assert no_candidate_preview.status == "NO_CANDIDATE"
+        assert no_candidate_preview.candidate_count == 0
+        assert "NO_ELIGIBLE_BANK_DEBIT_CANDIDATE" in no_candidate_preview.blockers
 
         evidence_preview = await service.preview(organization_id, payment_ids["evidence"])
         assert evidence_preview.status == "EVIDENCE_INCOMPLETE"
