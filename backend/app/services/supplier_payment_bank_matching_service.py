@@ -4,7 +4,11 @@ from fastapi import HTTPException, status
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.supplier_payment import SupplierPayment, SupplierPaymentMethod, SupplierPaymentReversal
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentMethod,
+    SupplierPaymentReversal,
+)
 from app.models.treasury.bank_account import TreasuryBankAccount
 from app.models.treasury.bank_statement_import import BankStatementImport
 from app.models.treasury.bank_transaction import BankTransaction
@@ -17,7 +21,9 @@ CENT = Decimal("0.01")
 
 
 class SupplierPaymentBankMatchingService:
-    """Read-only preview of tenant-scoped supplier payments against imported bank debits."""
+    """Read-only preview of tenant-scoped supplier payments against imported bank
+    debits. It never persists a match or changes financial state.
+    """
 
     MAX_CANDIDATES = 100
     MATCHING_POLICY = (
@@ -189,7 +195,9 @@ class SupplierPaymentBankMatchingService:
                     bank_amount=bank_amount,
                     payment_amount=payment_amount,
                     amount_difference=(absolute_bank_amount - payment_amount).quantize(CENT),
-                    date_difference_days=(transaction.transaction_date - payment.payment_date).days,
+                    date_difference_days=(
+                        transaction.transaction_date - payment.payment_date
+                    ).days,
                     currency_code=bank_account.currency_code,
                     external_id=transaction.external_id,
                     reference=transaction.reference,
