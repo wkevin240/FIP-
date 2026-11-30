@@ -1123,6 +1123,28 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
         await session.execute(
             text(
                 """
+                INSERT INTO organization_memberships (
+                    id, user_id, organization_id, role, is_active
+                ) VALUES
+                    (:actor_membership, :actor_id, :organization_id, 'ACCOUNTANT', TRUE),
+                    (:manager_membership, :manager_id, :organization_id, 'MANAGER', TRUE),
+                    (:foreign_membership, :foreign_actor_id, :foreign_organization_id, 'ACCOUNTANT', TRUE)
+                """
+            ),
+            {
+                "actor_membership": f"ap-bank-preview-membership-actor-{suffix}",
+                "actor_id": actor_id,
+                "organization_id": organization_id,
+                "manager_membership": f"ap-bank-preview-membership-manager-{suffix}",
+                "manager_id": manager_id,
+                "foreign_membership": f"ap-bank-preview-membership-foreign-{suffix}",
+                "foreign_actor_id": foreign_actor_id,
+                "foreign_organization_id": foreign_organization_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
                 INSERT INTO suppliers (
                     id, organization_id, code, legal_name, is_active, created_by, updated_by
                 ) VALUES
@@ -1163,7 +1185,7 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
                 {
                     "id": ledger_accounts[key],
                     "organization_id": owner_id,
-                    "code": f"B{suffix[:10].upper()}{key[:2].upper()}",
+                    "code": f"B{suffix[:8].upper()}{key.upper()}",
                 },
             )
             await session.execute(
@@ -1199,6 +1221,7 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             ("conflict", "SUP-TRF-CONFLICT", date(2026, 11, 21), "50.00", "BANK_TRANSFER"),
             ("cash", "SUP-CASH", date(2026, 11, 20), "20.00", "CASH"),
             ("reversed", "SUP-TRF-REVERSED", date(2026, 11, 20), "30.00", "BANK_TRANSFER"),
+            ("evidence", "SUP-TRF-EVIDENCE", date(2026, 11, 22), "15.00", "BANK_TRANSFER"),
         )
         for key, reference, payment_date, amount, method in payment_specs:
             await session.execute(
@@ -1257,11 +1280,15 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             amount: str,
             transaction_date: date,
             reference: str,
+            source_available: bool = True,
         ) -> str:
             import_id = f"ap-bank-preview-import-{key}-{suffix}"
             transaction_id = f"ap-bank-preview-transaction-{key}-{suffix}"
             external_id = f"EXT-{key}-{suffix[:10]}"
-            source_content = b"original statement bytes"
+            source_content = b"original statement bytes" if source_available else None
+            content_hash = hashlib.sha256(
+                source_content if source_content is not None else b"original statement omitted"
+            ).hexdigest()
             await session.execute(
                 text(
                     """
@@ -1283,9 +1310,9 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
                     "bank_account_id": bank_account_id,
                     "importer_id": importer_id,
                     "idempotency_key": f"ap-bank-preview-import-key-{key}-{suffix}",
-                    "content_hash": hashlib.sha256(source_content).hexdigest(),
+                    "content_hash": content_hash,
                     "source_content": source_content,
-                    "source_size_bytes": len(source_content),
+                    "source_size_bytes": len(source_content) if source_content is not None else None,
                 },
             )
             await session.execute(
@@ -1361,6 +1388,16 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             transaction_date=date(2026, 11, 20),
             reference="SUP-TRF-CONFLICT",
         )
+        await add_bank_movement(
+            bank_account_id=bank_accounts["xaf"],
+            owner_id=organization_id,
+            importer_id=actor_id,
+            key="missing-source-evidence-debit",
+            amount="-15.00",
+            transaction_date=date(2026, 11, 22),
+            reference="SUP-TRF-EVIDENCE",
+            source_available=False,
+        )
 
         await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
         audit_before = await session.scalar(
@@ -1420,6 +1457,11 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
         assert conflict_preview.candidates[0].date_difference_days == -1
         assert "BANK_DEBIT_AMOUNT_MISMATCH" in conflict_preview.blockers
         assert "BANK_DEBIT_DATE_MISMATCH" in conflict_preview.blockers
+
+        evidence_preview = await service.preview(organization_id, payment_ids["evidence"])
+        assert evidence_preview.status == "EVIDENCE_INCOMPLETE"
+        assert evidence_preview.candidates[0].source_available is False
+        assert "ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE" in evidence_preview.blockers
 
         cash_preview = await service.preview(organization_id, payment_ids["cash"])
         assert cash_preview.status == "NOT_APPLICABLE"
