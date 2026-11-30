@@ -50,7 +50,7 @@ async def _seed_posted_invoice(
             request_hash="a" * 64,
             created_by=creator.id,
             decided_by=approver.id,
-            decided_at=datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
+            decided_at=datetime(invoice.invoice_date.year, invoice.invoice_date.month, invoice.invoice_date.day, 10, 0, tzinfo=timezone.utc),
         )
     )
     journal = JournalEntry(
@@ -63,7 +63,7 @@ async def _seed_posted_invoice(
         idempotency_hash="b" * 64,
         status=JournalEntryStatus.POSTED,
         created_by=creator.id,
-        posted_at=datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc),
+        posted_at=datetime(period.start_date.year, period.start_date.month, period.start_date.day, 12, 0, tzinfo=timezone.utc),
         posted_by=approver.id,
     )
     db_session.add(journal)
