@@ -40,6 +40,21 @@ A fiscal period can be closed only when:
 
 - it is organisation-scoped and currently `OPEN`;
 - no draft journal entries remain in the period;
-- ledger debit and credit totals are equal.
+- posted journal entries reconcile to immutable ledger postings;
+- the period trial balance is balanced.
 
-Closing is not a substitute for a full period-end checklist. Bank reconciliation, subledger reconciliation, tax controls, review/approval and segregation of duties remain explicit future controls.
+The existing close operation enforces these technical ledger gates and records the close in AuditLog.
+
+## AP-aware close checklist (v1)
+
+`GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` exposes the existing ledger blockers plus three read-only Accounts Payable review counts:
+
+- supplier invoices dated in the period that remain DRAFT;
+- approved supplier invoices with no source-linked POSTED journal;
+- approved supplier invoices whose source-linked POSTED journal is outside the selected period.
+
+The response distinguishes `BLOCKER` checks from `REVIEW` checks. AP review items set `review_required`, but do not currently block `close_period`. This is an explicit policy boundary, not an implicit approval: FIP has not yet defined a formally approved cut-off/accrual policy that would make every such invoice exception a hard close blocker.
+
+The checklist is calculated on demand, is not a persisted sign-off, and does not mutate financial state. AR completeness, supplier-payment reconciliation, general unmatched bank movements, payroll, tax, fixed assets, inventory, FX revaluation, and independent close approval are not yet included. See `docs/accounting/PERIOD_END_CLOSE_CHECKLIST.md` for the response contract and limitations.
+
+No OHADA/SYSCOHADA or tax treatment is inferred by the checklist.
