@@ -72,7 +72,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Supplier payment -> Treasury bank-debit reconciliation (append-only proposal / confirm / reject / reverse with exact source evidence and maker-checker; general-ledger linking remains separate)
 - [x] Organization functional-currency configuration foundation (one-time, pre-first-journal; existing history is not backfilled; implemented and tested on the integration feature branch)
 - [x] Supplier invoice manual accounting-coding proposal with explicit tenant accounts and maker-checker (branch-only; no journal is created or posted)
-- [x] Supplier invoice -> balanced DRAFT journal boundary from approved manual coding, with append-only maker-checker void and controlled replacement (branch-level; final posting and real-record validation remain separate)
+- [x] Supplier invoice -> balanced DRAFT journal -> POSTED ledger path through the shared posting service, with append-only maker-checker void and controlled replacement; PostgreSQL tests cover posting after rejection and blocking pending/approved voids (branch-level; no real-record validation)
 - [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
 - [ ] Period-end control checklist
 - [x] Role separation for implemented invoice, payment, receipt and reconciliation transitions
@@ -142,7 +142,7 @@ CI, migrations, authorization, audit, recovery and deployment checks must be ver
 
 ## Current focus
 
-The stacked AP/Treasury integration line currently consists of PRs #147–#154. PR #147 joins the AP and Treasury migration histories at revision `20261130_0039`; #148–#150 add the supplier-payment bank-debit preview and append-only reconciliation lifecycle; #151 verifies proposal concurrency on PostgreSQL; #152 adds an append-only provenance link to an existing verified POSTED journal entry; #153 exposes the consolidated supplier-payment reconciliation status; and #154 verifies cross-domain AR/AP journal-link exclusivity under PostgreSQL concurrency.
+The AP/Treasury integration line is represented by PR #155, with supplier-invoice accounting work stacked through PR #161. PRs #147–#154 supply the AP/Treasury convergence, supplier-payment reconciliation and ledger-provenance controls; #156 adds immutable functional-currency configuration; #157–#158 add approved manual invoice coding and serialize its decisions against account/supplier deactivation; #159 creates a source-locked DRAFT journal; #160 adds append-only maker-checker void and replacement; and #161 exercises the real JournalEntryService posting path, including LedgerPosting persistence, void-state blocking and posting-audit idempotency. These are branch-level contracts until the dependency chain is reviewed and merged.
 
 The latest CI run associated with each of the eight PR heads completed successfully. These results validate the development branch contracts; they do not mean the stack has been merged, deployed, or reconciled against real business records. The aggregate feature head compares as 374 commits ahead and 3 commits behind `main`; the commits unique to `main` add the Claude Code workflow files. A consolidated draft integration PR is being prepared against the current `main` so the complete tree can be validated together.
 
@@ -196,8 +196,13 @@ subtotal equality, active-proposal uniqueness, immutable decisions and
 post-decision line immutability. Creation and decision append AuditLog events
 transactionally.
 
-This is **account coding only**. It does not create a JournalEntry or
-LedgerPosting, does not determine VAT deductibility, and does not infer OHADA
-account mappings. The supplier-invoice-to-journal boundary remains incomplete.
-The implementation is on a stacked development branch and is not merged,
-deployed or verified against real supplier invoices.
+The approved coding now feeds a source-locked JournalEntry in DRAFT status.
+The shared JournalEntryService can post that journal to one LedgerPosting per
+source line. PostgreSQL integration tests cover the actual service path after a
+rejected void, verify exact debit/credit totals and the AuditLog hash chain, and
+prove that pending or approved void states leave the journal in DRAFT with no
+ledger rows. Repeated posting is idempotent and does not append a duplicate
+posting audit event. This remains branch-level implementation: it is not
+merged, deployed or verified against real supplier invoices. It does not
+calculate VAT, determine deductibility, infer OHADA account mappings or perform
+FX conversion.
