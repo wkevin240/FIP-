@@ -2572,3 +2572,651 @@ async def test_concurrent_supplier_payment_cannot_be_proposed_against_a_second_d
                 await admin.close()
         else:
             await admin.close()
+
+
+async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
+    from datetime import date
+    from hashlib import sha256
+    from sqlalchemy import text
+
+    organization_id = f"ap-ledger-link-org-{suffix}"
+    actor_id = f"ap-ledger-link-accountant-{suffix}"
+    manager_id = f"ap-ledger-link-manager-{suffix}"
+    reviewer_id = f"ap-ledger-link-reviewer-{suffix}"
+    supplier_id = f"ap-ledger-link-supplier-{suffix}"
+    bank_account_id = f"ap-ledger-link-bank-{suffix}"
+    bank_ledger_account_id = f"ap-ledger-link-bank-ledger-{suffix}"
+    payment_id = f"ap-ledger-link-payment-{suffix}"
+    payment_reference = f"AP-LINK-{suffix[:12].upper()}"
+    import_id = f"ap-ledger-link-import-{suffix}"
+    transaction_id = f"ap-ledger-link-transaction-{suffix}"
+    external_id = f"AP-LINK-EXT-{suffix[:12].upper()}"
+    payment_date = date(2026, 11, 20)
+    source_content = f"temporary retained statement bytes {suffix}".encode("utf-8")
+    content_hash = sha256(source_content).hexdigest()
+    row_hash = sha256(f"temporary canonical bank row {suffix}".encode("utf-8")).hexdigest()
+
+    await session.execute(
+        text("INSERT INTO organizations (id, name, is_active) VALUES (:id, :name, TRUE)"),
+        {"id": organization_id, "name": organization_id},
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO users (id, email, full_name, hashed_password, is_active, is_superuser)
+            VALUES
+                (:actor_id, :actor_email, 'AP ledger-link accountant', 'integration-only', TRUE, FALSE),
+                (:manager_id, :manager_email, 'AP ledger-link manager', 'integration-only', TRUE, FALSE),
+                (:reviewer_id, :reviewer_email, 'AP ledger-link second manager', 'integration-only', TRUE, FALSE)
+            """
+        ),
+        {
+            "actor_id": actor_id,
+            "actor_email": f"{actor_id}@example.invalid",
+            "manager_id": manager_id,
+            "manager_email": f"{manager_id}@example.invalid",
+            "reviewer_id": reviewer_id,
+            "reviewer_email": f"{reviewer_id}@example.invalid",
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO organization_memberships (id, user_id, organization_id, role, is_active)
+            VALUES
+                (:accountant_membership, :actor_id, :organization_id, 'ACCOUNTANT', TRUE),
+                (:manager_membership, :manager_id, :organization_id, 'MANAGER', TRUE),
+                (:reviewer_membership, :reviewer_id, :organization_id, 'MANAGER', TRUE)
+            """
+        ),
+        {
+            "accountant_membership": f"ap-ledger-link-membership-a-{suffix}",
+            "manager_membership": f"ap-ledger-link-membership-m-{suffix}",
+            "reviewer_membership": f"ap-ledger-link-membership-r-{suffix}",
+            "actor_id": actor_id,
+            "manager_id": manager_id,
+            "reviewer_id": reviewer_id,
+            "organization_id": organization_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES (
+                :id, :organization_id, :code, 'Temporary supplier ledger-link fixture',
+                TRUE, :actor_id, :actor_id
+            )
+            """
+        ),
+        {
+            "id": supplier_id,
+            "organization_id": organization_id,
+            "code": f"SL{suffix[:10].upper()}",
+            "actor_id": actor_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO accounts (
+                id, organization_id, code, name, is_active, account_type, level, path
+            ) VALUES (
+                :id, :organization_id, :code, 'Temporary mapped bank ledger account',
+                TRUE, 'ASSET', 1, '/TEST/AP-LEDGER-LINK/BANK/'
+            )
+            """
+        ),
+        {
+            "id": bank_ledger_account_id,
+            "organization_id": organization_id,
+            "code": f"BL{suffix[:10].upper()}",
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO treasury_bank_accounts (
+                id, organization_id, ledger_account_id, bank_name, account_name,
+                currency_code, is_active, created_by
+            ) VALUES (
+                :id, :organization_id, :ledger_account_id, 'Integration bank',
+                'Temporary AP ledger-link account', 'XAF', TRUE, :actor_id
+            )
+            """
+        ),
+        {
+            "id": bank_account_id,
+            "organization_id": organization_id,
+            "ledger_account_id": bank_ledger_account_id,
+            "actor_id": actor_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO supplier_payments (
+                id, organization_id, supplier_id, payment_reference, payment_date,
+                currency_code, amount, payment_method, idempotency_key, created_by
+            ) VALUES (
+                :id, :organization_id, :supplier_id, :payment_reference, :payment_date,
+                'XAF', 100.00, 'BANK_TRANSFER', :idempotency_key, :actor_id
+            )
+            """
+        ),
+        {
+            "id": payment_id,
+            "organization_id": organization_id,
+            "supplier_id": supplier_id,
+            "payment_reference": payment_reference,
+            "payment_date": payment_date,
+            "idempotency_key": f"ap-ledger-link-payment-key-{suffix}",
+            "actor_id": actor_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO bank_statement_imports (
+                id, organization_id, treasury_bank_account_id, imported_by_user_id,
+                idempotency_key, content_hash, source_filename, source_content,
+                source_size_bytes, format_version, row_count, imported_count,
+                duplicate_count, status
+            ) VALUES (
+                :id, :organization_id, :bank_account_id, :actor_id, :idempotency_key,
+                :content_hash, 'temporary-ap-statement.csv', :source_content,
+                :source_size_bytes, 'CSV_V1', 1, 1, 0, 'COMPLETED'
+            )
+            """
+        ),
+        {
+            "id": import_id,
+            "organization_id": organization_id,
+            "bank_account_id": bank_account_id,
+            "actor_id": actor_id,
+            "idempotency_key": f"ap-ledger-link-import-key-{suffix}",
+            "content_hash": content_hash,
+            "source_content": source_content,
+            "source_size_bytes": len(source_content),
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO bank_transactions (
+                id, organization_id, treasury_bank_account_id, source_import_id,
+                transaction_date, value_date, amount, description, reference,
+                external_id, row_hash
+            ) VALUES (
+                :id, :organization_id, :bank_account_id, :import_id,
+                :transaction_date, NULL, -100.00, 'Temporary supplier payment debit',
+                :reference, :external_id, :row_hash
+            )
+            """
+        ),
+        {
+            "id": transaction_id,
+            "organization_id": organization_id,
+            "bank_account_id": bank_account_id,
+            "import_id": import_id,
+            "transaction_date": payment_date,
+            "reference": payment_reference,
+            "external_id": external_id,
+            "row_hash": row_hash,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO bank_statement_import_lines (
+                id, organization_id, statement_import_id, line_number,
+                external_id, bank_transaction_id, row_hash, status
+            ) VALUES (
+                :id, :organization_id, :import_id, 2,
+                :external_id, :transaction_id, :row_hash, 'IMPORTED'
+            )
+            """
+        ),
+        {
+            "id": f"ap-ledger-link-line-{suffix}",
+            "organization_id": organization_id,
+            "import_id": import_id,
+            "external_id": external_id,
+            "transaction_id": transaction_id,
+            "row_hash": row_hash,
+        },
+    )
+
+    return {
+        "organization_id": organization_id,
+        "actor_id": actor_id,
+        "manager_id": manager_id,
+        "reviewer_id": reviewer_id,
+        "supplier_id": supplier_id,
+        "bank_account_id": bank_account_id,
+        "bank_ledger_account_id": bank_ledger_account_id,
+        "payment_id": payment_id,
+        "payment_reference": payment_reference,
+        "bank_transaction_id": transaction_id,
+        "payment_date": payment_date,
+    }
+
+
+async def _create_supplier_ledger_link_journal_entry(
+    session,
+    fixture: dict,
+    suffix: str,
+    *,
+    amount=None,
+    bank_credit: bool = True,
+    post: bool = True,
+):
+    from decimal import Decimal
+
+    from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntryLineCreate
+    from app.services.accounting.journal_entry_service import JournalEntryService
+
+    amount = Decimal("100.00") if amount is None else Decimal(amount)
+    fiscal_year_id = f"ap-ledger-link-year-{fixture['organization_id']}"
+    fiscal_period_id = f"ap-ledger-link-period-{fixture['organization_id']}"
+    counterpart_account_id = f"ap-ledger-link-counterpart-{suffix}"
+
+    from sqlalchemy import text
+
+    existing_year = await session.scalar(
+        text("SELECT id FROM fiscal_years WHERE organization_id = :org AND id = :id"),
+        {"org": fixture["organization_id"], "id": fiscal_year_id},
+    )
+    if existing_year is None:
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_years (
+                    id, name, start_date, end_date, organization_id, status, created_at, updated_at
+                ) VALUES (
+                    :id, 'FY-2026', '2026-01-01', '2026-12-31', :org, 'OPEN', NOW(), NOW()
+                )
+                """
+            ),
+            {"id": fiscal_year_id, "org": fixture["organization_id"]},
+        )
+    existing_period = await session.scalar(
+        text("SELECT id FROM fiscal_periods WHERE organization_id = :org AND id = :id"),
+        {"org": fixture["organization_id"], "id": fiscal_period_id},
+    )
+    if existing_period is None:
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_periods (
+                    id, name, start_date, end_date, status, fiscal_year_id,
+                    organization_id, created_at, updated_at
+                ) VALUES (
+                    :id, 'November-2026', '2026-11-01', '2026-11-30', 'OPEN',
+                    :year_id, :org, NOW(), NOW()
+                )
+                """
+            ),
+            {
+                "id": fiscal_period_id,
+                "year_id": fiscal_year_id,
+                "org": fixture["organization_id"],
+            },
+        )
+    await session.execute(
+        text(
+            """
+            INSERT INTO accounts (
+                id, organization_id, code, name, is_active,
+                account_type, level, path, created_at, updated_at
+            ) VALUES (
+                :id, :org, :code, 'Temporary supplier payment counterpart',
+                TRUE, 'LIABILITY', 1, '/TEST/AP-LEDGER-LINK/COUNTERPART/', NOW(), NOW()
+            )
+            """
+        ),
+        {
+            "id": counterpart_account_id,
+            "org": fixture["organization_id"],
+            "code": f"CP{suffix[:10].upper()}",
+        },
+    )
+
+    if bank_credit:
+        lines = [
+            JournalEntryLineCreate(
+                account_id=counterpart_account_id,
+                debit=amount,
+                credit=Decimal("0.00"),
+            ),
+            JournalEntryLineCreate(
+                account_id=fixture["bank_ledger_account_id"],
+                debit=Decimal("0.00"),
+                credit=amount,
+            ),
+        ]
+    else:
+        lines = [
+            JournalEntryLineCreate(
+                account_id=fixture["bank_ledger_account_id"],
+                debit=amount,
+                credit=Decimal("0.00"),
+            ),
+            JournalEntryLineCreate(
+                account_id=counterpart_account_id,
+                debit=Decimal("0.00"),
+                credit=amount,
+            ),
+        ]
+
+    journal_service = JournalEntryService(session)
+    entry = await journal_service.create(
+        fixture["organization_id"],
+        fixture["actor_id"],
+        JournalEntryCreate(
+            fiscal_period_id=fiscal_period_id,
+            entry_date=fixture["payment_date"],
+            reference=f"AP-LINK-{suffix[:12].upper()}",
+            description=f"Temporary supplier payment ledger-link fixture {suffix}",
+            idempotency_key=f"ap-ledger-link-journal-{suffix}",
+            lines=lines,
+        ),
+    )
+    if not post:
+        return entry.id
+    await journal_service.post(
+        fixture["organization_id"],
+        entry.id,
+        fixture["manager_id"],
+    )
+    return entry.id
+
+
+async def _propose_and_confirm_supplier_payment_reconciliation(session, fixture: dict, suffix: str):
+    from app.services.supplier_payment_reconciliation_service import (
+        SupplierPaymentReconciliationService,
+    )
+
+    service = SupplierPaymentReconciliationService(session)
+    proposal = await service.propose(
+        fixture["organization_id"],
+        fixture["actor_id"],
+        fixture["payment_id"],
+        fixture["bank_transaction_id"],
+        f"ap-ledger-link-proposal-{suffix}",
+    )
+    confirmation = await service.confirm(
+        fixture["organization_id"],
+        fixture["manager_id"],
+        fixture["payment_id"],
+        fixture["bank_transaction_id"],
+        proposal["id"],
+        f"ap-ledger-link-confirm-{suffix}",
+    )
+    return confirmation
+
+
+@pytest.mark.asyncio
+async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requires_journal_reversal():
+    from fastapi import HTTPException
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+
+    from app.repositories.audit.audit_log_repository import AuditLogRepository
+    from app.schemas.accounting.journal_entry import JournalEntryReverse
+    from app.services.accounting.journal_entry_service import JournalEntryService
+    from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
+    from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
+
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        fixture = await _create_supplier_ledger_link_fixture(session, suffix)
+        confirmation = await _propose_and_confirm_supplier_payment_reconciliation(session, fixture, suffix)
+        journal_entry_id = await _create_supplier_ledger_link_journal_entry(
+            session, fixture, f"{suffix}-first", bank_credit=True
+        )
+        service = SupplierPaymentLedgerLinkService(session)
+
+        link = await service.link_posted_entry(
+            fixture["organization_id"],
+            fixture["actor_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            confirmation["id"],
+            journal_entry_id,
+            f"ap-ledger-link-{suffix}-1",
+        )
+        repeated = await service.link_posted_entry(
+            fixture["organization_id"],
+            fixture["actor_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            confirmation["id"],
+            journal_entry_id,
+            f"ap-ledger-link-{suffix}-1",
+        )
+        assert link["journal_entry_status"] == "POSTED"
+        assert link["link_sequence"] == 1
+        assert repeated["id"] == link["id"]
+        assert link["evidence"]["verification"]["source_sha256_verified"] is True
+        assert link["evidence"]["verification"]["journal_lines_match_ledger_postings"] is True
+
+        with pytest.raises(HTTPException) as same_confirmer_error:
+            await service.link_posted_entry(
+                fixture["organization_id"],
+                fixture["manager_id"],
+                fixture["payment_id"],
+                fixture["bank_transaction_id"],
+                confirmation["id"],
+                journal_entry_id,
+                f"ap-ledger-link-same-confirmer-{suffix}",
+            )
+        assert same_confirmer_error.value.status_code == 403
+
+        reconciliation_service = SupplierPaymentReconciliationService(session)
+        with pytest.raises(HTTPException) as premature_reversal:
+            await reconciliation_service.reverse(
+                fixture["organization_id"],
+                fixture["reviewer_id"],
+                fixture["payment_id"],
+                fixture["bank_transaction_id"],
+                confirmation["id"],
+                f"ap-ledger-link-premature-reversal-{suffix}",
+                "Linked journal entry is still posted",
+            )
+        assert premature_reversal.value.status_code == 409
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE supplier_payment_bank_reconciliation_ledger_links "
+                        "SET idempotency_key = 'tampered' WHERE id = :link_id"
+                    ),
+                    {"link_id": link["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "DELETE FROM supplier_payment_bank_reconciliation_ledger_links "
+                        "WHERE id = :link_id"
+                    ),
+                    {"link_id": link["id"]},
+                )
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(text("TRUNCATE supplier_payment_bank_reconciliation_ledger_links"))
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO supplier_payment_bank_reconciliation_events (
+                            id, organization_id, bank_transaction_id, supplier_payment_id,
+                            event_sequence, event_type, previous_event_id, actor_id,
+                            idempotency_key, occurred_at, reason, matching_basis, evidence_json
+                        ) VALUES (
+                            :id, :org, :transaction_id, :payment_id, 3, 'REVERSED',
+                            :confirmation_id, :actor_id, :key, NOW(),
+                            'direct SQL reversal attempt', NULL, NULL
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"ap-ledger-link-direct-reversal-{suffix}",
+                        "org": fixture["organization_id"],
+                        "transaction_id": fixture["bank_transaction_id"],
+                        "payment_id": fixture["payment_id"],
+                        "confirmation_id": confirmation["id"],
+                        "actor_id": fixture["reviewer_id"],
+                        "key": f"ap-ledger-link-direct-reversal-key-{suffix}",
+                    },
+                )
+
+        await JournalEntryService(session).reverse(
+            fixture["organization_id"],
+            journal_entry_id,
+            fixture["reviewer_id"],
+            JournalEntryReverse(idempotency_key=f"ap-ledger-link-reverse-journal-{suffix}-1"),
+        )
+        replacement_entry_id = await _create_supplier_ledger_link_journal_entry(
+            session, fixture, f"{suffix}-replacement", bank_credit=True
+        )
+        replacement = await service.link_posted_entry(
+            fixture["organization_id"],
+            fixture["actor_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            confirmation["id"],
+            replacement_entry_id,
+            f"ap-ledger-link-{suffix}-2",
+        )
+        assert replacement["link_sequence"] == 2
+        assert replacement["previous_link_id"] == link["id"]
+
+        with pytest.raises(HTTPException) as second_premature_reversal:
+            await reconciliation_service.reverse(
+                fixture["organization_id"],
+                fixture["reviewer_id"],
+                fixture["payment_id"],
+                fixture["bank_transaction_id"],
+                confirmation["id"],
+                f"ap-ledger-link-premature-reversal-2-{suffix}",
+                "Replacement journal entry is still posted",
+            )
+        assert second_premature_reversal.value.status_code == 409
+
+        await JournalEntryService(session).reverse(
+            fixture["organization_id"],
+            replacement_entry_id,
+            fixture["reviewer_id"],
+            JournalEntryReverse(idempotency_key=f"ap-ledger-link-reverse-journal-{suffix}-2"),
+        )
+        reversed_event = await reconciliation_service.reverse(
+            fixture["organization_id"],
+            fixture["reviewer_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            confirmation["id"],
+            f"ap-ledger-link-reconciliation-reversal-{suffix}",
+            "Both linked journal entries were reversed",
+        )
+        assert reversed_event["event_type"] == "REVERSED"
+
+        history = await service.list_links(
+            fixture["organization_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            confirmation["id"],
+        )
+        assert [item["link_sequence"] for item in history] == [1, 2]
+        assert [item["journal_entry_status"] for item in history] == ["REVERSED", "REVERSED"]
+
+        audit_valid, audit_count = await AuditLogRepository(session).inspect_organization_chain(
+            fixture["organization_id"]
+        )
+        assert audit_valid is True
+        assert audit_count >= 8
+
+
+@pytest.mark.asyncio
+async def test_supplier_payment_ledger_link_rejects_draft_wrong_direction_and_amount_mismatch():
+    from fastapi import HTTPException
+
+    from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
+
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        fixture = await _create_supplier_ledger_link_fixture(session, suffix)
+        confirmation = await _propose_and_confirm_supplier_payment_reconciliation(session, fixture, suffix)
+        service = SupplierPaymentLedgerLinkService(session)
+
+        draft_entry_id = await _create_supplier_ledger_link_journal_entry(
+            session, fixture, f"{suffix}-draft", bank_credit=True, post=False
+        )
+        with pytest.raises(HTTPException) as draft_error:
+            await service.link_posted_entry(
+                fixture["organization_id"],
+                fixture["actor_id"],
+                fixture["payment_id"],
+                fixture["bank_transaction_id"],
+                confirmation["id"],
+                draft_entry_id,
+                f"ap-ledger-link-draft-{suffix}",
+            )
+        assert draft_error.value.status_code == 409
+
+        wrong_direction_entry_id = await _create_supplier_ledger_link_journal_entry(
+            session, fixture, f"{suffix}-wrong-direction", bank_credit=False
+        )
+        with pytest.raises(HTTPException) as direction_error:
+            await service.link_posted_entry(
+                fixture["organization_id"],
+                fixture["actor_id"],
+                fixture["payment_id"],
+                fixture["bank_transaction_id"],
+                confirmation["id"],
+                wrong_direction_entry_id,
+                f"ap-ledger-link-wrong-direction-{suffix}",
+            )
+        assert direction_error.value.status_code == 409
+
+        wrong_amount_entry_id = await _create_supplier_ledger_link_journal_entry(
+            session,
+            fixture,
+            f"{suffix}-wrong-amount",
+            amount="99.00",
+            bank_credit=True,
+        )
+        with pytest.raises(HTTPException) as amount_error:
+            await service.link_posted_entry(
+                fixture["organization_id"],
+                fixture["actor_id"],
+                fixture["payment_id"],
+                fixture["bank_transaction_id"],
+                confirmation["id"],
+                wrong_amount_entry_id,
+                f"ap-ledger-link-wrong-amount-{suffix}",
+            )
+        assert amount_error.value.status_code == 409
+
+        from sqlalchemy import func, select
+
+        from app.models.supplier_payment_bank_reconciliation_ledger_link import (
+            SupplierPaymentBankReconciliationLedgerLink,
+        )
+
+        assert await session.scalar(
+            select(func.count(SupplierPaymentBankReconciliationLedgerLink.id)).where(
+                SupplierPaymentBankReconciliationLedgerLink.organization_id == fixture["organization_id"]
+            )
+        ) == 0
