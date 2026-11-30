@@ -43,7 +43,7 @@ AP checks have severity `REVIEW` and `blocks_close=false` in v1. They set `revie
 
 This is deliberate. The repository does not yet define a formally approved accounting policy that makes every invoice-date exception a legal close blocker. In particular, the endpoint does not infer an accrual, a cut-off adjustment, an accounting date, or a tax treatment. A finance reviewer must investigate the reported exceptions.
 
-The checklist is calculated on demand and is not a persisted sign-off. Its counts can change as invoices and journals change. The close endpoint re-evaluates its existing hard ledger controls at the time of closing; it does not require a review acknowledgement in this version.
+The checklist is calculated on demand and is not a persisted sign-off. Its AP counts are calculated in separate tenant-scoped SQL statements; v1 does not promise a single repeatable-read snapshot across every check. Concurrent invoice or journal changes can therefore be reflected at different points in the response. Re-run the checklist before acting on review items. The close endpoint re-evaluates its existing hard ledger controls at the time of closing; it does not require a review acknowledgement in this version.
 
 ## Not covered yet
 
