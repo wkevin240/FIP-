@@ -1128,38 +1128,42 @@ async def test_supplier_invoice_draft_post_service_rejects_pending_and_approved_
                 entry_date=date(2026, 11, 15),
             ),
         )
+        # The failed posting call rolls back its savepoint and expires ORM state;
+        # retain scalar identifiers before invoking that negative path.
+        draft_id = draft.id
+        journal_entry_id = draft.journal_entry_id
         await draft_service.request_void(
             organization_id,
             users["void_requester"],
             fixture["invoice_id"],
-            draft.id,
+            draft_id,
             "Do not post while the correction request is pending",
         )
         journal_service = JournalEntryService(session)
         with pytest.raises(HTTPException) as pending_error:
-            await journal_service.post(organization_id, draft.journal_entry_id, users["poster"])
+            await journal_service.post(organization_id, journal_entry_id, users["poster"])
         assert pending_error.value.status_code == 409
 
         approved = await draft_service.decide_void(
             organization_id,
             users["void_decider"],
             fixture["invoice_id"],
-            draft.id,
+            draft_id,
             approve=True,
             reason="The original draft is voided",
         )
         assert approved.event_type == "VOID_APPROVED"
         with pytest.raises(HTTPException) as approved_error:
-            await journal_service.post(organization_id, draft.journal_entry_id, users["poster"])
+            await journal_service.post(organization_id, journal_entry_id, users["poster"])
         assert approved_error.value.status_code == 409
 
-        persisted = await session.get(JournalEntry, draft.journal_entry_id)
+        persisted = await session.get(JournalEntry, journal_entry_id)
         assert persisted is not None
         assert persisted.status == JournalEntryStatus.DRAFT
         assert await session.scalar(
             select(func.count(LedgerPosting.id)).where(
                 LedgerPosting.organization_id == organization_id,
-                LedgerPosting.journal_entry_id == draft.journal_entry_id,
+                LedgerPosting.journal_entry_id == journal_entry_id,
             )
         ) == 0
     finally:
