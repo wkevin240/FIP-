@@ -142,7 +142,7 @@ async def test_create_journal_draft_uses_approved_manual_coding_and_stays_draft(
         end_date=date(2026, 11, 30),
     )
     session = FakeSession(
-        scalar_values=[None, invoice, coding, organization, period, None, None],
+        scalar_values=[None, invoice, None, coding, organization, period, None, None],
         scalar_rows=_accounts(),
     )
     service = SupplierInvoiceJournalDraftService(session)
@@ -185,7 +185,7 @@ async def test_journal_draft_requires_approved_coding() -> None:
     invoice = _invoice()
     coding = _coding()
     coding.status = "DRAFT"
-    session = FakeSession(scalar_values=[None, invoice, coding])
+    session = FakeSession(scalar_values=[None, invoice, None, coding])
     service = SupplierInvoiceJournalDraftService(session)
 
     with pytest.raises(HTTPException) as exc_info:
@@ -203,7 +203,7 @@ async def test_journal_draft_requires_approved_coding() -> None:
 
 @pytest.mark.asyncio
 async def test_journal_draft_creator_must_be_separate_from_invoice_and_coding_actors() -> None:
-    session = FakeSession(scalar_values=[None, _invoice(), _coding()])
+    session = FakeSession(scalar_values=[None, _invoice(), None, _coding()])
     service = SupplierInvoiceJournalDraftService(session)
 
     with pytest.raises(HTTPException) as exc_info:
@@ -278,7 +278,7 @@ async def test_journal_draft_rejects_payable_account_reused_as_a_debit_allocatio
         end_date=date(2026, 11, 30),
     )
     session = FakeSession(
-        scalar_values=[None, invoice, coding, SimpleNamespace(functional_currency_code="XAF"), period],
+        scalar_values=[None, invoice, None, coding, SimpleNamespace(functional_currency_code="XAF"), period],
     )
     service = SupplierInvoiceJournalDraftService(session)
 
