@@ -760,3 +760,409 @@ async def test_void_rejection_restores_draft_posting_eligibility_but_not_self_ap
             ) == "DRAFT"
     finally:
         await conn.close()
+
+
+async def _ap_posting_fixture(session):
+    from datetime import date, datetime, timezone
+    from uuid import uuid4
+
+    from app.core.enums.accounting import FiscalPeriodStatus, FiscalYearStatus
+    from app.models.accounting.account import Account
+    from app.models.accounting.fiscal_period import FiscalPeriod
+    from app.models.accounting.fiscal_year import FiscalYear
+    from app.models.membership import OrganizationMembership
+    from app.models.organization import Organization
+    from app.models.supplier import Supplier
+    from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
+    from app.models.supplier_invoice_accounting_coding import (
+        SupplierInvoiceAccountingCoding,
+        SupplierInvoiceAccountingCodingLine,
+    )
+    from app.models.user import User
+
+    organization_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    organization = Organization(
+        id=organization_id,
+        name=f"ap-posting-{organization_id}",
+        is_active=True,
+        functional_currency_code="XAF",
+    )
+    role_by_key = {
+        "invoice_creator": "ACCOUNTANT",
+        "invoice_approver": "MANAGER",
+        "coding_creator": "ACCOUNTANT",
+        "coding_reviewer": "MANAGER",
+        "journal_creator": "ACCOUNTANT",
+        "void_requester": "ACCOUNTANT",
+        "void_decider": "MANAGER",
+        "poster": "ACCOUNTANT",
+    }
+    users = {
+        key: User(
+            id=str(uuid4()),
+            email=f"{key}-{organization_id}@example.invalid",
+            full_name=key.replace("_", " ").title(),
+            hashed_password="integration-only",
+            is_active=True,
+            is_superuser=False,
+        )
+        for key in role_by_key
+    }
+    session.add(organization)
+    session.add_all(users.values())
+    await session.flush()
+    session.add_all(
+        [
+            OrganizationMembership(
+                user_id=user.id,
+                organization_id=organization_id,
+                role=role_by_key[key],
+                is_active=True,
+            )
+            for key, user in users.items()
+        ]
+    )
+    await session.flush()
+
+    supplier_id = str(uuid4())
+    supplier = Supplier(
+        id=supplier_id,
+        organization_id=organization_id,
+        code=f"SUP-{organization_id[:8].upper()}",
+        legal_name="PostgreSQL integration supplier",
+        is_active=True,
+        created_by=users["invoice_creator"].id,
+        updated_by=users["invoice_creator"].id,
+    )
+    invoice_id = str(uuid4())
+    invoice = SupplierInvoice(
+        id=invoice_id,
+        organization_id=organization_id,
+        supplier_id=supplier_id,
+        invoice_number=f"INV-{organization_id[:8].upper()}",
+        invoice_date=date(2026, 11, 1),
+        due_date=date(2026, 11, 30),
+        currency_code="XAF",
+        subtotal=Decimal("100.00"),
+        tax_amount=Decimal("18.00"),
+        total_amount=Decimal("118.00"),
+        description="PostgreSQL integration fixture",
+        status=SupplierInvoiceStatus.DRAFT,
+        created_by=users["invoice_creator"].id,
+        updated_by=users["invoice_creator"].id,
+    )
+    payable_id, debit_id, tax_id = str(uuid4()), str(uuid4()), str(uuid4())
+    accounts = [
+        Account(
+            id=payable_id,
+            organization_id=organization_id,
+            code=f"AP-P-{organization_id[:5].upper()}",
+            name="Supplier payable fixture",
+            account_type="PAYABLE_BUCKET",
+            is_active=True,
+            level=1,
+            path="/",
+        ),
+        Account(
+            id=debit_id,
+            organization_id=organization_id,
+            code=f"AP-E-{organization_id[:5].upper()}",
+            name="Expense allocation fixture",
+            account_type="OPERATING_BUCKET",
+            is_active=True,
+            level=1,
+            path="/",
+        ),
+        Account(
+            id=tax_id,
+            organization_id=organization_id,
+            code=f"AP-T-{organization_id[:5].upper()}",
+            name="Tax component fixture",
+            account_type="TAX_BUCKET",
+            is_active=True,
+            level=1,
+            path="/",
+        ),
+    ]
+    fiscal_year_id, fiscal_period_id = str(uuid4()), str(uuid4())
+    fiscal_year = FiscalYear(
+        id=fiscal_year_id,
+        organization_id=organization_id,
+        name="2026",
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 12, 31),
+        status=FiscalYearStatus.OPEN,
+    )
+    fiscal_period = FiscalPeriod(
+        id=fiscal_period_id,
+        organization_id=organization_id,
+        fiscal_year_id=fiscal_year_id,
+        name="November 2026",
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 11, 30),
+        status=FiscalPeriodStatus.OPEN,
+    )
+    session.add_all([supplier, invoice, *accounts, fiscal_year, fiscal_period])
+    await session.flush()
+
+    invoice.status = SupplierInvoiceStatus.APPROVED
+    invoice.approved_by = users["invoice_approver"].id
+    invoice.approved_at = now
+    invoice.updated_by = users["invoice_approver"].id
+    await session.flush()
+
+    coding_id = str(uuid4())
+    coding = SupplierInvoiceAccountingCoding(
+        id=coding_id,
+        organization_id=organization_id,
+        invoice_id=invoice_id,
+        version=1,
+        currency_code_snapshot="XAF",
+        subtotal_snapshot=Decimal("100.00"),
+        tax_amount_snapshot=Decimal("18.00"),
+        total_amount_snapshot=Decimal("118.00"),
+        payable_account_id=payable_id,
+        tax_component_account_id=tax_id,
+        status="DRAFT",
+        idempotency_key=f"coding-{coding_id}",
+        request_hash="a" * 64,
+        created_by=users["coding_creator"].id,
+    )
+    session.add(coding)
+    await session.flush()
+    session.add(
+        SupplierInvoiceAccountingCodingLine(
+            id=str(uuid4()),
+            organization_id=organization_id,
+            coding_id=coding_id,
+            line_number=1,
+            account_id=debit_id,
+            amount=Decimal("100.00"),
+            description="Manually approved subtotal allocation",
+        )
+    )
+    await session.flush()
+    coding.status = "APPROVED"
+    coding.decided_by = users["coding_reviewer"].id
+    coding.decided_at = now
+    await session.flush()
+
+    return {
+        "organization_id": organization_id,
+        "invoice_id": invoice_id,
+        "coding_id": coding_id,
+        "fiscal_period_id": fiscal_period_id,
+        "users": {key: user.id for key, user in users.items()},
+        "account_ids": {"payable": payable_id, "debit": debit_id, "tax": tax_id},
+    }
+
+
+async def _open_ap_posting_session():
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    database_uri = (
+        f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
+        f":{os.getenv('POSTGRES_PASSWORD', 'fip_password')}@{server}"
+        f":{os.getenv('POSTGRES_PORT', '5432')}/{os.getenv('POSTGRES_DB', 'fip_db')}"
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    connection = await engine.connect()
+    transaction = await connection.begin()
+    session = AsyncSession(
+        bind=connection,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    return engine, connection, transaction, session
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_draft_posts_real_ledger_rows_after_void_rejection_and_retry_is_idempotent():
+    from datetime import date
+    from decimal import Decimal
+
+    from sqlalchemy import func, select
+
+    from app.models.audit.audit_log import AuditLog
+    from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
+    from app.models.accounting.ledger_posting import LedgerPosting
+    from app.schemas.supplier_invoice_journal_draft import SupplierInvoiceJournalDraftCreate
+    from app.services.accounting.journal_entry_service import JournalEntryService
+    from app.services.supplier_invoice_journal_draft_service import SupplierInvoiceJournalDraftService
+
+    engine, connection, transaction, session = await _open_ap_posting_session()
+    try:
+        fixture = await _ap_posting_fixture(session)
+        organization_id = fixture["organization_id"]
+        users = fixture["users"]
+        draft_service = SupplierInvoiceJournalDraftService(session)
+        draft = await draft_service.create_draft(
+            organization_id,
+            users["journal_creator"],
+            fixture["invoice_id"],
+            "ap-post-after-rejected-void",
+            SupplierInvoiceJournalDraftCreate(
+                coding_id=fixture["coding_id"],
+                fiscal_period_id=fixture["fiscal_period_id"],
+                entry_date=date(2026, 11, 15),
+            ),
+        )
+        await draft_service.request_void(
+            organization_id,
+            users["void_requester"],
+            fixture["invoice_id"],
+            draft.id,
+            "Review the entry date before posting",
+        )
+        rejected = await draft_service.decide_void(
+            organization_id,
+            users["void_decider"],
+            fixture["invoice_id"],
+            draft.id,
+            approve=False,
+            reason="The original date is supported; retain this draft",
+        )
+        assert rejected.event_type == "VOID_REJECTED"
+
+        journal_service = JournalEntryService(session)
+        posted = await journal_service.post(
+            organization_id,
+            draft.journal_entry_id,
+            users["poster"],
+        )
+        assert posted.status == JournalEntryStatus.POSTED
+        assert posted.posted_by == users["poster"]
+
+        postings = list(
+            await session.scalars(
+                select(LedgerPosting)
+                .where(
+                    LedgerPosting.organization_id == organization_id,
+                    LedgerPosting.journal_entry_id == draft.journal_entry_id,
+                )
+                .order_by(LedgerPosting.line_number)
+            )
+        )
+        assert len(postings) == 3
+        assert sum((Decimal(row.debit) for row in postings), Decimal("0.00")) == Decimal("118.00")
+        assert sum((Decimal(row.credit) for row in postings), Decimal("0.00")) == Decimal("118.00")
+        assert [row.account_id for row in postings] == [
+            fixture["account_ids"]["debit"],
+            fixture["account_ids"]["tax"],
+            fixture["account_ids"]["payable"],
+        ]
+
+        retry = await journal_service.post(
+            organization_id,
+            draft.journal_entry_id,
+            users["poster"],
+        )
+        assert retry.status == JournalEntryStatus.POSTED
+        assert retry.posted_by == users["poster"]
+        assert await session.scalar(
+            select(func.count(LedgerPosting.id)).where(
+                LedgerPosting.organization_id == organization_id,
+                LedgerPosting.journal_entry_id == draft.journal_entry_id,
+            )
+        ) == 3
+
+        audit_rows = list(
+            await session.scalars(
+                select(AuditLog)
+                .where(AuditLog.organization_id == organization_id)
+                .order_by(AuditLog.sequence_no)
+            )
+        )
+        assert [row.action for row in audit_rows] == [
+            "JOURNAL_ENTRY_CREATED",
+            "SUPPLIER_INVOICE_JOURNAL_DRAFT_CREATED",
+            "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_REQUESTED",
+            "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_REJECTED",
+            "JOURNAL_ENTRY_POSTED",
+        ]
+        assert all(
+            current.previous_hash == previous.record_hash
+            for previous, current in zip(audit_rows, audit_rows[1:])
+        )
+        persisted = await session.get(JournalEntry, draft.journal_entry_id)
+        assert persisted is not None
+        assert persisted.status == JournalEntryStatus.POSTED
+    finally:
+        await session.close()
+        await transaction.rollback()
+        await connection.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_draft_post_service_rejects_pending_and_approved_voids():
+    from datetime import date
+    from sqlalchemy import func, select
+    from fastapi import HTTPException
+
+    from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
+    from app.models.accounting.ledger_posting import LedgerPosting
+    from app.schemas.supplier_invoice_journal_draft import SupplierInvoiceJournalDraftCreate
+    from app.services.accounting.journal_entry_service import JournalEntryService
+    from app.services.supplier_invoice_journal_draft_service import SupplierInvoiceJournalDraftService
+
+    engine, connection, transaction, session = await _open_ap_posting_session()
+    try:
+        fixture = await _ap_posting_fixture(session)
+        organization_id = fixture["organization_id"]
+        users = fixture["users"]
+        draft_service = SupplierInvoiceJournalDraftService(session)
+        draft = await draft_service.create_draft(
+            organization_id,
+            users["journal_creator"],
+            fixture["invoice_id"],
+            "ap-post-blocked-by-void",
+            SupplierInvoiceJournalDraftCreate(
+                coding_id=fixture["coding_id"],
+                fiscal_period_id=fixture["fiscal_period_id"],
+                entry_date=date(2026, 11, 15),
+            ),
+        )
+        await draft_service.request_void(
+            organization_id,
+            users["void_requester"],
+            fixture["invoice_id"],
+            draft.id,
+            "Do not post while the correction request is pending",
+        )
+        journal_service = JournalEntryService(session)
+        with pytest.raises(HTTPException) as pending_error:
+            await journal_service.post(organization_id, draft.journal_entry_id, users["poster"])
+        assert pending_error.value.status_code == 409
+
+        approved = await draft_service.decide_void(
+            organization_id,
+            users["void_decider"],
+            fixture["invoice_id"],
+            draft.id,
+            approve=True,
+            reason="The original draft is voided",
+        )
+        assert approved.event_type == "VOID_APPROVED"
+        with pytest.raises(HTTPException) as approved_error:
+            await journal_service.post(organization_id, draft.journal_entry_id, users["poster"])
+        assert approved_error.value.status_code == 409
+
+        persisted = await session.get(JournalEntry, draft.journal_entry_id)
+        assert persisted is not None
+        assert persisted.status == JournalEntryStatus.DRAFT
+        assert await session.scalar(
+            select(func.count(LedgerPosting.id)).where(
+                LedgerPosting.organization_id == organization_id,
+                LedgerPosting.journal_entry_id == draft.journal_entry_id,
+            )
+        ) == 0
+    finally:
+        await session.close()
+        await transaction.rollback()
+        await connection.close()
+        await engine.dispose()
