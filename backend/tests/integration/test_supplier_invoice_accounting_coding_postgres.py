@@ -308,16 +308,17 @@ async def test_supplier_invoice_accounting_coding_rejects_incomplete_subtotal_al
     try:
         async with conn.transaction():
             fixture = await _insert_coding_fixture(conn)
-            await conn.execute(
-                """
-                UPDATE supplier_invoice_accounting_coding_lines
-                   SET amount = 99.00
-                 WHERE organization_id = $1 AND coding_id = $2
-                """,
-                fixture["organization_id"],
-                fixture["coding_id"],
-            )
             with pytest.raises(asyncpg.PostgresError, match="must equal the invoice subtotal"):
-                await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE supplier_invoice_accounting_coding_lines
+                           SET amount = 99.00
+                         WHERE organization_id = $1 AND coding_id = $2
+                        """,
+                        fixture["organization_id"],
+                        fixture["coding_id"],
+                    )
+                    await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
     finally:
         await conn.close()
