@@ -101,6 +101,9 @@ class SupplierPaymentResponse(BaseModel):
     unapplied_amount: Decimal
     allocation_count: int
     reversed_at: datetime | None
+    reversal_id: str | None = None
+    reversal_reason: str | None = None
+    reversed_by: str | None = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -142,6 +145,9 @@ class SupplierPaymentWorklistItem(BaseModel):
     unapplied_amount: Decimal
     allocation_count: int
     reversed_at: datetime | None
+    reversal_id: str | None = None
+    reversal_reason: str | None = None
+    reversed_by: str | None = None
 
     model_config = ConfigDict(extra="forbid")
 

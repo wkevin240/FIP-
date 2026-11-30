@@ -163,6 +163,9 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
     assert summary["allocated_amount"] == Decimal("100.00")
     assert summary["unapplied_amount"] == Decimal("0.00")
     assert summary["allocation_count"] == 2
+    assert summary["reversal_id"] is None
+    assert summary["reversal_reason"] is None
+    assert summary["reversed_by"] is None
 
     invoice_service = SupplierInvoiceService(db_session)
     aging = await invoice_service.approved_exposure_aging(organization.id, date(2026, 11, 29))
@@ -189,12 +192,18 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
     assert reversed_payment["status"] == "REVERSED"
     assert reversed_payment["allocated_amount"] == Decimal("0.00")
     assert reversed_payment["allocation_count"] == 0
+    assert reversed_payment["reversal_id"] is not None
+    assert reversed_payment["reversal_reason"] == "Duplicate bank instruction"
+    assert reversed_payment["reversed_by"] == manager.id
 
     reversal_replay = await payments.reverse(
         organization.id, manager.id, payment["id"], reversal_data, "payment-reversal-key"
     )
     assert reversal_replay["id"] == reversed_payment["id"]
     assert reversal_replay["status"] == "REVERSED"
+    assert reversal_replay["reversal_id"] == reversed_payment["reversal_id"]
+    assert reversal_replay["reversal_reason"] == reversed_payment["reversal_reason"]
+    assert reversal_replay["reversed_by"] == reversed_payment["reversed_by"]
 
     with pytest.raises(HTTPException) as changed_payload:
         await payments.reverse(
@@ -449,6 +458,9 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
     assert second_page["items"][0]["unapplied_amount"] == Decimal("0.00")
     assert second_page["items"][0]["allocation_count"] == 0
+    assert second_page["items"][0]["reversal_id"] == "worklist-reversal-3"
+    assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
+    assert second_page["items"][0]["reversed_by"] == manager.id
     assert second_page["next_cursor"] is None
 
     fully_allocated = await service.list_payments(

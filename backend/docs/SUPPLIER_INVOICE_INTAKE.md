@@ -94,6 +94,10 @@ bank has settled the payment and it does not create a journal entry.
   Existing historical reversal rows remain NULL rather than receiving
   fabricated keys; those rows cannot be replayed idempotently and remain
   protected by the one-reversal-per-payment constraint.
+- Payment read and worklist responses expose `reversal_id`,
+  `reversal_reason`, `reversed_by` and `reversed_at`. These fields are NULL when
+  no reversal exists. The idempotency key is deliberately not returned by read
+  endpoints; it is a request-deduplication token, not business evidence.
 - Approved supplier-invoice exposure aging now reports the remaining amount
   after effective allocations, grouped by supplier and currency.
 

@@ -661,6 +661,9 @@ async def test_supplier_payment_worklist_keyset_and_filters_on_postgresql():
             assert second_page["items"][0]["status"] == "REVERSED"
             assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
             assert second_page["items"][0]["allocation_count"] == 0
+            assert second_page["items"][0]["reversal_id"] == f"payment-worklist-reversal-{suffix}"
+            assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
+            assert second_page["items"][0]["reversed_by"] == manager_id
             assert second_page["next_cursor"] is None
 
             fully_allocated = await service.list_payments(
