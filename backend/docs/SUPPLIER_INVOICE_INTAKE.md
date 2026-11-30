@@ -57,8 +57,9 @@ bank has settled the payment and it does not create a journal entry.
   is mandatory.
 - `GET /api/v1/supplier-payments/{payment_id}/reconciliation` returns the
   allocated, unapplied and reversed state.
-- `POST /api/v1/supplier-payments/{payment_id}/reverse` appends a reversal.
-  The original payment creator cannot reverse their own payment.
+- `POST /api/v1/supplier-payments/{payment_id}/reverse` appends a reversal and
+  requires an `Idempotency-Key` header (1–128 characters). The original payment
+  creator cannot reverse their own payment.
 
 ### Persistence and concurrency invariants
 
@@ -85,6 +86,14 @@ bank has settled the payment and it does not create a journal entry.
   invoice cannot be returned to draft after allocation history exists.
 - Reversing a payment makes its allocations ineffective for outstanding
   exposure without deleting or rewriting those allocations.
+- Reversal idempotency keys are unique within an organization. An exact retry
+  with the same payment and reason returns the current reversed payment state
+  without appending a second audit event. Reusing the key with a different
+  payment/reason, or attempting a second reversal with another key, returns
+  HTTP 409. PostgreSQL requires a nonblank key on every new reversal insert.
+  Existing historical reversal rows remain NULL rather than receiving
+  fabricated keys; those rows cannot be replayed idempotently and remain
+  protected by the one-reversal-per-payment constraint.
 - Approved supplier-invoice exposure aging now reports the remaining amount
   after effective allocations, grouped by supplier and currency.
 

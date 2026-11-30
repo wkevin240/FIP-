@@ -110,9 +110,14 @@ async def read_supplier_payment_reconciliation(
 async def reverse_supplier_payment(
     payment_id: str,
     reversal_in: SupplierPaymentReverse,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
     tenant: CurrentTenant = Depends(require_permission("supplier_payment:reverse")),
     service: SupplierPaymentService = Depends(get_supplier_payment_service),
 ):
     return await service.reverse(
-        tenant.organization_id, tenant.user_id, payment_id, reversal_in
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        reversal_in,
+        idempotency_key,
     )

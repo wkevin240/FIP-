@@ -58,6 +58,10 @@ class SupplierPaymentService:
             and Decimal(allocation.amount) == data.amount
         )
 
+    @staticmethod
+    def _same_reversal(reversal: SupplierPaymentReversal, payment_id: str, data: SupplierPaymentReverse) -> bool:
+        return reversal.payment_id == payment_id and reversal.reason == data.reason
+
     async def _payment_response(self, organization_id: str, payment_id: str) -> dict:
         allocation_summary = (
             select(
@@ -663,7 +667,26 @@ class SupplierPaymentService:
         await self.session.refresh(allocation)
         return allocation
 
-    async def reverse(self, organization_id: str, actor_id: str, payment_id: str, data: SupplierPaymentReverse) -> dict:
+    async def reverse(
+        self,
+        organization_id: str,
+        actor_id: str,
+        payment_id: str,
+        data: SupplierPaymentReverse,
+        idempotency_key: str,
+    ) -> dict:
+        if not isinstance(idempotency_key, str):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Idempotency-Key must be text",
+            )
+        key = idempotency_key.strip()
+        if not key or len(key) > 128:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Idempotency-Key must contain between 1 and 128 non-whitespace characters",
+            )
+
         payment = await self.session.scalar(
             select(SupplierPayment).where(
                 SupplierPayment.organization_id == organization_id,
@@ -674,17 +697,34 @@ class SupplierPaymentService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
         if payment.created_by == actor_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Payment creator cannot reverse the same payment")
-        existing = await self.session.scalar(
+
+        existing_by_key = await self.session.scalar(
+            select(SupplierPaymentReversal).where(
+                SupplierPaymentReversal.organization_id == organization_id,
+                SupplierPaymentReversal.idempotency_key == key,
+            )
+        )
+        if existing_by_key is not None:
+            if not self._same_reversal(existing_by_key, payment.id, data):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency-Key was already used with a different supplier payment reversal",
+                )
+            return await self._payment_response(organization_id, payment.id)
+
+        existing_for_payment = await self.session.scalar(
             select(SupplierPaymentReversal).where(
                 SupplierPaymentReversal.organization_id == organization_id,
                 SupplierPaymentReversal.payment_id == payment.id,
             )
         )
-        if existing is not None:
+        if existing_for_payment is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier payment is already reversed")
+
         reversal = SupplierPaymentReversal(
             organization_id=organization_id,
             payment_id=payment.id,
+            idempotency_key=key,
             reason=data.reason,
             reversed_by=actor_id,
             reversed_at=datetime.now(timezone.utc),
@@ -693,7 +733,12 @@ class SupplierPaymentService:
         try:
             await self.session.flush()
             await self.audit_repository.append(
-                AuditContext(organization_id=organization_id, actor_id=actor_id, action="SUPPLIER_PAYMENT_REVERSED"),
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="SUPPLIER_PAYMENT_REVERSED",
+                    request_id=key,
+                ),
                 entity_type="supplier_payment",
                 entity_id=payment.id,
                 payload={
@@ -705,7 +750,18 @@ class SupplierPaymentService:
             await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier payment reversal conflicts with existing data") from exc
+            existing = await self.session.scalar(
+                select(SupplierPaymentReversal).where(
+                    SupplierPaymentReversal.organization_id == organization_id,
+                    SupplierPaymentReversal.idempotency_key == key,
+                )
+            )
+            if existing is not None and self._same_reversal(existing, payment.id, data):
+                return await self._payment_response(organization_id, payment.id)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier payment reversal conflicts with existing data",
+            ) from exc
         except Exception:
             await self.session.rollback()
             raise
