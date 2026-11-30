@@ -6,7 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
-from app.models.supplier_payment import SupplierPayment, SupplierPaymentReversal
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentMethod,
+    SupplierPaymentReversal,
+)
 from app.models.supplier_payment_bank_reconciliation_event import (
     SupplierPaymentBankReconciliationEvent,
 )
@@ -169,7 +173,11 @@ class SupplierPaymentReconciliationStatusService:
             raise self._conflict("The latest supplier ledger link references an unavailable journal entry")
 
         entry_status_value = self._status_value(entry_status) if entry_status is not None else None
-        if event is None:
+        if payment.payment_method != SupplierPaymentMethod.BANK_TRANSFER.value:
+            if event is not None or link is not None:
+                raise self._conflict("A non-bank supplier payment has bank-reconciliation records")
+            reconciliation_status = "NOT_APPLICABLE"
+        elif event is None:
             reconciliation_status = "UNMATCHED"
         elif event.event_type == "PROPOSED":
             reconciliation_status = "PROPOSAL_PENDING"
@@ -233,6 +241,7 @@ class SupplierPaymentReconciliationStatusService:
             "payment_date": payment.payment_date,
             "amount": payment.amount,
             "currency_code": payment.currency_code,
+            "payment_method": payment.payment_method,
             "payment_reversed": bool(is_reversed),
             "status": reconciliation_status,
             "bank_transaction": bank_transaction,
