@@ -69,7 +69,6 @@ class SupplierInvoiceJournalDraftService:
             "entry_date": entry.entry_date.isoformat(),
             "status": entry.status.value,
             "idempotency_key": entry.idempotency_key,
-            "source_invoice_id": None,
             "lines": [
                 {
                     "line_id": line.id,

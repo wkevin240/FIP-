@@ -357,6 +357,8 @@ def upgrade() -> None:
         AS $$
         DECLARE
             v_link_exists boolean;
+            v_account_id text;
+            v_account_active boolean;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 SELECT EXISTS (
@@ -392,6 +394,26 @@ def upgrade() -> None:
                     RAISE EXCEPTION 'Posting a supplier-invoice journal requires posted metadata'
                         USING ERRCODE = '23514';
                 END IF;
+
+                -- Accounts can be deactivated after draft creation. Re-lock and
+                -- revalidate every linked account at posting time so a concurrent
+                -- deactivation cannot slip between this check and the POSTED state.
+                FOR v_account_id IN
+                    SELECT DISTINCT account_id
+                      FROM journal_entry_lines
+                     WHERE journal_entry_id = NEW.id
+                     ORDER BY account_id
+                LOOP
+                    SELECT is_active INTO v_account_active
+                      FROM accounts
+                     WHERE organization_id = NEW.organization_id
+                       AND id = v_account_id
+                     FOR SHARE;
+                    IF NOT FOUND OR NOT v_account_active THEN
+                        RAISE EXCEPTION 'A supplier-invoice journal account is inactive or no longer tenant-owned'
+                            USING ERRCODE = '23514';
+                    END IF;
+                END LOOP;
                 RETURN NEW;
             END IF;
 

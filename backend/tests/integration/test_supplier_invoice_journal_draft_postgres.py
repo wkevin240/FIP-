@@ -214,6 +214,7 @@ async def _fixture(conn: asyncpg.Connection) -> dict[str, str]:
         "coding_id": coding_id,
         "fiscal_period_id": fiscal_period_id,
         "journal_creator": journal_creator,
+        "invoice_approver": invoice_approver,
         "payable_account_id": payable_account_id,
         "debit_account_id": debit_account_id,
         "tax_account_id": tax_account_id,
@@ -403,6 +404,37 @@ async def test_supplier_invoice_journal_draft_requires_exact_coding_and_locks_so
                         journal_id,
                     )
             assert line_error.value.sqlstate == "55000"
+
+            # A linked draft must not be posted after one of its explicitly
+            # selected accounts has been deactivated. The trigger takes a
+            # share lock, serializing this check with concurrent deactivation.
+            await conn.execute(
+                "UPDATE accounts SET is_active = false WHERE organization_id = $1 AND id = $2",
+                fixture["organization_id"],
+                fixture["debit_account_id"],
+            )
+            with pytest.raises(asyncpg.PostgresError) as inactive_account_error:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE journal_entries
+                           SET status = 'POSTED',
+                               posted_at = now(),
+                               posted_by = $1
+                         WHERE organization_id = $2 AND id = $3
+                        """,
+                        fixture["invoice_approver"],
+                        fixture["organization_id"],
+                        journal_id,
+                    )
+            assert inactive_account_error.value.sqlstate == "23514"
+            assert "inactive" in str(inactive_account_error.value).lower()
+            journal_status = await conn.fetchval(
+                "SELECT status::text FROM journal_entries WHERE organization_id = $1 AND id = $2",
+                fixture["organization_id"],
+                journal_id,
+            )
+            assert journal_status == "DRAFT"
 
             with pytest.raises(asyncpg.PostgresError) as delete_error:
                 async with conn.transaction():
