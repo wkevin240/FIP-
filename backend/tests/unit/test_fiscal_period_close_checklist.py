@@ -421,7 +421,9 @@ def test_close_checklist_route_is_registered():
 
 
 @pytest.mark.asyncio
-async def test_close_checklist_reports_ar_draft_invoices_and_net_unapplied_receipts(db_session):
+async def test_close_checklist_reports_ar_draft_invoices_and_net_unapplied_receipts(
+    db_session,
+):
     organization_id = "org-period-close-checklist-ar"
     creator = User(
         id="close-checklist-ar-creator",
@@ -555,7 +557,12 @@ async def test_close_checklist_reports_ar_draft_invoices_and_net_unapplied_recei
         created_by=creator.id,
     )
 
-    def allocation(allocation_id: str, receipt: CustomerReceipt, invoice: CustomerInvoice, amount: str):
+    def allocation(
+        allocation_id: str,
+        receipt: CustomerReceipt,
+        invoice: CustomerInvoice,
+        amount: str,
+    ):
         return CustomerReceiptAllocation(
             id=allocation_id,
             organization_id=organization_id,
