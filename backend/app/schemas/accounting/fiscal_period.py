@@ -51,7 +51,7 @@ class FiscalPeriodCloseReadinessResponse(BaseModel):
 
 class FiscalPeriodCloseChecklistCheck(BaseModel):
     code: str
-    scope: Literal["GENERAL_LEDGER", "ACCOUNTS_PAYABLE", "TREASURY"]
+    scope: Literal["GENERAL_LEDGER", "ACCOUNTS_RECEIVABLE", "ACCOUNTS_PAYABLE", "TREASURY"]
     severity: Literal["BLOCKER", "REVIEW"]
     count: int = Field(ge=0)
     passed: bool
