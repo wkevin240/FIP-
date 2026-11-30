@@ -73,3 +73,56 @@ After the link is created:
   approved coding, fiscal period and entry date have been reviewed.
 - CI fixtures prove database mechanics only. They do not validate real
   supplier invoices or the accounting treatment selected by an organization.
+
+
+## Void, rejection and controlled replacement
+
+A generated source-linked journal draft is not edited or deleted to correct it.
+The correction workflow is an append-only maker-checker event stream:
+
+- `VOID_REQUESTED`: an active ACCOUNTANT requests cancellation with a mandatory
+  reason. The original draft creator cannot request its own void.
+- `VOID_APPROVED`: an active MANAGER (or OWNER/ADMIN) approves the request.
+  The decision maker must differ from both the draft creator and requester.
+- `VOID_REJECTED`: an active MANAGER (or OWNER/ADMIN) rejects the request,
+  with a mandatory reason. A rejected draft returns to the active state and may
+  be submitted for a new request.
+
+A pending request blocks posting. An approved void permanently blocks the
+original journal from being posted; the original journal and source link remain
+in place as historical evidence. A rejected request does not void the draft.
+Events are immutable and contiguous per draft. The database enforces actor
+segregation, tenant membership, role boundaries, request/decision ordering,
+and the journal-row lock order used to serialize void decisions against posting.
+
+Endpoints:
+
+- `POST /api/v1/supplier-invoices/{invoice_id}/accounting-journal-draft/{draft_id}/void-request`
+  - Permission: `supplier_invoice:request_journal_draft_void`
+  - Body: non-blank `reason`
+- `POST /api/v1/supplier-invoices/{invoice_id}/accounting-journal-draft/{draft_id}/void-decision`
+  - Permission: `supplier_invoice:decide_journal_draft_void`
+  - Body: `approve` and non-blank `reason`
+- `GET /api/v1/supplier-invoices/{invoice_id}/accounting-journal-draft/{draft_id}/void-lifecycle`
+  - Permission: `journal_entry:read`
+
+After a `VOID_APPROVED` event, a replacement DRAFT may be generated from the
+same still-approved invoice and coding using a **new Idempotency-Key**. The
+previous draft and its journal remain immutable and visible in history. Only
+one non-voided or unresolved draft version may exist for an invoice. The
+database serializes replacement creation on the invoice row and rechecks the
+latest event before accepting a new source link. The invoice-level GET endpoint
+returns the latest draft version; use the lifecycle endpoint with a draft ID to
+inspect an older version.
+
+The journal remains in the existing `DRAFT` status after an approved void:
+the append-only source lifecycle is the authoritative void state. Posting is
+blocked by a database trigger while a void request is pending or approved.
+This avoids introducing a new journal status into the shared ledger lifecycle.
+The workflow does not delete a journal, create a reversal, create LedgerPosting
+rows, or post a replacement automatically.
+
+The PostgreSQL contract tests verify pending/approved posting blocks,
+maker-checker rejection, immutable event history, and a replacement link after
+approval. These tests exercise database guards; they do not claim that a
+journal was posted or that a real supplier invoice was corrected.
