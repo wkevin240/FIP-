@@ -273,7 +273,8 @@ def upgrade() -> None:
                 SELECT is_active INTO v_supplier_active
                   FROM suppliers
                  WHERE organization_id = NEW.organization_id
-                   AND id = v_invoice.supplier_id;
+                   AND id = v_invoice.supplier_id
+                 FOR SHARE;
                 IF NOT FOUND OR NOT v_supplier_active THEN
                     RAISE EXCEPTION 'Supplier must be active for accounting coding'
                         USING ERRCODE = '23514';
@@ -282,7 +283,8 @@ def upgrade() -> None:
                 SELECT is_active INTO v_account_active
                   FROM accounts
                  WHERE organization_id = NEW.organization_id
-                   AND id = NEW.payable_account_id;
+                   AND id = NEW.payable_account_id
+                 FOR SHARE;
                 IF NOT FOUND OR NOT v_account_active THEN
                     RAISE EXCEPTION 'Supplier payable account must be active and belong to this organization'
                         USING ERRCODE = '23514';
@@ -292,7 +294,8 @@ def upgrade() -> None:
                     SELECT is_active INTO v_account_active
                       FROM accounts
                      WHERE organization_id = NEW.organization_id
-                       AND id = NEW.tax_component_account_id;
+                       AND id = NEW.tax_component_account_id
+                     FOR SHARE;
                     IF NOT FOUND OR NOT v_account_active THEN
                         RAISE EXCEPTION 'Tax component account must be active and belong to this organization'
                             USING ERRCODE = '23514';
@@ -532,7 +535,8 @@ def upgrade() -> None:
                 SELECT is_active INTO v_account_active
                   FROM accounts
                  WHERE organization_id = NEW.organization_id
-                   AND id = NEW.account_id;
+                   AND id = NEW.account_id
+                 FOR SHARE;
                 IF NOT FOUND OR NOT v_account_active THEN
                     RAISE EXCEPTION 'Debit allocation account must be active and belong to this organization'
                         USING ERRCODE = '23514';
