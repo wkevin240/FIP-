@@ -392,3 +392,22 @@ OHADA account mapping and not a journal posting.
 balance.** An APPROVED coding means only that the account allocation was
 reviewed. The subsequent supplier-invoice-to-journal posting workflow remains
 a separate, unimplemented step and must reuse the existing JournalEntryService.
+
+### Coding-decision source locking
+
+The PostgreSQL decision trigger rechecks the supplier and every selected account
+when a DRAFT coding is approved or rejected. It takes FOR SHARE row locks on
+the supplier and on the union of the payable, tax-component and debit-allocation
+accounts, acquiring account locks in ascending account-ID order. A concurrent
+deactivation therefore cannot commit between the active-state check and the
+coding decision: the decision waits, then sees the committed inactive state and
+is rejected. This is a database boundary as well as an application-service
+check; direct SQL decisions receive the same protection.
+
+The PostgreSQL integration suite exercises this race independently for the
+supplier, payable account, tax-component account and debit-allocation account.
+Each scenario uses separate PostgreSQL sessions, verifies an actual lock wait
+through pg_stat_activity / pg_blocking_pids, commits the deactivation, and
+requires the coding decision to fail while the coding remains DRAFT. The
+committed fixture rows are removed from the disposable integration database
+after each scenario.
