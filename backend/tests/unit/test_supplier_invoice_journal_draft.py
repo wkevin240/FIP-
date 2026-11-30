@@ -241,3 +241,27 @@ async def test_exact_idempotent_journal_draft_retry_returns_existing_record() ->
 
     assert result is existing
     session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_idempotency_is_rechecked_after_waiting_for_invoice_lock() -> None:
+    request = _request()
+    request_hash = SupplierInvoiceJournalDraftService._request_hash("invoice-1", request)
+    existing = SimpleNamespace(
+        invoice_id="invoice-1",
+        request_hash=request_hash,
+        journal_entry=SimpleNamespace(status=JournalEntryStatus.DRAFT),
+    )
+    session = FakeSession(scalar_values=[None, _invoice(), existing])
+    service = SupplierInvoiceJournalDraftService(session)
+
+    result = await service.create_draft(
+        "org-1",
+        "journal-creator",
+        "invoice-1",
+        "request-1",
+        request,
+    )
+
+    assert result is existing
+    session.commit.assert_not_awaited()

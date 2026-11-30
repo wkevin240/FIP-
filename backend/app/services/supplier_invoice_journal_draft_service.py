@@ -122,6 +122,25 @@ class SupplierInvoiceJournalDraftService:
         )
         if invoice is None:
             raise HTTPException(status_code=404, detail="Supplier invoice not found")
+
+        # Recheck after taking the invoice lock. A concurrent request using the
+        # same key may have committed while this transaction waited for that lock.
+        existing_key = await self.session.scalar(
+            select(SupplierInvoiceJournalDraft)
+            .options(self._load_options())
+            .where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.idempotency_key == normalized_key,
+            )
+        )
+        if existing_key is not None:
+            if existing_key.request_hash != request_hash or existing_key.invoice_id != invoice_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency-Key was already used for a different supplier-invoice journal request",
+                )
+            return existing_key
+
         if invoice.status != SupplierInvoiceStatus.APPROVED:
             raise HTTPException(status_code=409, detail="Journal draft requires an approved supplier invoice")
 
