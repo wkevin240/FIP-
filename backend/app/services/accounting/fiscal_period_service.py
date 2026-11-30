@@ -659,7 +659,10 @@ class FiscalPeriodService:
                 "count": int(row["draft_customer_invoices"] or 0),
                 "passed": int(row["draft_customer_invoices"] or 0) == 0,
                 "blocks_close": False,
-                "message": "Customer invoices dated in this period are still in DRAFT and have not been issued.",
+                "message": (
+                    "Customer invoices dated in this period are still in DRAFT "
+                    "and have not been issued."
+                ),
                 "details": {},
             },
             {
@@ -669,9 +672,16 @@ class FiscalPeriodService:
                 "count": int(row["customer_receipts_with_unapplied_balance"] or 0),
                 "passed": int(row["customer_receipts_with_unapplied_balance"] or 0) == 0,
                 "blocks_close": False,
-                "message": "Customer receipts dated in this period retain an unapplied balance after excluding reversed allocations.",
+                "message": (
+                    "Customer receipts dated in this period retain an unapplied balance "
+                    "after excluding reversed allocations."
+                ),
                 "details": {
-                    "allocation_semantics": "Active allocations are summed per receipt; allocations with an append-only reversal are excluded. Counts are receipts, not cross-currency amounts."
+                    "allocation_semantics": (
+                        "Active allocations are summed per receipt; allocations with an "
+                        "append-only reversal are excluded. Counts are receipts, not "
+                        "cross-currency amounts."
+                    )
                 },
             },
             {
