@@ -192,6 +192,11 @@ class SupplierInvoiceAccountingCodingService:
 
         request_hash = self._request_hash(invoice_id, data)
         invoice = await self._load_invoice_for_update(organization_id, invoice_id)
+        if actor_id in {invoice.created_by, invoice.approved_by}:
+            raise HTTPException(
+                status_code=403,
+                detail="Accounting coding creator must differ from the invoice creator and approver",
+            )
         currency_code = await self._require_functional_currency(organization_id, invoice)
 
         existing_key = await self.session.scalar(
