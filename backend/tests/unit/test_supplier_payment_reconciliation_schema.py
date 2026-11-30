@@ -170,18 +170,26 @@ async def test_supplier_payment_reconciliation_service_rejects_blank_decision_re
     service._transaction_for_update = AsyncMock()
 
     with pytest.raises(HTTPException) as exc_info:
-        await service._decide(
-            organization_id="organization-1",
-            actor_id="manager-1",
-            payment_id="payment-1",
-            bank_transaction_id="bank-transaction-1",
-            previous_event_id="previous-event-1",
-            idempotency_key="decision-key-1",
-            expected_previous_type=previous_type,
-            event_type=event_type,
-            action=f"SUPPLIER_PAYMENT_BANK_MATCH_{event_type}",
-            reason=reason,
-        )
+        if event_type == "REJECTED":
+            await service.reject(
+                organization_id="organization-1",
+                actor_id="manager-1",
+                payment_id="payment-1",
+                bank_transaction_id="bank-transaction-1",
+                proposal_id="previous-event-1",
+                idempotency_key="decision-key-1",
+                reason=reason,
+            )
+        else:
+            await service.reverse(
+                organization_id="organization-1",
+                actor_id="manager-1",
+                payment_id="payment-1",
+                bank_transaction_id="bank-transaction-1",
+                confirmation_event_id="previous-event-1",
+                idempotency_key="decision-key-1",
+                reason=reason,
+            )
 
     assert exc_info.value.status_code == 422
     service._transaction_for_update.assert_not_awaited()
