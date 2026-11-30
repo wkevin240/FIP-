@@ -52,7 +52,7 @@ AP and Treasury checks have severity `REVIEW` and `blocks_close=false` in v2. Th
 
 This is deliberate. The repository does not yet define a formally approved accounting policy that makes every invoice-date or bank-reconciliation exception a close blocker. In particular, the endpoint does not infer an accrual, a cut-off adjustment, an accounting date, or a tax treatment. A finance reviewer must investigate the reported exceptions.
 
-The checklist is calculated on demand and is not a persisted sign-off. Its AP and Treasury counts are calculated in separate tenant-scoped SQL statements; v2 does not promise a single repeatable-read snapshot across every check. Concurrent invoice or journal changes can therefore be reflected at different points in the response. Re-run the checklist before acting on review items. The close endpoint re-evaluates its existing hard ledger controls at the time of closing; it does not require a review acknowledgement in this version.
+The checklist is calculated on demand and is not a persisted sign-off. The selected period, general-ledger controls, AP counts and Treasury counts are now returned by one SQL statement. Under PostgreSQL READ COMMITTED, all tables referenced by that statement are evaluated against the same statement snapshot, so concurrent commits cannot make different checklist sections observe different database snapshots. This is statement-level consistency only: it does not lock the period or prevent new activity after the query completes. Re-run the checklist before acting on review items. The close endpoint re-evaluates its existing hard ledger controls at the time of closing; it does not require a review acknowledgement in this version.
 
 ## Not covered yet
 
@@ -68,3 +68,8 @@ These controls must be added only when their source records and decision semanti
 ## Evidence boundary
 
 Automated fixtures can prove query scoping and status mechanics only. They do not establish that an organization's invoices are complete, that a selected account is correct, or that the financial statements comply with OHADA or national tax law.
+
+
+## Snapshot consistency
+
+The checklist query deliberately keeps the period row, journal/ledger reconciliation, trial-balance totals, supplier-invoice exceptions and both Treasury event streams in one `SELECT`. The PostgreSQL integration contract asserts that one call emits exactly one `SELECT`. This gives the response one statement snapshot without changing the existing close-period transaction or claiming a durable close-run snapshot.
