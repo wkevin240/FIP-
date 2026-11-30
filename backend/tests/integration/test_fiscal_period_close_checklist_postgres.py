@@ -529,6 +529,22 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
         await session.execute(
             text(
                 """
+                INSERT INTO organization_memberships (
+                    id, user_id, organization_id, role, is_active
+                ) VALUES (
+                    :id, :user_id, :organization_id, 'ACCOUNTANT', TRUE
+                )
+                """
+            ),
+            {
+                "id": f"other-membership-{suffix}",
+                "user_id": other_actor_id,
+                "organization_id": other_org_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
                 INSERT INTO accounts (
                     id, organization_id, code, name, is_active,
                     account_type, level, path
