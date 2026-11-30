@@ -83,8 +83,8 @@ async def _insert_coding_fixture(conn: asyncpg.Connection) -> dict[str, str]:
         )
         VALUES (
             $1, $2, $3, $4, DATE '2026-11-01', DATE '2026-11-30',
-            'XAF', 100.00, 18.00, 118.00, 'test-only invoice fixture', 'APPROVED',
-            $5, $5, $6, now(), now(), now()
+            'XAF', 100.00, 18.00, 118.00, 'test-only invoice fixture', 'DRAFT',
+            $5, $5, NULL, NULL, now(), now()
         )
         """,
         invoice_id,
@@ -93,6 +93,17 @@ async def _insert_coding_fixture(conn: asyncpg.Connection) -> dict[str, str]:
         f"INV-{invoice_id[:8]}",
         invoice_creator,
         invoice_approver,
+    )
+
+    await conn.execute(
+        """
+        UPDATE supplier_invoices
+           SET status = 'APPROVED', approved_by = $1, approved_at = now(), updated_by = $1
+         WHERE organization_id = $2 AND id = $3
+        """,
+        invoice_approver,
+        organization_id,
+        invoice_id,
     )
 
     payable_account_id = str(uuid.uuid4())
@@ -320,5 +331,108 @@ async def test_supplier_invoice_accounting_coding_rejects_incomplete_subtotal_al
                         fixture["coding_id"],
                     )
                     await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    finally:
+        await conn.close()
+
+
+
+@pytest.mark.asyncio
+async def test_active_supplier_invoice_coding_blocks_invoice_cancellation() -> None:
+    conn = await _connection()
+    try:
+        async with conn.transaction():
+            fixture = await _insert_coding_fixture(conn)
+            with pytest.raises(asyncpg.PostgresError, match="active accounting coding cannot be cancelled"):
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE supplier_invoices
+                           SET status = 'CANCELLED'
+                         WHERE organization_id = $1 AND id = $2
+                        """,
+                        fixture["organization_id"],
+                        fixture["invoice_id"],
+                    )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_active_supplier_invoice_coding_is_unique_per_invoice() -> None:
+    conn = await _connection()
+    try:
+        async with conn.transaction():
+            fixture = await _insert_coding_fixture(conn)
+            with pytest.raises(asyncpg.PostgresError):
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        INSERT INTO supplier_invoice_accounting_codings (
+                            id, created_at, updated_at, organization_id, invoice_id, version,
+                            currency_code_snapshot, subtotal_snapshot, tax_amount_snapshot,
+                            total_amount_snapshot, payable_account_id, tax_component_account_id,
+                            status, idempotency_key, request_hash, created_by
+                        )
+                        VALUES (
+                            $1, now(), now(), $2, $3, 2, 'XAF', 100.00, 18.00, 118.00,
+                            $4, $5, 'DRAFT', $6, repeat('b', 64), $7
+                        )
+                        """,
+                        str(uuid.uuid4()),
+                        fixture["organization_id"],
+                        fixture["invoice_id"],
+                        fixture["payable_account_id"],
+                        fixture["tax_account_id"],
+                        f"second-coding-{uuid.uuid4()}",
+                        fixture["coding_creator"],
+                    )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_coding_rejects_cross_tenant_debit_account() -> None:
+    conn = await _connection()
+    try:
+        async with conn.transaction():
+            fixture = await _insert_coding_fixture(conn)
+            foreign_organization_id = str(uuid.uuid4())
+            await conn.execute(
+                """
+                INSERT INTO organizations (
+                    id, name, is_active, functional_currency_code, created_at, updated_at
+                )
+                VALUES ($1, $2, true, 'XAF', now(), now())
+                """,
+                foreign_organization_id,
+                f"foreign-ap-coding-test-{foreign_organization_id}",
+            )
+            foreign_account_id = str(uuid.uuid4())
+            await conn.execute(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active, account_type,
+                    level, path, created_at, updated_at
+                )
+                VALUES ($1, $2, 'FOREIGN-EXP', 'Foreign expense', true, 'EXPENSE', 1, '/', now(), now())
+                """,
+                foreign_account_id,
+                foreign_organization_id,
+            )
+            with pytest.raises(asyncpg.PostgresError, match="active tenant asset or expense"):
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        INSERT INTO supplier_invoice_accounting_coding_lines (
+                            id, created_at, updated_at, organization_id, coding_id,
+                            line_number, account_id, amount, description
+                        )
+                        VALUES ($1, now(), now(), $2, $3, 2, $4, 1.00, 'cross-tenant attempt')
+                        """,
+                        str(uuid.uuid4()),
+                        fixture["organization_id"],
+                        fixture["coding_id"],
+                        foreign_account_id,
+                    )
     finally:
         await conn.close()
