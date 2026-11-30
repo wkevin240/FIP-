@@ -115,7 +115,13 @@ class SupplierPaymentReconciliationStatusService:
                 payment_reversed,
             )
             .select_from(SupplierPayment)
-            .outerjoin(latest_event, latest_event.id == latest_event_id)
+            .outerjoin(
+                latest_event,
+                and_(
+                    latest_event.organization_id == organization_id,
+                    latest_event.id == latest_event_id,
+                ),
+            )
             .outerjoin(
                 BankTransaction,
                 and_(
@@ -130,7 +136,13 @@ class SupplierPaymentReconciliationStatusService:
                     TreasuryBankAccount.id == BankTransaction.treasury_bank_account_id,
                 ),
             )
-            .outerjoin(latest_link, latest_link.id == latest_link_id)
+            .outerjoin(
+                latest_link,
+                and_(
+                    latest_link.organization_id == organization_id,
+                    latest_link.id == latest_link_id,
+                ),
+            )
             .outerjoin(
                 JournalEntry,
                 and_(
