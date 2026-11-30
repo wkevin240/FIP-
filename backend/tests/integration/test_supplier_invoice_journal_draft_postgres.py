@@ -215,6 +215,7 @@ async def _fixture(conn: asyncpg.Connection) -> dict[str, str]:
         "fiscal_period_id": fiscal_period_id,
         "journal_creator": journal_creator,
         "invoice_approver": invoice_approver,
+        "void_requester": coding_creator,
         "payable_account_id": payable_account_id,
         "debit_account_id": debit_account_id,
         "tax_account_id": tax_account_id,
@@ -475,5 +476,285 @@ async def test_supplier_invoice_journal_draft_requires_exact_coding_and_locks_so
                         draft_id,
                     )
             assert delete_error.value.sqlstate == "55000"
+    finally:
+        await conn.close()
+
+
+async def _insert_source_draft(
+    conn: asyncpg.Connection,
+    fixture: dict[str, str],
+    *,
+    draft_id: str,
+    journal_id: str,
+    idempotency_key: str,
+) -> None:
+    await _insert_journal(
+        conn,
+        fixture,
+        journal_id=journal_id,
+        idempotency_key=idempotency_key,
+        debit_amount="100.00",
+    )
+    await conn.execute(
+        """
+        INSERT INTO supplier_invoice_journal_drafts (
+            id, created_at, updated_at, organization_id, invoice_id, coding_id,
+            journal_entry_id, idempotency_key, request_hash, created_by
+        )
+        VALUES ($1, now(), now(), $2, $3, $4, $5, $6, repeat('e', 64), $7)
+        """,
+        draft_id,
+        fixture["organization_id"],
+        fixture["invoice_id"],
+        fixture["coding_id"],
+        journal_id,
+        idempotency_key,
+        fixture["journal_creator"],
+    )
+
+
+async def _insert_void_event(
+    conn: asyncpg.Connection,
+    fixture: dict[str, str],
+    *,
+    draft_id: str,
+    sequence_number: int,
+    request_id: str,
+    event_type: str,
+    reason: str,
+    actor_id: str,
+) -> str:
+    event_id = str(uuid.uuid4())
+    await conn.execute(
+        """
+        INSERT INTO supplier_invoice_journal_draft_void_events (
+            id, created_at, updated_at, organization_id, draft_id,
+            sequence_number, request_id, event_type, reason, actor_id
+        )
+        VALUES ($1, now(), now(), $2, $3, $4, $5, $6, $7, $8)
+        """,
+        event_id,
+        fixture["organization_id"],
+        draft_id,
+        sequence_number,
+        request_id,
+        event_type,
+        reason,
+        actor_id,
+    )
+    return event_id
+
+
+@pytest.mark.asyncio
+async def test_void_approval_blocks_posting_and_allows_a_new_immutable_draft_version() -> None:
+    conn = await _connection()
+    try:
+        async with _isolated(conn):
+            fixture = await _fixture(conn)
+            draft_id = str(uuid.uuid4())
+            journal_id = str(uuid.uuid4())
+            await _insert_source_draft(
+                conn,
+                fixture,
+                draft_id=draft_id,
+                journal_id=journal_id,
+                idempotency_key="voidable-v1",
+            )
+
+            request_id = str(uuid.uuid4())
+            request_event_id = await _insert_void_event(
+                conn,
+                fixture,
+                draft_id=draft_id,
+                sequence_number=1,
+                request_id=request_id,
+                event_type="VOID_REQUESTED",
+                reason="The selected entry date requires correction",
+                actor_id=fixture["void_requester"],
+            )
+            assert await conn.fetchval(
+                """
+                SELECT event_type FROM supplier_invoice_journal_draft_void_events
+                 WHERE organization_id = $1 AND draft_id = $2
+                 ORDER BY sequence_number DESC LIMIT 1
+                """,
+                fixture["organization_id"],
+                draft_id,
+            ) == "VOID_REQUESTED"
+
+            with pytest.raises(asyncpg.PostgresError) as pending_error:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE journal_entries
+                           SET status = 'POSTED', posted_at = now(), posted_by = $1
+                         WHERE organization_id = $2 AND id = $3
+                        """,
+                        fixture["invoice_approver"],
+                        fixture["organization_id"],
+                        journal_id,
+                    )
+            assert pending_error.value.sqlstate == "23514"
+            assert "void" in str(pending_error.value).lower()
+
+            approval_event_id = await _insert_void_event(
+                conn,
+                fixture,
+                draft_id=draft_id,
+                sequence_number=2,
+                request_id=request_id,
+                event_type="VOID_APPROVED",
+                reason="Approved for correction; retain the original audit trail",
+                actor_id=fixture["invoice_approver"],
+            )
+            assert approval_event_id != request_event_id
+
+            with pytest.raises(asyncpg.PostgresError) as approved_error:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE journal_entries
+                           SET status = 'POSTED', posted_at = now(), posted_by = $1
+                         WHERE organization_id = $2 AND id = $3
+                        """,
+                        fixture["invoice_approver"],
+                        fixture["organization_id"],
+                        journal_id,
+                    )
+            assert approved_error.value.sqlstate == "23514"
+            assert "void" in str(approved_error.value).lower()
+
+            replacement_draft_id = str(uuid.uuid4())
+            replacement_journal_id = str(uuid.uuid4())
+            await _insert_source_draft(
+                conn,
+                fixture,
+                draft_id=replacement_draft_id,
+                journal_id=replacement_journal_id,
+                idempotency_key="voidable-v2",
+            )
+
+            rows = await conn.fetch(
+                """
+                SELECT d.id, j.status::text AS journal_status
+                  FROM supplier_invoice_journal_drafts d
+                  JOIN journal_entries j
+                    ON j.organization_id = d.organization_id
+                   AND j.id = d.journal_entry_id
+                 WHERE d.organization_id = $1 AND d.invoice_id = $2
+                 ORDER BY d.created_at, d.id
+                """,
+                fixture["organization_id"],
+                fixture["invoice_id"],
+            )
+            assert len(rows) == 2
+            assert {row["id"] for row in rows} == {draft_id, replacement_draft_id}
+            assert all(row["journal_status"] == "DRAFT" for row in rows)
+
+            with pytest.raises(asyncpg.PostgresError) as immutable_error:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE supplier_invoice_journal_draft_void_events
+                           SET reason = 'rewritten'
+                         WHERE organization_id = $1 AND id = $2
+                        """,
+                        fixture["organization_id"],
+                        approval_event_id,
+                    )
+            assert immutable_error.value.sqlstate == "55000"
+
+
+@pytest.mark.asyncio
+async def test_void_rejection_restores_draft_posting_eligibility_but_not_self_approval() -> None:
+    conn = await _connection()
+    try:
+        async with _isolated(conn):
+            fixture = await _fixture(conn)
+            draft_id = str(uuid.uuid4())
+            journal_id = str(uuid.uuid4())
+            await _insert_source_draft(
+                conn,
+                fixture,
+                draft_id=draft_id,
+                journal_id=journal_id,
+                idempotency_key="reject-void",
+            )
+            request_id = str(uuid.uuid4())
+            await _insert_void_event(
+                conn,
+                fixture,
+                draft_id=draft_id,
+                sequence_number=1,
+                request_id=request_id,
+                event_type="VOID_REQUESTED",
+                reason="Request review of the draft",
+                actor_id=fixture["void_requester"],
+            )
+
+            with pytest.raises(asyncpg.PostgresError) as self_decision_error:
+                async with conn.transaction():
+                    await _insert_void_event(
+                        conn,
+                        fixture,
+                        draft_id=draft_id,
+                        sequence_number=2,
+                        request_id=request_id,
+                        event_type="VOID_REJECTED",
+                        reason="Requester cannot decide their own request",
+                        actor_id=fixture["void_requester"],
+                    )
+            assert self_decision_error.value.sqlstate == "23514"
+
+            await _insert_void_event(
+                conn,
+                fixture,
+                draft_id=draft_id,
+                sequence_number=2,
+                request_id=request_id,
+                event_type="VOID_REJECTED",
+                reason="The proposed correction is not justified",
+                actor_id=fixture["invoice_approver"],
+            )
+            assert await conn.fetchval(
+                """
+                SELECT event_type FROM supplier_invoice_journal_draft_void_events
+                 WHERE organization_id = $1 AND draft_id = $2
+                 ORDER BY sequence_number DESC LIMIT 1
+                """,
+                fixture["organization_id"],
+                draft_id,
+            ) == "VOID_REJECTED"
+
+            # The database guard allows the ordinary posting transition after
+            # a rejection. Roll back the savepoint: this test does not create
+            # LedgerPosting rows or claim that the journal was actually posted.
+            class _RollbackPosting(Exception):
+                pass
+
+            try:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE journal_entries
+                           SET status = 'POSTED', posted_at = now(), posted_by = $1
+                         WHERE organization_id = $2 AND id = $3
+                        """,
+                        fixture["invoice_approver"],
+                        fixture["organization_id"],
+                        journal_id,
+                    )
+                    assert await conn.fetchval(
+                        "SELECT status::text FROM journal_entries WHERE id = $1",
+                        journal_id,
+                    ) == "POSTED"
+                    raise _RollbackPosting()
+            except _RollbackPosting:
+                pass
+
+            assert await conn.fetchval(
+                "SELECT status::text FROM journal_entries WHERE id = $1",
+                journal_id,
+            ) == "DRAFT"
     finally:
         await conn.close()
