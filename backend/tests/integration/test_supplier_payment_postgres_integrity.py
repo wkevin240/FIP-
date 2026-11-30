@@ -2872,7 +2872,7 @@ async def _create_supplier_ledger_link_journal_entry(
                 account_type, level, path, created_at, updated_at
             ) VALUES (
                 :id, :org, :code, 'Temporary supplier payment counterpart',
-                TRUE, 'LIABILITY', 1, '/TEST/AP-LEDGER-LINK/COUNTERPART/', NOW(), NOW()
+                TRUE, 'LIABILITY', 1, :path, NOW(), NOW()
             )
             """
         ),
@@ -2880,6 +2880,7 @@ async def _create_supplier_ledger_link_journal_entry(
             "id": counterpart_account_id,
             "org": fixture["organization_id"],
             "code": f"CP{suffix[-10:].upper()}",
+            "path": f"/TEST/AP-LEDGER-LINK/COUNTERPART/{suffix}/",
         },
     )
 
@@ -2917,7 +2918,7 @@ async def _create_supplier_ledger_link_journal_entry(
         JournalEntryCreate(
             fiscal_period_id=fiscal_period_id,
             entry_date=fixture["payment_date"],
-            reference=f"AP-LINK-{suffix[:12].upper()}",
+            reference=f"AP-LINK-{suffix[-12:].upper()}",
             description=f"Temporary supplier payment ledger-link fixture {suffix}",
             idempotency_key=f"ap-ledger-link-journal-{suffix}",
             lines=lines,
