@@ -10,7 +10,10 @@ from app.models.supplier_payment import (
     SupplierPaymentReversal,
 )
 from app.models.treasury.bank_account import TreasuryBankAccount
-from app.models.treasury.bank_statement_import import BankStatementImport
+from app.models.treasury.bank_statement_import import (
+    BankStatementImport,
+    BankStatementImportLine,
+)
 from app.models.treasury.bank_transaction import BankTransaction
 from app.schemas.supplier_payment import (
     SupplierPaymentBankMatchCandidate,
@@ -107,6 +110,9 @@ class SupplierPaymentBankMatchingService:
                 BankStatementImport.format_version.label("source_format_version"),
                 BankStatementImport.content_hash.label("source_content_hash"),
                 BankStatementImport.source_size_bytes.label("source_size_bytes"),
+                BankStatementImportLine.line_number.label("source_line_number"),
+                BankStatementImportLine.row_hash.label("source_row_hash"),
+                BankStatementImportLine.status.label("source_line_status"),
                 candidate_total,
             )
             .join(
@@ -121,6 +127,15 @@ class SupplierPaymentBankMatchingService:
                 and_(
                     BankStatementImport.organization_id == BankTransaction.organization_id,
                     BankStatementImport.id == BankTransaction.source_import_id,
+                ),
+            )
+            .outerjoin(
+                BankStatementImportLine,
+                and_(
+                    BankStatementImportLine.organization_id == BankTransaction.organization_id,
+                    BankStatementImportLine.statement_import_id == BankTransaction.source_import_id,
+                    BankStatementImportLine.bank_transaction_id == BankTransaction.id,
+                    BankStatementImportLine.external_id == BankTransaction.external_id,
                 ),
             )
             .where(
@@ -156,6 +171,9 @@ class SupplierPaymentBankMatchingService:
                 source_format_version,
                 source_content_hash,
                 source_size_bytes,
+                source_line_number,
+                source_row_hash,
+                source_line_status,
                 _,
             ) = row
             bank_amount = Decimal(transaction.amount).quantize(CENT)
@@ -169,8 +187,15 @@ class SupplierPaymentBankMatchingService:
             )
             blockers = []
             source_available = source_size_bytes is not None
+            source_line_available = (
+                source_line_number is not None
+                and source_row_hash is not None
+                and source_line_status == "IMPORTED"
+            )
             if not source_available:
                 blockers.append("ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE")
+            if not source_line_available:
+                blockers.append("ORIGINAL_BANK_STATEMENT_LINE_UNAVAILABLE")
 
             if reference_match and amount_match and date_match and currency_match:
                 match_basis = "REFERENCE_AMOUNT_DATE"
@@ -190,6 +215,10 @@ class SupplierPaymentBankMatchingService:
                     source_format_version=source_format_version,
                     source_content_hash=source_content_hash,
                     source_available=source_available,
+                    source_line_number=source_line_number,
+                    source_row_hash=source_row_hash,
+                    source_line_status=source_line_status,
+                    source_line_available=source_line_available,
                     transaction_date=transaction.transaction_date,
                     bank_amount=bank_amount,
                     payment_amount=payment_amount,
@@ -228,7 +257,7 @@ class SupplierPaymentBankMatchingService:
                 blockers.append("BANK_DEBIT_CURRENCY_MISMATCH")
             if blockers:
                 result_status = "REFERENCE_CONFLICT"
-            elif not candidate.source_available:
+            elif not candidate.source_available or not candidate.source_line_available:
                 result_status = "EVIDENCE_INCOMPLETE"
                 blockers.extend(candidate.blockers)
             else:

@@ -136,6 +136,10 @@ class SupplierPaymentBankMatchCandidate(BaseModel):
     source_format_version: str
     source_content_hash: str
     source_available: bool
+    source_line_number: int | None = Field(ge=2)
+    source_row_hash: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+    source_line_status: Literal["IMPORTED", "DUPLICATE"] | None
+    source_line_available: bool
     transaction_date: date
     bank_amount: Decimal = Field(lt=Decimal("0"))
     payment_amount: Decimal = Field(gt=Decimal("0"))
