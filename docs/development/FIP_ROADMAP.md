@@ -143,3 +143,23 @@ The integration branch contains both the supplier invoice/payment lifecycle and 
 The integration exposes a read-only SupplierPayment-to-bank-debit candidate preview and an append-only supplier-payment reconciliation lifecycle. The preview searches tenant-scoped negative movements in matching account currency, reports exact amount/date or exact-reference candidates, conflicts and ambiguity, and includes the retained statement-file hash plus the exact imported source-line number/hash. Proposal requires exact amount/date/currency and complete, hash-verified source evidence. The event lifecycle supports proposal, maker-checker confirmation, rejection and reversal, with bank-transaction / supplier-payment row locks, idempotency, event sequencing, active-match uniqueness and transactional AuditLog entries. A payment cannot be reversed while a proposal or confirmation remains active. This workflow does not initiate a transfer, prove bank settlement or create a journal entry; linking to an existing verified POSTED journal entry remains a separate next step.
 
 No OHADA or tax rule is inferred by this integration. Regulatory rules remain blocked until authoritative sources and effective dates are verified.
+
+
+### Supplier payment to posted-ledger provenance — implementation slice
+
+The supplier-payment reconciliation ledger-link slice is now implemented on a
+stacked development branch pending CI and review. It adds an append-only link
+from the latest confirmed supplier bank-debit reconciliation to an existing
+POSTED journal entry. The link validates the retained statement file hash and
+the exact imported source row, tenant, payment amount/date/currency, journal
+maker-checker metadata, fiscal-period date and the full JournalEntryLine to
+LedgerPosting correspondence. For an outgoing supplier payment, the mapped bank
+ledger account must be credited exactly once and the journal must balance to
+the bank-debit amount.
+
+The link does not create or post a journal entry. It preserves a link chain when
+a previously linked journal is reversed, and it blocks reconciliation reversal
+until the latest linked journal entry is reversed. Customer-receipt and
+supplier-payment reconciliation link tables also guard against using the same
+journal entry in both domains. CI and review remain release gates; this work
+must not be described as merged or production-deployed until those gates pass.
