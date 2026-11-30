@@ -17,7 +17,9 @@ from app.schemas.supplier_payment import (
     SupplierPaymentWorklistResponse,
     SupplierPaymentWorklistStatus,
 )
-from app.services.supplier_payment_bank_matching_service import SupplierPaymentBankMatchingService
+from app.services.supplier_payment_bank_matching_service import (
+    SupplierPaymentBankMatchingService,
+)
 from app.services.supplier_payment_service import SupplierPaymentService
 
 router = APIRouter()
@@ -27,6 +29,7 @@ async def get_supplier_payment_service(
     session: AsyncSession = Depends(get_db),
 ) -> SupplierPaymentService:
     return SupplierPaymentService(session)
+
 
 async def get_supplier_payment_bank_matching_service(
     session: AsyncSession = Depends(get_db),
@@ -108,7 +111,9 @@ async def read_supplier_payment_reconciliation(
     payment_id: str,
     limit: int = Query(default=20, ge=1, le=100),
     tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
-    service: SupplierPaymentBankMatchingService = Depends(get_supplier_payment_bank_matching_service),
+    service: SupplierPaymentBankMatchingService = Depends(
+        get_supplier_payment_bank_matching_service
+    ),
 ):
     return await service.preview(tenant.organization_id, payment_id, limit=limit)
 
