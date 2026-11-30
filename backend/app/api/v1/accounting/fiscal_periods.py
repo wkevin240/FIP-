@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import CurrentTenant, require_permission
 from app.db.session import get_db
 from app.schemas.accounting.fiscal_period import (
+    FiscalPeriodCloseChecklistResponse,
     FiscalPeriodCloseReadinessResponse,
     FiscalPeriodCreate,
     FiscalPeriodReopen,
@@ -43,6 +44,15 @@ async def close_readiness(
     service: FiscalPeriodService = Depends(get_service),
 ):
     return await service.close_readiness(tenant.organization_id, period_id)
+
+
+@router.get("/{period_id}/close-checklist", response_model=FiscalPeriodCloseChecklistResponse)
+async def close_checklist(
+    period_id: str,
+    tenant: CurrentTenant = Depends(require_permission("fiscal_period:close")),
+    service: FiscalPeriodService = Depends(get_service),
+):
+    return await service.close_checklist(tenant.organization_id, period_id)
 
 
 @router.post("/{period_id}/close", response_model=FiscalPeriodResponse)
