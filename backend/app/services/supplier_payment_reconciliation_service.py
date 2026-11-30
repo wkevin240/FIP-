@@ -541,7 +541,7 @@ class SupplierPaymentReconciliationService:
             expected_previous_type="PROPOSED",
             event_type="REJECTED",
             action="SUPPLIER_PAYMENT_BANK_MATCH_REJECTED",
-            reason=reason.strip(),
+            reason=reason,
         )
 
     async def reverse(
@@ -564,7 +564,7 @@ class SupplierPaymentReconciliationService:
             expected_previous_type="CONFIRMED",
             event_type="REVERSED",
             action="SUPPLIER_PAYMENT_BANK_MATCH_REVERSED",
-            reason=reason.strip(),
+            reason=reason,
         )
 
     async def history(
