@@ -168,3 +168,10 @@ AR and AP claims on the shared journal-entry row and reject a cross-domain
 reuse. PR #154 adds a PostgreSQL concurrency test for that boundary. This is
 still branch-level implementation: it is not merged or production-deployed,
 and no real supplier payment has been reconciled by these tests.
+
+
+### Functional-currency prerequisite — branch under validation
+
+The accounting integration branch now introduces an organization-level functional-currency setting. It is nullable for all existing organizations and is never backfilled from bank accounts, supplier invoices, or payment currencies. First-time configuration is allowed only before the organization's first journal entry; after configuration it is immutable. The PostgreSQL organization-row lock shared with journal-entry inserts serializes configuration against concurrent journal creation.
+
+This is a prerequisite for a future supplier-invoice-to-journal workflow, not that workflow itself. It does not define account mappings, tax treatment, exchange rates, or OHADA classifications. Foreign-currency invoice posting remains unsupported until a separately reviewed exchange-rate and accounting policy exists.
