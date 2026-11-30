@@ -250,6 +250,43 @@ class SupplierPaymentLedgerLinkService:
         ):
             raise self._conflict("The imported source row no longer matches the immutable bank transaction")
 
+        proposal = await self.session.scalar(
+            select(SupplierPaymentBankReconciliationEvent).where(
+                SupplierPaymentBankReconciliationEvent.organization_id == organization_id,
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id == bank_transaction_id,
+                SupplierPaymentBankReconciliationEvent.id == confirmation.previous_event_id,
+            )
+        )
+        if proposal is None or proposal.event_type != "PROPOSED" or not proposal.evidence_json:
+            raise self._conflict("The confirmed reconciliation has no retained proposal evidence")
+        try:
+            proposal_evidence = json.loads(proposal.evidence_json)
+            proposal_payment = proposal_evidence["payment"]
+            proposal_bank = proposal_evidence["bank"]
+        except (TypeError, ValueError, KeyError):
+            raise self._conflict("The confirmed reconciliation proposal evidence is invalid")
+        if (
+            proposal_payment.get("payment_id") != payment.id
+            or proposal_payment.get("supplier_id") != payment.supplier_id
+            or proposal_payment.get("supplier_code_snapshot") != payment.supplier_code_snapshot
+            or proposal_payment.get("supplier_name_snapshot") != payment.supplier_name_snapshot
+            or proposal_payment.get("payment_reference") != payment.payment_reference
+            or proposal_payment.get("payment_date") != payment.payment_date.isoformat()
+            or proposal_payment.get("amount") != str(Decimal(payment.amount).quantize(CENT))
+            or proposal_payment.get("currency_code") != payment.currency_code
+            or proposal_bank.get("bank_transaction_id") != transaction.id
+            or proposal_bank.get("treasury_bank_account_id") != transaction.treasury_bank_account_id
+            or proposal_bank.get("transaction_date") != transaction.transaction_date.isoformat()
+            or proposal_bank.get("amount") != str(Decimal(transaction.amount).quantize(CENT))
+            or proposal_bank.get("currency_code") != bank_account.currency_code
+            or proposal_bank.get("source_import_id") != import_record.id
+            or proposal_bank.get("source_format_version") != import_record.format_version
+            or proposal_bank.get("source_content_hash") != source_hash
+            or proposal_bank.get("source_line_number") != source_line.line_number
+            or proposal_bank.get("source_row_hash") != source_line.row_hash
+        ):
+            raise self._conflict("Current payment or bank evidence differs from the confirmed proposal snapshot")
+
         amount = abs(Decimal(transaction.amount)).quantize(CENT)
         if (
             Decimal(transaction.amount) >= ZERO
@@ -390,6 +427,7 @@ class SupplierPaymentLedgerLinkService:
 
         evidence = {
             "reconciliation_event_id": confirmation.id,
+            "proposal_evidence_sha256": hashlib.sha256(proposal.evidence_json.encode("utf-8")).hexdigest(),
             "payment": {
                 "payment_id": payment.id,
                 "supplier_id": payment.supplier_id,
