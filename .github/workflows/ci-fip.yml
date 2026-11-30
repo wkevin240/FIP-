@@ -249,7 +249,7 @@ jobs:
         run: |
           pytest -q \
             backend/tests/integration/test_supplier_postgres_integrity.py \
-            backend/tests/integration/test_supplier_invoice_postgres_integrity.py \\
+            backend/tests/integration/test_supplier_invoice_postgres_integrity.py \
             backend/tests/integration/test_supplier_invoice_accounting_coding_postgres.py \
             backend/tests/integration/test_supplier_invoice_api_postgres.py \
             backend/tests/integration/test_supplier_payment_postgres_integrity.py \
