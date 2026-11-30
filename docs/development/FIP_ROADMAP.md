@@ -72,7 +72,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Supplier payment -> Treasury bank-debit reconciliation (append-only proposal / confirm / reject / reverse with exact source evidence and maker-checker; general-ledger linking remains separate)
 - [x] Organization functional-currency configuration foundation (one-time, pre-first-journal; existing history is not backfilled; implemented and tested on the integration feature branch)
 - [x] Supplier invoice manual accounting-coding proposal with explicit tenant accounts and maker-checker (branch-only; no journal is created or posted)
-- [ ] Supplier invoice -> accounting entry boundary
+- [x] Supplier invoice -> balanced DRAFT journal boundary from approved manual coding, with append-only maker-checker void and controlled replacement (branch-level; final posting and real-record validation remain separate)
 - [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
 - [ ] Period-end control checklist
 - [x] Role separation for implemented invoice, payment, receipt and reconciliation transitions
