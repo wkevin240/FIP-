@@ -197,3 +197,68 @@ async def test_posted_entry_can_be_reversed_once_and_audited(db_session):
     with pytest.raises(HTTPException) as exc_info:
         await service.reverse(organization_id, entry.id, "user-2", JournalEntryReverse(idempotency_key="reversal-2"))
     assert exc_info.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_post_idempotency_retry_does_not_duplicate_posting_audit(db_session):
+    organization_id = "org-post-idempotency"
+    db_session.add(Organization(id=organization_id, name=organization_id))
+    period = FiscalPeriod(
+        id="period-post-idempotency",
+        organization_id=organization_id,
+        fiscal_year_id="year-post-idempotency",
+        name="November 2026",
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 11, 30),
+        status=FiscalPeriodStatus.OPEN,
+    )
+    debit = Account(
+        id="account-post-idempotency-debit",
+        organization_id=organization_id,
+        code="606",
+        name="Expense",
+        account_type="EXPENSE",
+    )
+    credit = Account(
+        id="account-post-idempotency-credit",
+        organization_id=organization_id,
+        code="406",
+        name="Payable",
+        account_type="LIABILITY",
+    )
+    db_session.add_all([period, debit, credit])
+    await db_session.commit()
+
+    service = JournalEntryService(db_session)
+    entry = await service.create(
+        organization_id,
+        "creator-post-idempotency",
+        JournalEntryCreate(
+            fiscal_period_id=period.id,
+            entry_date=date(2026, 11, 15),
+            description="Posting retry idempotency",
+            idempotency_key="posting-retry-idempotency",
+            lines=[
+                JournalEntryLineCreate(account_id=debit.id, debit=Decimal("90.00")),
+                JournalEntryLineCreate(account_id=credit.id, credit=Decimal("90.00")),
+            ],
+        ),
+    )
+
+    first = await service.post(organization_id, entry.id, "poster-first")
+    retry = await service.post(organization_id, entry.id, "poster-retry")
+
+    assert first.status == JournalEntryStatus.POSTED
+    assert retry.status == JournalEntryStatus.POSTED
+    assert retry.posted_by == "poster-first"
+    assert await db_session.scalar(
+        select(func.count(LedgerPosting.id)).where(LedgerPosting.journal_entry_id == entry.id)
+    ) == 2
+    assert await db_session.scalar(
+        select(func.count(AuditLog.id)).where(
+            AuditLog.organization_id == organization_id,
+            AuditLog.entity_type == "journal_entry",
+            AuditLog.entity_id == entry.id,
+            AuditLog.action == "JOURNAL_ENTRY_POSTED",
+        )
+    ) == 1
