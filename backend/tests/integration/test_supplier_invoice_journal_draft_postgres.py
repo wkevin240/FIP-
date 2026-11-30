@@ -1429,3 +1429,379 @@ async def test_supplier_invoice_journal_lifecycle_is_enforced_through_authentica
         await transaction.rollback()
         await connection.close()
         await engine.dispose()
+
+
+async def _ap_invoice_http_lifecycle_fixture(session):
+    from datetime import date
+    from uuid import uuid4
+
+    from app.core.enums.accounting import FiscalPeriodStatus, FiscalYearStatus
+    from app.models.accounting.account import Account
+    from app.models.accounting.fiscal_period import FiscalPeriod
+    from app.models.accounting.fiscal_year import FiscalYear
+    from app.models.membership import OrganizationMembership
+    from app.models.organization import Organization
+    from app.models.supplier import Supplier
+    from app.models.user import User
+
+    organization_id = str(uuid4())
+    organization = Organization(
+        id=organization_id,
+        name=f"ap-http-e2e-{organization_id}",
+        is_active=True,
+        functional_currency_code="XAF",
+    )
+    role_by_key = {
+        "invoice_creator": "ACCOUNTANT",
+        "invoice_approver": "MANAGER",
+        "coding_creator": "ACCOUNTANT",
+        "coding_reviewer": "MANAGER",
+        "journal_creator": "ACCOUNTANT",
+        "poster": "ACCOUNTANT",
+    }
+    users = {
+        key: User(
+            id=str(uuid4()),
+            email=f"{key}-{organization_id}@example.invalid",
+            full_name=key.replace("_", " ").title(),
+            hashed_password="integration-only",
+            is_active=True,
+            is_superuser=False,
+        )
+        for key in role_by_key
+    }
+    session.add(organization)
+    session.add_all(users.values())
+    await session.flush()
+
+    session.add_all(
+        [
+            OrganizationMembership(
+                user_id=user.id,
+                organization_id=organization_id,
+                role=role_by_key[key],
+                is_active=True,
+            )
+            for key, user in users.items()
+        ]
+    )
+    supplier_id = str(uuid4())
+    supplier = Supplier(
+        id=supplier_id,
+        organization_id=organization_id,
+        code=f"SUP-{organization_id[:8].upper()}",
+        legal_name="HTTP lifecycle integration supplier",
+        is_active=True,
+        created_by=users["invoice_creator"].id,
+        updated_by=users["invoice_creator"].id,
+    )
+
+    payable_account_id, debit_account_id, tax_account_id = (
+        str(uuid4()),
+        str(uuid4()),
+        str(uuid4()),
+    )
+    accounts = [
+        Account(
+            id=payable_account_id,
+            organization_id=organization_id,
+            code=f"AP-P-{organization_id[:5].upper()}",
+            name="Supplier payable test account",
+            account_type="PAYABLE_BUCKET",
+            is_active=True,
+            level=1,
+            path="/",
+        ),
+        Account(
+            id=debit_account_id,
+            organization_id=organization_id,
+            code=f"AP-E-{organization_id[:5].upper()}",
+            name="Manual debit allocation test account",
+            account_type="OPERATING_BUCKET",
+            is_active=True,
+            level=1,
+            path="/",
+        ),
+        Account(
+            id=tax_account_id,
+            organization_id=organization_id,
+            code=f"AP-T-{organization_id[:5].upper()}",
+            name="Explicit tax component test account",
+            account_type="TAX_BUCKET",
+            is_active=True,
+            level=1,
+            path="/",
+        ),
+    ]
+
+    fiscal_year_id = str(uuid4())
+    fiscal_period_id = str(uuid4())
+    fiscal_year = FiscalYear(
+        id=fiscal_year_id,
+        organization_id=organization_id,
+        name="2026",
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 12, 31),
+        status=FiscalYearStatus.OPEN,
+    )
+    fiscal_period = FiscalPeriod(
+        id=fiscal_period_id,
+        organization_id=organization_id,
+        fiscal_year_id=fiscal_year_id,
+        name="November 2026",
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 11, 30),
+        status=FiscalPeriodStatus.OPEN,
+    )
+    session.add_all([supplier, *accounts, fiscal_year, fiscal_period])
+    await session.flush()
+
+    return {
+        "organization_id": organization_id,
+        "supplier_id": supplier_id,
+        "fiscal_period_id": fiscal_period_id,
+        "users": {key: user.id for key, user in users.items()},
+        "accounts": {
+            "payable": payable_account_id,
+            "debit": debit_account_id,
+            "tax": tax_account_id,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_to_posted_ledger_completes_through_authenticated_http_api():
+    import httpx
+    from decimal import Decimal
+
+    from sqlalchemy import func, select
+
+    from app.api.dependencies import get_db
+    from app.core.security import create_access_token
+    from app.main import create_application
+    from app.models.accounting.journal_entry import JournalEntry
+    from app.models.accounting.ledger_posting import LedgerPosting
+    from app.models.audit.audit_log import AuditLog
+    from app.models.supplier_invoice_journal_draft import SupplierInvoiceJournalDraft
+
+    engine, connection, transaction, session = await _open_ap_posting_session()
+    application = create_application()
+
+    async def override_get_db():
+        yield session
+
+    application.dependency_overrides[get_db] = override_get_db
+
+    try:
+        fixture = await _ap_invoice_http_lifecycle_fixture(session)
+        organization_id = fixture["organization_id"]
+        users = fixture["users"]
+        tokens = {
+            key: create_access_token(user_id, organization_id)
+            for key, user_id in users.items()
+        }
+
+        def auth(actor_key: str) -> dict[str, str]:
+            return {"Authorization": f"Bearer {tokens[actor_key]}"}
+
+        transport = httpx.ASGITransport(app=application)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            invoice_payload = {
+                "supplier_id": fixture["supplier_id"],
+                "invoice_number": f"HTTP-E2E-{organization_id[:8].upper()}",
+                "invoice_date": "2026-11-01",
+                "due_date": "2026-11-30",
+                "currency_code": "XAF",
+                "subtotal": "100.00",
+                "tax_amount": "18.00",
+                "total_amount": "118.00",
+                "description": "Disposable integration fixture for the full HTTP workflow",
+            }
+            invoice_created = await client.post(
+                "/api/v1/supplier-invoices/",
+                json=invoice_payload,
+                headers=auth("invoice_creator"),
+            )
+            assert invoice_created.status_code == 201, invoice_created.text
+            invoice = invoice_created.json()
+            invoice_id = invoice["id"]
+            assert invoice["status"] == "DRAFT"
+            assert invoice["created_by"] == users["invoice_creator"]
+
+            creator_self_approval = await client.post(
+                f"/api/v1/supplier-invoices/{invoice_id}/approve",
+                headers=auth("invoice_creator"),
+            )
+            assert creator_self_approval.status_code == 403
+
+            invoice_approved = await client.post(
+                f"/api/v1/supplier-invoices/{invoice_id}/approve",
+                headers=auth("invoice_approver"),
+            )
+            assert invoice_approved.status_code == 200, invoice_approved.text
+            assert invoice_approved.json()["status"] == "APPROVED"
+            assert invoice_approved.json()["approved_by"] == users["invoice_approver"]
+
+            coding_url = f"/api/v1/supplier-invoices/{invoice_id}/accounting-coding"
+            coding_payload = {
+                "payable_account_id": fixture["accounts"]["payable"],
+                "tax_component_account_id": fixture["accounts"]["tax"],
+                "debit_allocations": [
+                    {
+                        "account_id": fixture["accounts"]["debit"],
+                        "amount": "100.00",
+                        "description": "Explicitly selected subtotal allocation",
+                    }
+                ],
+            }
+            coding_created = await client.post(
+                coding_url,
+                json=coding_payload,
+                headers={
+                    **auth("coding_creator"),
+                    "Idempotency-Key": "full-http-coding-v1",
+                },
+            )
+            assert coding_created.status_code == 201, coding_created.text
+            coding = coding_created.json()
+            coding_id = coding["id"]
+            assert coding["status"] == "DRAFT"
+            assert coding["created_by"] == users["coding_creator"]
+            assert len(coding["lines"]) == 1
+            assert Decimal(coding["lines"][0]["amount"]) == Decimal("100.00")
+
+            coding_self_approval = await client.post(
+                f"{coding_url}/{coding_id}/approve",
+                json={"reason": "Self-review must be rejected"},
+                headers=auth("coding_creator"),
+            )
+            assert coding_self_approval.status_code == 403
+
+            coding_approved = await client.post(
+                f"{coding_url}/{coding_id}/approve",
+                json={"reason": "Independent review of explicit account selections"},
+                headers=auth("coding_reviewer"),
+            )
+            assert coding_approved.status_code == 200, coding_approved.text
+            assert coding_approved.json()["status"] == "APPROVED"
+            assert coding_approved.json()["decided_by"] == users["coding_reviewer"]
+
+            coding_read = await client.get(coding_url, headers=auth("coding_reviewer"))
+            assert coding_read.status_code == 200, coding_read.text
+            assert coding_read.json()["id"] == coding_id
+            assert coding_read.json()["status"] == "APPROVED"
+
+            draft_url = f"/api/v1/supplier-invoices/{invoice_id}/accounting-journal-draft"
+            draft_payload = {
+                "coding_id": coding_id,
+                "fiscal_period_id": fixture["fiscal_period_id"],
+                "entry_date": "2026-11-15",
+            }
+            draft_created = await client.post(
+                draft_url,
+                json=draft_payload,
+                headers={
+                    **auth("journal_creator"),
+                    "Idempotency-Key": "full-http-journal-draft-v1",
+                },
+            )
+            assert draft_created.status_code == 201, draft_created.text
+            draft = draft_created.json()
+            assert draft["invoice_id"] == invoice_id
+            assert draft["coding_id"] == coding_id
+            assert draft["journal_entry"]["status"] == "DRAFT"
+            journal_entry_id = draft["journal_entry_id"]
+
+            draft_read = await client.get(draft_url, headers=auth("coding_reviewer"))
+            assert draft_read.status_code == 200, draft_read.text
+            assert draft_read.json()["journal_entry_id"] == journal_entry_id
+
+            posted_response = await client.post(
+                f"/api/v1/accounting/journal-entries/{journal_entry_id}/post",
+                headers=auth("poster"),
+            )
+            assert posted_response.status_code == 200, posted_response.text
+            assert posted_response.json()["status"] == "POSTED"
+            assert posted_response.json()["posted_by"] == users["poster"]
+
+            posting_retry = await client.post(
+                f"/api/v1/accounting/journal-entries/{journal_entry_id}/post",
+                headers=auth("poster"),
+            )
+            assert posting_retry.status_code == 200, posting_retry.text
+            assert posting_retry.json()["status"] == "POSTED"
+            assert posting_retry.json()["posted_by"] == users["poster"]
+
+            journal_read = await client.get(
+                f"/api/v1/accounting/journal-entries/{journal_entry_id}",
+                headers=auth("coding_reviewer"),
+            )
+            assert journal_read.status_code == 200, journal_read.text
+            assert journal_read.json()["status"] == "POSTED"
+
+        source_link = await session.scalar(
+            select(SupplierInvoiceJournalDraft).where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.invoice_id == invoice_id,
+            )
+        )
+        assert source_link is not None
+        assert source_link.coding_id == coding_id
+        assert source_link.journal_entry_id == journal_entry_id
+
+        postings = list(
+            await session.scalars(
+                select(LedgerPosting)
+                .where(
+                    LedgerPosting.organization_id == organization_id,
+                    LedgerPosting.journal_entry_id == journal_entry_id,
+                )
+                .order_by(LedgerPosting.line_number)
+            )
+        )
+        assert len(postings) == 3
+        assert [row.account_id for row in postings] == [
+            fixture["accounts"]["debit"],
+            fixture["accounts"]["tax"],
+            fixture["accounts"]["payable"],
+        ]
+        assert sum((Decimal(row.debit) for row in postings), Decimal("0.00")) == Decimal("118.00")
+        assert sum((Decimal(row.credit) for row in postings), Decimal("0.00")) == Decimal("118.00")
+
+        persisted_entry = await session.get(JournalEntry, journal_entry_id)
+        assert persisted_entry is not None
+        assert persisted_entry.status.value == "POSTED"
+        assert persisted_entry.posted_by == users["poster"]
+
+        audit_rows = list(
+            await session.scalars(
+                select(AuditLog)
+                .where(AuditLog.organization_id == organization_id)
+                .order_by(AuditLog.sequence_no)
+            )
+        )
+        assert [row.action for row in audit_rows] == [
+            "SUPPLIER_INVOICE_CREATED",
+            "SUPPLIER_INVOICE_APPROVED",
+            "SUPPLIER_INVOICE_ACCOUNTING_CODING_CREATED",
+            "SUPPLIER_INVOICE_ACCOUNTING_CODING_APPROVED",
+            "JOURNAL_ENTRY_CREATED",
+            "SUPPLIER_INVOICE_JOURNAL_DRAFT_CREATED",
+            "JOURNAL_ENTRY_POSTED",
+        ]
+        assert all(
+            current.previous_hash == previous.record_hash
+            for previous, current in zip(audit_rows, audit_rows[1:])
+        )
+        assert await session.scalar(
+            select(func.count(LedgerPosting.id)).where(
+                LedgerPosting.organization_id == organization_id,
+                LedgerPosting.journal_entry_id == journal_entry_id,
+            )
+        ) == 3
+    finally:
+        application.dependency_overrides.clear()
+        await session.close()
+        await transaction.rollback()
+        await connection.close()
+        await engine.dispose()
