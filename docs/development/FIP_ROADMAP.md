@@ -67,7 +67,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Bank statement import with retained source evidence and balance-continuity validation
 - [x] Customer receipt matching with maker-checker reconciliation events
 - [x] Confirmed customer receipt reconciliation linked to an existing POSTED journal entry
-- [ ] Supplier payment -> Treasury bank-debit reconciliation
+- [x] Supplier payment -> Treasury bank-debit reconciliation (append-only proposal / confirm / reject / reverse with exact source evidence and maker-checker; general-ledger linking remains separate)
 - [ ] Supplier invoice -> accounting entry boundary
 - [ ] Supplier payment -> allocation -> general-ledger boundary
 - [ ] Period-end control checklist
@@ -140,6 +140,6 @@ CI, migrations, authorization, audit, recovery and deployment checks must be ver
 
 The integration branch contains both the supplier invoice/payment lifecycle and the customer receipt/Treasury lifecycle. Revision 20261130_0039 joins the two Alembic heads so the combined schema has one upgrade path. CI must prove the full migration, AP and Treasury PostgreSQL contracts, and Alembic metadata parity before this integration is considered mergeable.
 
-The integration now exposes a read-only SupplierPayment-to-bank-debit candidate preview. It searches only tenant-scoped negative movements in matching account currency and reports exact amount/date or exact-reference candidates, conflicts and ambiguity. Candidate evidence includes both the retained statement-file hash and the exact imported source-line number/hash; missing file bytes or a missing/non-imported source line block the candidate as `EVIDENCE_INCOMPLETE`. It persists no match, reserves no movement and does not prove transfer execution or settlement. The next vertical slice remains an append-only supplier-payment-to-bank-debit reconciliation with tenant, currency, amount, source-evidence, idempotency and maker-checker controls. It must link only to existing, verified financial records and must not create a journal entry automatically.
+The integration exposes a read-only SupplierPayment-to-bank-debit candidate preview and an append-only supplier-payment reconciliation lifecycle. The preview searches tenant-scoped negative movements in matching account currency, reports exact amount/date or exact-reference candidates, conflicts and ambiguity, and includes the retained statement-file hash plus the exact imported source-line number/hash. Proposal requires exact amount/date/currency and complete, hash-verified source evidence. The event lifecycle supports proposal, maker-checker confirmation, rejection and reversal, with bank-transaction / supplier-payment row locks, idempotency, event sequencing, active-match uniqueness and transactional AuditLog entries. A payment cannot be reversed while a proposal or confirmation remains active. This workflow does not initiate a transfer, prove bank settlement or create a journal entry; linking to an existing verified POSTED journal entry remains a separate next step.
 
 No OHADA or tax rule is inferred by this integration. Regulatory rules remain blocked until authoritative sources and effective dates are verified.
