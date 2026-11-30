@@ -2667,6 +2667,14 @@ async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_jour
                 transaction_date=bank_date,
             )
             organization_id = context["organization_id"]
+            ar_bank_ledger_account_id = await setup_session.scalar(
+                text(
+                    "SELECT ledger_account_id FROM treasury_bank_accounts "
+                    "WHERE organization_id = :organization_id AND id = :bank_account_id"
+                ),
+                {"organization_id": organization_id, "bank_account_id": context["bank_account_id"]},
+            )
+            assert ar_bank_ledger_account_id is not None
             receipt_id = await add_receipt(
                 setup_session,
                 context,
@@ -2935,7 +2943,7 @@ async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_jour
                     idempotency_key=f"cross-domain-journal-{suffix}",
                     lines=[
                         JournalEntryLineCreate(
-                            account_id=context["ledger_account_id"],
+                            account_id=ar_bank_ledger_account_id,
                             debit=amount,
                             credit=Decimal("0.00"),
                         ),
