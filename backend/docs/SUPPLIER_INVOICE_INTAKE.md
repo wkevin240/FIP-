@@ -298,3 +298,16 @@ bank transfer, assert bank settlement, infer a counterpart account, generate a
 journal entry, apply an OHADA account mapping, calculate tax or convert
 currency. The journal entry's counterpart accounts remain those already
 approved and posted in Accounting.
+
+A read-only status endpoint is available at
+`GET /api/v1/supplier-payments/{payment_id}/reconciliation/status`. It reads
+the payment, its latest reconciliation event, the associated bank transaction,
+the latest ledger link and the linked journal-entry status in one SQL statement,
+so concurrent decisions cannot be combined into a mixed read-committed snapshot.
+It reports `UNMATCHED`, `PROPOSAL_PENDING`, `REJECTED`,
+`CONFIRMED_NOT_LINKED`, `LINKED_TO_POSTED_ENTRY`,
+`LINKED_ENTRY_REVERSED` or `REVERSED`. Payment reversal is exposed separately
+as `payment_reversed`; it is not conflated with bank-reconciliation status.
+The endpoint is tenant-scoped and uses the existing
+`supplier_payment_reconciliation:read` permission. It is read-only and does
+not append AuditLog events.
