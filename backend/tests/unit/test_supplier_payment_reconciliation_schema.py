@@ -22,6 +22,10 @@ def _candidate(**overrides):
         "source_format_version": "CSV_V1",
         "source_content_hash": "a" * 64,
         "source_available": True,
+        "source_line_number": 2,
+        "source_row_hash": "b" * 64,
+        "source_line_status": "IMPORTED",
+        "source_line_available": True,
         "transaction_date": date(2026, 11, 20),
         "bank_amount": Decimal("-125.50"),
         "payment_amount": Decimal("125.50"),
@@ -80,3 +84,18 @@ def test_supplier_payment_reconciliation_response_cannot_claim_automatic_match()
                 "automatic_match_created": True,
             }
         )
+
+
+
+def test_supplier_payment_bank_preview_exposes_source_row_provenance():
+    candidate = _candidate()
+    assert candidate.source_available is True
+    assert candidate.source_line_available is True
+    assert candidate.source_line_number == 2
+    assert candidate.source_line_status == "IMPORTED"
+    assert candidate.source_row_hash == "b" * 64
+
+
+def test_supplier_payment_bank_preview_rejects_invalid_source_row_hash():
+    with pytest.raises(ValidationError):
+        _candidate(source_row_hash="not-a-sha256")
