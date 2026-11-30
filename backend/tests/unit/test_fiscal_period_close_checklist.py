@@ -347,6 +347,8 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         period=february,
         creator=creator,
         approver=approver,
+        coding_creator=coding_creator,
+        coding_reviewer=coding_reviewer,
         journal_creator=journal_creator,
         journal_poster=journal_poster,
         debit_account=debit_account,
