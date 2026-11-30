@@ -10,7 +10,17 @@ from app.core.config import settings
 from app.db.base import Base
 from app.models import (
     Account,
+    BalanceSheetAccountMapping,
+    BankReconciliationEvent,
+    BankReconciliationLedgerLink,
+    BankStatementImport,
+    BankStatementImportLine,
+    BankTransaction,
     Customer,
+    CustomerInvoice,
+    CustomerReceipt,
+    CustomerReceiptAllocation,
+    CustomerReceiptAllocationReversal,
     FiscalPeriod,
     FiscalYear,
     JournalEntry,
@@ -21,6 +31,12 @@ from app.models import (
     Permission,
     ProfitabilityAccountMapping,
     Role,
+    Supplier,
+    SupplierInvoice,
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentReversal,
+    TreasuryBankAccount,
     User,
 )
 

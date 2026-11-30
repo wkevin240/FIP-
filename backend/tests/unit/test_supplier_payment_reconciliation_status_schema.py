@@ -1,0 +1,62 @@
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from pydantic import ValidationError
+
+from app.schemas.supplier_payment_reconciliation_status import (
+    SupplierPaymentReconciliationStatusResponse,
+)
+
+
+def _unmatched_status_payload():
+    return {
+        "organization_id": "org-1",
+        "supplier_payment_id": "payment-1",
+        "supplier_id": "supplier-1",
+        "supplier_code_snapshot": "SUP-1",
+        "supplier_name_snapshot": "Supplier One",
+        "payment_reference": "PAY-1",
+        "payment_date": date(2026, 11, 20),
+        "amount": Decimal("100.00"),
+        "currency_code": "XAF",
+        "payment_method": "BANK_TRANSFER",
+        "payment_reversed": False,
+        "status": "UNMATCHED",
+        "bank_transaction": None,
+        "latest_event": None,
+        "latest_ledger_link": None,
+    }
+
+
+def test_supplier_payment_reconciliation_status_accepts_unmatched_snapshot():
+    result = SupplierPaymentReconciliationStatusResponse.model_validate(
+        _unmatched_status_payload()
+    )
+    assert result.status == "UNMATCHED"
+    assert result.latest_event is None
+    assert result.latest_ledger_link is None
+    assert result.payment_reversed is False
+
+
+def test_supplier_payment_reconciliation_status_rejects_unknown_state():
+    payload = _unmatched_status_payload()
+    payload["status"] = "BANK_SETTLED"
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_supplier_payment_reconciliation_status_rejects_unexpected_fields():
+    payload = _unmatched_status_payload()
+    payload["journal_entry_created_automatically"] = True
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_supplier_payment_reconciliation_status_accepts_not_applicable_state():
+    payload = _unmatched_status_payload()
+    payload["payment_method"] = "CASH"
+    payload["status"] = "NOT_APPLICABLE"
+    result = SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+    assert result.payment_method.value == "CASH"
+    assert result.status == "NOT_APPLICABLE"
