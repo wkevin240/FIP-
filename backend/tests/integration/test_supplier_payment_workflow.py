@@ -24,6 +24,8 @@ from app.schemas.supplier_payment import (
     SupplierPaymentAllocationCreate,
     SupplierPaymentCreate,
     SupplierPaymentReverse,
+    SupplierPaymentResponse,
+    SupplierPaymentWorklistItem,
     SupplierPaymentWorklistStatus,
 )
 from app.services.supplier_invoice_service import SupplierInvoiceService
@@ -195,6 +197,8 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
     assert reversed_payment["reversal_id"] is not None
     assert reversed_payment["reversal_reason"] == "Duplicate bank instruction"
     assert reversed_payment["reversed_by"] == manager.id
+    reversal_response = SupplierPaymentResponse.model_validate(reversed_payment)
+    assert reversal_response.reversal_reason == "Duplicate bank instruction"
 
     reversal_replay = await payments.reverse(
         organization.id, manager.id, payment["id"], reversal_data, "payment-reversal-key"
@@ -461,6 +465,8 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert second_page["items"][0]["reversal_id"] == "worklist-reversal-3"
     assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
     assert second_page["items"][0]["reversed_by"] == manager.id
+    worklist_response = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
+    assert worklist_response.reversal_reason == "Duplicate instruction"
     assert second_page["next_cursor"] is None
 
     fully_allocated = await service.list_payments(

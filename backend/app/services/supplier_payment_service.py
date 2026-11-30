@@ -448,9 +448,9 @@ class SupplierPaymentService:
                     "unapplied_amount": unapplied,
                     "allocation_count": allocation_count,
                     "reversed_at": reversed_at,
-            "reversal_id": reversal_id,
-            "reversal_reason": reversal_reason,
-            "reversed_by": reversed_by,
+                    "reversal_id": reversal_id,
+                    "reversal_reason": reversal_reason,
+                    "reversed_by": reversed_by,
                 }
             )
 
