@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,10 +22,7 @@ from app.models.supplier_invoice_accounting_coding import (
     SupplierInvoiceAccountingCodingLine,
 )
 from app.repositories.audit.audit_log_repository import AuditLogRepository
-from app.schemas.supplier_invoice_accounting_coding import (
-    SupplierInvoiceAccountingCodingCreate,
-    SupplierInvoiceAccountingCodingResponse,
-)
+from app.schemas.supplier_invoice_accounting_coding import SupplierInvoiceAccountingCodingCreate
 
 
 class SupplierInvoiceAccountingCodingService:
