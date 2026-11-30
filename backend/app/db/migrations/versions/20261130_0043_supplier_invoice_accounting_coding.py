@@ -270,6 +270,15 @@ def upgrade() -> None:
                         USING ERRCODE = '23514';
                 END IF;
 
+                SELECT is_active INTO v_supplier_active
+                  FROM suppliers
+                 WHERE organization_id = NEW.organization_id
+                   AND id = v_invoice.supplier_id;
+                IF NOT FOUND OR NOT v_supplier_active THEN
+                    RAISE EXCEPTION 'Supplier must be active for accounting coding'
+                        USING ERRCODE = '23514';
+                END IF;
+
                 SELECT is_active INTO v_account_active
                   FROM accounts
                  WHERE organization_id = NEW.organization_id
