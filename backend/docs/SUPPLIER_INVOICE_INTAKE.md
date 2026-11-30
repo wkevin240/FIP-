@@ -334,3 +334,10 @@ All fixtures are isolated to a generated test tenant and removed after the test.
 The test proves the database serialization and cross-domain exclusivity
 mechanism; it does not replace independent accounting review of the journal's
 business substance.
+
+
+## Organization functional currency prerequisite
+
+Before any future supplier-invoice-to-journal automation, the organization must have a configured functional currency. See [Organization functional currency](ACCOUNTING_FUNCTIONAL_CURRENCY.md) for the one-time setup policy, authorization, PostgreSQL guards and migration behavior.
+
+This setting does not post invoices or infer account mappings, tax treatment or exchange rates. Existing organizations with journal history remain unconfigured rather than receiving a guessed historical currency.
