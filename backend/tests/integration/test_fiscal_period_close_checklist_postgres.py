@@ -836,11 +836,39 @@ async def test_close_checklist_reads_all_controls_in_one_postgresql_statement_sn
 
         invoice_rows = [
             ("ar-draft", date(2026, 1, 10), "DRAFT", None, None, ar_creator_id),
-            ("ar-reversed", date(2026, 1, 11), "ISSUED", ar_issuer_id, datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc), ar_issuer_id),
-            ("ar-full", date(2026, 1, 12), "ISSUED", ar_issuer_id, datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc), ar_issuer_id),
-            ("ar-partial", date(2026, 1, 13), "ISSUED", ar_issuer_id, datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc), ar_issuer_id),
+            (
+                "ar-reversed",
+                date(2026, 1, 11),
+                "ISSUED",
+                ar_issuer_id,
+                datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc),
+                ar_issuer_id,
+            ),
+            (
+                "ar-full",
+                date(2026, 1, 12),
+                "ISSUED",
+                ar_issuer_id,
+                datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc),
+                ar_issuer_id,
+            ),
+            (
+                "ar-partial",
+                date(2026, 1, 13),
+                "ISSUED",
+                ar_issuer_id,
+                datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc),
+                ar_issuer_id,
+            ),
         ]
-        for invoice_key, invoice_date, invoice_status, issued_by, issued_at, updated_by in invoice_rows:
+        for (
+            invoice_key,
+            invoice_date,
+            invoice_status,
+            issued_by,
+            issued_at,
+            updated_by,
+        ) in invoice_rows:
             await session.execute(
                 text(
                     """
