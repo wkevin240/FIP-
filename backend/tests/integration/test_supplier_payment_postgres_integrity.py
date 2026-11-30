@@ -1443,6 +1443,12 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
         assert exact_candidate.date_match is True
         assert exact_candidate.currency_match is True
         assert exact_candidate.source_available is True
+        assert exact_candidate.source_line_available is True
+        assert exact_candidate.source_line_number == 2
+        assert exact_candidate.source_line_status == "IMPORTED"
+        assert exact_candidate.source_row_hash == hashlib.sha256(
+            exact_candidate.external_id.encode("utf-8")
+        ).hexdigest()
         assert exact_candidate.match_basis == "REFERENCE_AMOUNT_DATE"
         assert exact_preview.automatic_match_created is False
         assert credit_transaction_id not in {
@@ -1506,6 +1512,8 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
         evidence_preview = await service.preview(organization_id, payment_ids["evidence"])
         assert evidence_preview.status == "EVIDENCE_INCOMPLETE"
         assert evidence_preview.candidates[0].source_available is False
+        assert evidence_preview.candidates[0].source_line_available is True
+        assert evidence_preview.candidates[0].source_line_number == 2
         assert "ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE" in evidence_preview.blockers
 
         cash_preview = await service.preview(organization_id, payment_ids["cash"])
