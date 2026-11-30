@@ -1423,7 +1423,6 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             source_available=False,
         )
 
-        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
         audit_before = await session.scalar(
             text("SELECT count(*) FROM audit_logs WHERE organization_id = :organization_id"),
             {"organization_id": organization_id},
@@ -1465,6 +1464,9 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             transaction_date=date(2026, 11, 20),
             reference="UNRELATED-BANK-REFERENCE",
         )
+        # Deferred import-line count triggers are checked only after every
+        # movement and its immutable source line have been inserted.
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
         ambiguous_preview = await service.preview(
             organization_id, payment_ids["exact"], limit=1
         )
