@@ -225,3 +225,25 @@ tenant-isolated supplier/payment/allocation rows, reads multiple pages and
 filters through the production service, verifies reversal semantics, and
 checks that the read does not append audit events. Its fixtures are removed
 after the test.
+
+
+### PostgreSQL concurrency proof for supplier bank reconciliation
+
+The PostgreSQL integration suite now exercises both uniqueness dimensions with
+independent SQLAlchemy sessions and distinct PostgreSQL backend process IDs:
+
+- **One bank debit, two supplier payments:** the test holds the bank-transaction
+  row lock, starts both proposal requests, verifies that both database sessions
+  are waiting on PostgreSQL locks, then releases the lock. Exactly one proposal
+  and one SUPPLIER_PAYMENT_BANK_MATCH_PROPOSED audit event may persist.
+- **One supplier payment, two bank debits:** the first request performs the real
+  candidate preview and pauses while retaining the payment row lock. A second
+  imported debit is then committed and a second request is started against it.
+  The test verifies that the second session is blocked on the payment row; after
+  the first proposal commits, the second request must receive HTTP 409 before it
+  can create another active event.
+
+The tests inspect pg_stat_activity for actual lock waits rather than relying
+only on task scheduling or sequential calls. They assert the persisted event
+and audit counts, and remove all uniquely scoped fixture rows during cleanup.
+They introduce no migration, seed, or persistent business data.
