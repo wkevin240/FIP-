@@ -225,7 +225,6 @@ def upgrade() -> None:
         DECLARE
             v_invoice supplier_invoices%ROWTYPE;
             v_currency text;
-            v_account_type text;
             v_account_active boolean;
             v_actor_allowed boolean;
             v_supplier_active boolean;
@@ -271,23 +270,22 @@ def upgrade() -> None:
                         USING ERRCODE = '23514';
                 END IF;
 
-                SELECT is_active, account_type INTO v_account_active, v_account_type
+                SELECT is_active INTO v_account_active
                   FROM accounts
                  WHERE organization_id = NEW.organization_id
                    AND id = NEW.payable_account_id;
-                IF NOT FOUND OR NOT v_account_active OR v_account_type <> 'LIABILITY' THEN
-                    RAISE EXCEPTION 'Supplier payable account must be an active tenant liability account'
+                IF NOT FOUND OR NOT v_account_active THEN
+                    RAISE EXCEPTION 'Supplier payable account must be active and belong to this organization'
                         USING ERRCODE = '23514';
                 END IF;
 
                 IF NEW.tax_amount_snapshot > 0 THEN
-                    SELECT is_active, account_type INTO v_account_active, v_account_type
+                    SELECT is_active INTO v_account_active
                       FROM accounts
                      WHERE organization_id = NEW.organization_id
                        AND id = NEW.tax_component_account_id;
-                    IF NOT FOUND OR NOT v_account_active
-                       OR v_account_type NOT IN ('ASSET', 'EXPENSE') THEN
-                        RAISE EXCEPTION 'Tax component account must be an active tenant asset or expense account'
+                    IF NOT FOUND OR NOT v_account_active THEN
+                        RAISE EXCEPTION 'Tax component account must be active and belong to this organization'
                             USING ERRCODE = '23514';
                     END IF;
                 END IF;
@@ -399,23 +397,22 @@ def upgrade() -> None:
                         USING ERRCODE = '23514';
                 END IF;
 
-                SELECT is_active, account_type INTO v_account_active, v_account_type
+                SELECT is_active INTO v_account_active
                   FROM accounts
                  WHERE organization_id = NEW.organization_id
                    AND id = NEW.payable_account_id;
-                IF NOT FOUND OR NOT v_account_active OR v_account_type <> 'LIABILITY' THEN
-                    RAISE EXCEPTION 'Supplier payable account must remain an active tenant liability account'
+                IF NOT FOUND OR NOT v_account_active THEN
+                    RAISE EXCEPTION 'Supplier payable account must remain active in this organization'
                         USING ERRCODE = '23514';
                 END IF;
 
                 IF NEW.tax_component_account_id IS NOT NULL THEN
-                    SELECT is_active, account_type INTO v_account_active, v_account_type
+                    SELECT is_active INTO v_account_active
                       FROM accounts
                      WHERE organization_id = NEW.organization_id
                        AND id = NEW.tax_component_account_id;
-                    IF NOT FOUND OR NOT v_account_active
-                       OR v_account_type NOT IN ('ASSET', 'EXPENSE') THEN
-                        RAISE EXCEPTION 'Tax component account must remain an active tenant asset or expense account'
+                    IF NOT FOUND OR NOT v_account_active THEN
+                        RAISE EXCEPTION 'Tax component account must remain active in this organization'
                             USING ERRCODE = '23514';
                     END IF;
                 END IF;
@@ -500,13 +497,12 @@ def upgrade() -> None:
             END IF;
 
             IF TG_OP <> 'DELETE' THEN
-                SELECT is_active, account_type INTO v_account_active, v_account_type
+                SELECT is_active INTO v_account_active
                   FROM accounts
                  WHERE organization_id = NEW.organization_id
                    AND id = NEW.account_id;
-                IF NOT FOUND OR NOT v_account_active
-                   OR v_account_type NOT IN ('ASSET', 'EXPENSE') THEN
-                    RAISE EXCEPTION 'Debit allocation account must be an active tenant asset or expense account'
+                IF NOT FOUND OR NOT v_account_active THEN
+                    RAISE EXCEPTION 'Debit allocation account must be active and belong to this organization'
                         USING ERRCODE = '23514';
                 END IF;
                 RETURN NEW;
