@@ -11,6 +11,9 @@ from app.schemas.supplier_payment_ledger_link import (
     SupplierPaymentBankReconciliationLedgerLinkCreate,
     SupplierPaymentBankReconciliationLedgerLinkResponse,
 )
+from app.schemas.supplier_payment_reconciliation_status import (
+    SupplierPaymentReconciliationStatusResponse,
+)
 from app.schemas.supplier_payment import (
     SupplierPaymentAllocationCreate,
     SupplierPaymentAllocationResponse,
@@ -33,6 +36,9 @@ from app.services.supplier_payment_reconciliation_service import (
     SupplierPaymentReconciliationService,
 )
 from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
+from app.services.supplier_payment_reconciliation_status_service import (
+    SupplierPaymentReconciliationStatusService,
+)
 
 router = APIRouter()
 
@@ -59,6 +65,12 @@ async def get_supplier_payment_ledger_link_service(
     session: AsyncSession = Depends(get_db),
 ) -> SupplierPaymentLedgerLinkService:
     return SupplierPaymentLedgerLinkService(session)
+
+
+def get_supplier_payment_reconciliation_status_service(
+    session: AsyncSession = Depends(get_db),
+) -> SupplierPaymentReconciliationStatusService:
+    return SupplierPaymentReconciliationStatusService(session)
 
 
 @router.post("/", response_model=SupplierPaymentResponse, status_code=status.HTTP_201_CREATED)
@@ -278,6 +290,22 @@ async def read_supplier_payment_bank_reconciliation_history(
     ),
 ):
     return await service.history(tenant.organization_id, payment_id)
+
+
+@router.get(
+    "/{payment_id}/reconciliation/status",
+    response_model=SupplierPaymentReconciliationStatusResponse,
+)
+async def read_supplier_payment_reconciliation_status(
+    payment_id: str,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:read")
+    ),
+    service: SupplierPaymentReconciliationStatusService = Depends(
+        get_supplier_payment_reconciliation_status_service
+    ),
+):
+    return await service.get_status(tenant.organization_id, payment_id)
 
 
 @router.post(
