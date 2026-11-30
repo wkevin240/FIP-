@@ -1984,3 +1984,591 @@ async def test_supplier_payment_bank_reconciliation_lifecycle_is_idempotent_and_
                 )
         finally:
             await savepoint.rollback()
+
+
+async def _create_supplier_reconciliation_concurrency_fixture(
+    conn: asyncpg.Connection,
+    suffix: str,
+    payment_specs: list[tuple[str, str]],
+) -> dict:
+    organization_id = f"ap-reconciliation-concurrency-org-{suffix}"
+    actor_id = f"ap-reconciliation-concurrency-accountant-{suffix}"
+    manager_id = f"ap-reconciliation-concurrency-manager-{suffix}"
+    supplier_id = f"ap-reconciliation-concurrency-supplier-{suffix}"
+    ledger_account_id = f"ap-reconciliation-concurrency-ledger-{suffix}"
+    bank_account_id = f"ap-reconciliation-concurrency-bank-{suffix}"
+    payment_ids = {
+        key: f"ap-reconciliation-concurrency-payment-{key}-{suffix}"
+        for key, _ in payment_specs
+    }
+
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        await conn.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id,
+            f"AP reconciliation concurrency {suffix}",
+        )
+        await conn.execute(
+            """
+            INSERT INTO users (id, email, full_name, hashed_password, is_active, is_superuser)
+            VALUES
+                ($1, $2, 'AP reconciliation accountant', 'integration-only', TRUE, FALSE),
+                ($3, $4, 'AP reconciliation manager', 'integration-only', TRUE, FALSE)
+            """,
+            actor_id,
+            f"{actor_id}@example.invalid",
+            manager_id,
+            f"{manager_id}@example.invalid",
+        )
+        await conn.execute(
+            """
+            INSERT INTO organization_memberships (id, user_id, organization_id, role, is_active)
+            VALUES
+                ($1, $2, $3, 'ACCOUNTANT', TRUE),
+                ($4, $5, $3, 'MANAGER', TRUE)
+            """,
+            f"ap-reconciliation-concurrency-membership-a-{suffix}",
+            actor_id,
+            organization_id,
+            f"ap-reconciliation-concurrency-membership-m-{suffix}",
+            manager_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, 'AP reconciliation concurrency supplier', TRUE, $4, $4)
+            """,
+            supplier_id,
+            organization_id,
+            f"C{suffix[:12].upper()}",
+            actor_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO accounts (
+                id, organization_id, code, name, is_active, account_type, level, path
+            ) VALUES ($1, $2, $3, 'AP reconciliation concurrency bank ledger',
+                      TRUE, 'ASSET', 1, '/BANK/AP-RECONCILIATION-CONCURRENCY/')
+            """,
+            ledger_account_id,
+            organization_id,
+            f"CC{suffix[:10].upper()}",
+        )
+        await conn.execute(
+            """
+            INSERT INTO treasury_bank_accounts (
+                id, organization_id, ledger_account_id, bank_name, account_name,
+                currency_code, is_active, created_by
+            ) VALUES ($1, $2, $3, 'Integration bank', 'AP concurrency account',
+                      'XAF', TRUE, $4)
+            """,
+            bank_account_id,
+            organization_id,
+            ledger_account_id,
+            actor_id,
+        )
+        for key, reference in payment_specs:
+            await conn.execute(
+                """
+                INSERT INTO supplier_payments (
+                    id, organization_id, supplier_id, payment_reference, payment_date,
+                    currency_code, amount, payment_method, idempotency_key, created_by
+                ) VALUES ($1, $2, $3, $4, DATE '2026-11-20', 'XAF', 100.00,
+                          'BANK_TRANSFER', $5, $6)
+                """,
+                payment_ids[key],
+                organization_id,
+                supplier_id,
+                reference,
+                f"ap-reconciliation-concurrency-payment-key-{key}-{suffix}",
+                actor_id,
+            )
+        await transaction.commit()
+    except Exception:
+        await transaction.rollback()
+        raise
+
+    return {
+        "organization_id": organization_id,
+        "actor_id": actor_id,
+        "manager_id": manager_id,
+        "supplier_id": supplier_id,
+        "ledger_account_id": ledger_account_id,
+        "bank_account_id": bank_account_id,
+        "payment_ids": payment_ids,
+        "payment_date": date(2026, 11, 20),
+    }
+
+
+async def _insert_supplier_reconciliation_concurrency_movement(
+    conn: asyncpg.Connection,
+    fixture: dict,
+    suffix: str,
+    key: str,
+    reference: str,
+) -> str:
+    import_id = f"ap-reconciliation-concurrency-import-{key}-{suffix}"
+    transaction_id = f"ap-reconciliation-concurrency-transaction-{key}-{suffix}"
+    external_id = f"AP-CONCURRENCY-{key.upper()}-{suffix[:10]}"
+    source_content = f"retained bank statement bytes:{suffix}:{key}".encode("utf-8")
+    content_hash = hashlib.sha256(source_content).hexdigest()
+    row_hash = hashlib.sha256(f"canonical bank row:{suffix}:{key}".encode("utf-8")).hexdigest()
+
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        await conn.execute(
+            """
+            INSERT INTO bank_statement_imports (
+                id, organization_id, treasury_bank_account_id, imported_by_user_id,
+                idempotency_key, content_hash, source_filename, source_content,
+                source_size_bytes, format_version, row_count, imported_count,
+                duplicate_count, status
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, 'CSV_V1', 1, 1, 0, 'COMPLETED'
+            )
+            """,
+            import_id,
+            fixture["organization_id"],
+            fixture["bank_account_id"],
+            fixture["actor_id"],
+            f"ap-reconciliation-concurrency-import-key-{key}-{suffix}",
+            content_hash,
+            f"{key}.csv",
+            source_content,
+            len(source_content),
+        )
+        await conn.execute(
+            """
+            INSERT INTO bank_transactions (
+                id, organization_id, treasury_bank_account_id, source_import_id,
+                transaction_date, value_date, amount, description, reference,
+                external_id, row_hash
+            ) VALUES ($1, $2, $3, $4, DATE '2026-11-20', NULL, -100.00,
+                      'AP reconciliation concurrency debit', $5, $6, $7)
+            """,
+            transaction_id,
+            fixture["organization_id"],
+            fixture["bank_account_id"],
+            import_id,
+            reference,
+            external_id,
+            row_hash,
+        )
+        await conn.execute(
+            """
+            INSERT INTO bank_statement_import_lines (
+                id, organization_id, statement_import_id, line_number,
+                external_id, bank_transaction_id, row_hash, status
+            ) VALUES ($1, $2, $3, 2, $4, $5, $6, 'IMPORTED')
+            """,
+            f"ap-reconciliation-concurrency-line-{key}-{suffix}",
+            fixture["organization_id"],
+            import_id,
+            external_id,
+            transaction_id,
+            row_hash,
+        )
+        await transaction.commit()
+    except Exception:
+        await transaction.rollback()
+        raise
+    return transaction_id
+
+
+async def _wait_for_postgres_lock_waits(
+    conn: asyncpg.Connection,
+    backend_pids: list[int],
+) -> None:
+    deadline = asyncio.get_running_loop().time() + 8
+    expected = set(backend_pids)
+    while asyncio.get_running_loop().time() < deadline:
+        rows = await conn.fetch(
+            """
+            SELECT pid
+            FROM pg_stat_activity
+            WHERE pid = ANY($1::int[])
+              AND wait_event_type = 'Lock'
+            """,
+            backend_pids,
+        )
+        waiting = {row["pid"] for row in rows}
+        if waiting == expected:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(
+        f"PostgreSQL sessions did not all reach a row-lock wait: expected={sorted(expected)}"
+    )
+
+
+async def _cleanup_supplier_reconciliation_concurrency_fixture(
+    conn: asyncpg.Connection,
+    fixture: dict,
+) -> None:
+    organization_id = fixture["organization_id"]
+    await conn.execute("SET session_replication_role = replica")
+    try:
+        for table in (
+            "audit_logs",
+            "supplier_payment_bank_reconciliation_events",
+            "bank_statement_import_lines",
+            "bank_transactions",
+            "bank_statement_imports",
+            "supplier_payment_reversals",
+            "supplier_payment_allocations",
+            "supplier_payments",
+            "treasury_bank_accounts",
+            "accounts",
+            "suppliers",
+            "organization_memberships",
+        ):
+            await conn.execute(
+                f"DELETE FROM {table} WHERE organization_id = $1",
+                organization_id,
+            )
+        await conn.execute(
+            "DELETE FROM users WHERE id = ANY($1::text[])",
+            [fixture["actor_id"], fixture["manager_id"]],
+        )
+        await conn.execute(
+            "DELETE FROM organizations WHERE id = $1",
+            organization_id,
+        )
+    finally:
+        await conn.execute("SET session_replication_role = origin")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_supplier_proposals_cannot_reserve_the_same_bank_debit():
+    from fastapi import HTTPException
+
+    from app.services.supplier_payment_reconciliation_service import (
+        SupplierPaymentReconciliationService,
+    )
+
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    suffix = uuid4().hex
+    admin = await _connection(admin=True)
+    fixture = None
+    lock_transaction = admin.transaction()
+    lock_released = False
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    tasks = []
+    backend_pids: list[int] = []
+    both_lock_queries_started = asyncio.Event()
+    arrivals = 0
+
+    try:
+        reference_a = f"AP-CONCURRENT-A-{suffix[:10].upper()}"
+        reference_b = f"AP-CONCURRENT-B-{suffix[:10].upper()}"
+        fixture = await _create_supplier_reconciliation_concurrency_fixture(
+            admin,
+            suffix,
+            [("payment-a", reference_a), ("payment-b", reference_b)],
+        )
+        bank_transaction_id = await _insert_supplier_reconciliation_concurrency_movement(
+            admin,
+            fixture,
+            suffix,
+            "shared-debit",
+            reference_a,
+        )
+
+        await lock_transaction.start()
+        await admin.fetchrow(
+            """
+            SELECT id FROM bank_transactions
+            WHERE organization_id = $1 AND id = $2
+            FOR UPDATE
+            """,
+            fixture["organization_id"],
+            bank_transaction_id,
+        )
+
+        async def propose(payment_id: str, key: str):
+            nonlocal arrivals
+            async with sessions() as session:
+                backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                backend_pids.append(backend_pid)
+
+                class FirstScalarBarrier:
+                    def __init__(self, wrapped):
+                        self._wrapped = wrapped
+                        self._first = True
+
+                    async def scalar(self, statement, *args, **kwargs):
+                        nonlocal arrivals
+                        if self._first:
+                            self._first = False
+                            arrivals += 1
+                            if arrivals == 2:
+                                both_lock_queries_started.set()
+                            await asyncio.wait_for(both_lock_queries_started.wait(), timeout=5)
+                        return await self._wrapped.scalar(statement, *args, **kwargs)
+
+                    def __getattr__(self, name):
+                        return getattr(self._wrapped, name)
+
+                service = SupplierPaymentReconciliationService(FirstScalarBarrier(session))
+                response = await service.propose(
+                    fixture["organization_id"],
+                    fixture["actor_id"],
+                    payment_id,
+                    bank_transaction_id,
+                    key,
+                )
+                return response, backend_pid
+
+        tasks = [
+            asyncio.create_task(
+                propose(fixture["payment_ids"]["payment-a"], f"proposal-a-{suffix}")
+            ),
+            asyncio.create_task(
+                propose(fixture["payment_ids"]["payment-b"], f"proposal-b-{suffix}")
+            ),
+        ]
+        await asyncio.wait_for(both_lock_queries_started.wait(), timeout=5)
+        await _wait_for_postgres_lock_waits(admin, backend_pids)
+        await lock_transaction.commit()
+        lock_released = True
+
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=10,
+        )
+        successes = [outcome for outcome in outcomes if not isinstance(outcome, BaseException)]
+        failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+        assert len(successes) == 1
+        assert len(failures) == 1
+        assert isinstance(failures[0], HTTPException)
+        assert failures[0].status_code == 409
+        assert len(set(backend_pids)) == 2
+        winner, _ = successes[0]
+        assert winner["event_type"] == "PROPOSED"
+        assert winner["event_sequence"] == 1
+
+        events = await admin.fetch(
+            """
+            SELECT bank_transaction_id, supplier_payment_id, event_type
+            FROM supplier_payment_bank_reconciliation_events
+            WHERE organization_id = $1
+            """,
+            fixture["organization_id"],
+        )
+        assert len(events) == 1
+        assert events[0]["bank_transaction_id"] == bank_transaction_id
+        assert events[0]["supplier_payment_id"] in set(fixture["payment_ids"].values())
+        assert events[0]["event_type"] == "PROPOSED"
+        assert await admin.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+            WHERE organization_id = $1
+              AND action = 'SUPPLIER_PAYMENT_BANK_MATCH_PROPOSED'
+            """,
+            fixture["organization_id"],
+        ) == 1
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not lock_released:
+            try:
+                await lock_transaction.rollback()
+            except Exception:
+                pass
+        await engine.dispose()
+        if fixture is not None:
+            try:
+                await _cleanup_supplier_reconciliation_concurrency_fixture(admin, fixture)
+            finally:
+                await admin.close()
+        else:
+            await admin.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_supplier_payment_cannot_be_proposed_against_a_second_debit():
+    from fastapi import HTTPException
+
+    from app.services.supplier_payment_reconciliation_service import (
+        SupplierPaymentReconciliationService,
+    )
+
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    suffix = uuid4().hex
+    admin = await _connection(admin=True)
+    fixture = None
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    first_task = None
+    second_task = None
+    release_first_proposal = asyncio.Event()
+    first_preview_completed = asyncio.Event()
+    second_payment_lock_started = asyncio.Event()
+    second_backend_pid: int | None = None
+
+    try:
+        payment_reference = f"AP-CONCURRENT-SINGLE-{suffix[:10].upper()}"
+        fixture = await _create_supplier_reconciliation_concurrency_fixture(
+            admin,
+            suffix,
+            [("single", payment_reference)],
+        )
+        first_bank_transaction_id = await _insert_supplier_reconciliation_concurrency_movement(
+            admin,
+            fixture,
+            suffix,
+            "first-debit",
+            payment_reference,
+        )
+
+        async def first_proposal():
+            async with sessions() as session:
+                backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                service = SupplierPaymentReconciliationService(session)
+                original_preview = service.preview_service.preview
+
+                async def pause_after_real_preview(*args, **kwargs):
+                    preview = await original_preview(*args, **kwargs)
+                    assert preview.status == "CANDIDATE_FOUND"
+                    first_preview_completed.set()
+                    await asyncio.wait_for(release_first_proposal.wait(), timeout=10)
+                    return preview
+
+                service.preview_service.preview = pause_after_real_preview
+                response = await service.propose(
+                    fixture["organization_id"],
+                    fixture["actor_id"],
+                    fixture["payment_ids"]["single"],
+                    first_bank_transaction_id,
+                    f"first-proposal-{suffix}",
+                )
+                return response, backend_pid
+
+        first_task = asyncio.create_task(first_proposal())
+        await asyncio.wait_for(first_preview_completed.wait(), timeout=8)
+
+        second_bank_transaction_id = await _insert_supplier_reconciliation_concurrency_movement(
+            admin,
+            fixture,
+            suffix,
+            "second-debit",
+            f"OTHER-REFERENCE-{suffix[:10].upper()}",
+        )
+
+        async def second_proposal():
+            nonlocal second_backend_pid
+            async with sessions() as session:
+                second_backend_pid = (
+                    await session.execute(text("SELECT pg_backend_pid()"))
+                ).scalar_one()
+
+                class PaymentLockObserver:
+                    def __init__(self, wrapped):
+                        self._wrapped = wrapped
+                        self._scalar_calls = 0
+
+                    async def scalar(self, statement, *args, **kwargs):
+                        self._scalar_calls += 1
+                        if self._scalar_calls == 2:
+                            second_payment_lock_started.set()
+                        return await self._wrapped.scalar(statement, *args, **kwargs)
+
+                    def __getattr__(self, name):
+                        return getattr(self._wrapped, name)
+
+                service = SupplierPaymentReconciliationService(PaymentLockObserver(session))
+                response = await service.propose(
+                    fixture["organization_id"],
+                    fixture["actor_id"],
+                    fixture["payment_ids"]["single"],
+                    second_bank_transaction_id,
+                    f"second-proposal-{suffix}",
+                )
+                return response, second_backend_pid
+
+        second_task = asyncio.create_task(second_proposal())
+        await asyncio.wait_for(second_payment_lock_started.wait(), timeout=5)
+        await _wait_for_postgres_lock_waits(admin, [second_backend_pid])
+        release_first_proposal.set()
+
+        first_response, first_backend_pid = await asyncio.wait_for(first_task, timeout=10)
+        second_outcome = await asyncio.wait_for(
+            asyncio.gather(second_task, return_exceptions=True),
+            timeout=10,
+        )
+        assert first_backend_pid != second_backend_pid
+        assert first_response["event_type"] == "PROPOSED"
+        assert first_response["bank_transaction_id"] == first_bank_transaction_id
+        assert len(second_outcome) == 1
+        assert isinstance(second_outcome[0], HTTPException)
+        assert second_outcome[0].status_code == 409
+
+        events = await admin.fetch(
+            """
+            SELECT bank_transaction_id, supplier_payment_id, event_type
+            FROM supplier_payment_bank_reconciliation_events
+            WHERE organization_id = $1
+            """,
+            fixture["organization_id"],
+        )
+        assert len(events) == 1
+        assert events[0]["bank_transaction_id"] == first_bank_transaction_id
+        assert events[0]["supplier_payment_id"] == fixture["payment_ids"]["single"]
+        assert events[0]["event_type"] == "PROPOSED"
+        assert await admin.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+            WHERE organization_id = $1
+              AND action = 'SUPPLIER_PAYMENT_BANK_MATCH_PROPOSED'
+            """,
+            fixture["organization_id"],
+        ) == 1
+    finally:
+        release_first_proposal.set()
+        for task in (first_task, second_task):
+            if task is not None and not task.done():
+                task.cancel()
+        pending = [task for task in (first_task, second_task) if task is not None]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await engine.dispose()
+        if fixture is not None:
+            try:
+                await _cleanup_supplier_reconciliation_concurrency_fixture(admin, fixture)
+            finally:
+                await admin.close()
+        else:
+            await admin.close()
