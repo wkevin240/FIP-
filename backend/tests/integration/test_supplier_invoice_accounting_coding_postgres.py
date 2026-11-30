@@ -123,9 +123,9 @@ async def _insert_coding_fixture(conn: asyncpg.Connection) -> dict[str, str]:
     debit_account_id = str(uuid.uuid4())
     tax_account_id = str(uuid.uuid4())
     for account_id, code, account_type in (
-        (payable_account_id, "AP-TEST", "LIABILITY"),
-        (debit_account_id, "EXP-TEST", "EXPENSE"),
-        (tax_account_id, "TAX-TEST", "ASSET"),
+        (payable_account_id, "AP-TEST", "PAYABLE_BUCKET"),
+        (debit_account_id, "EXP-TEST", "OPERATING_BUCKET"),
+        (tax_account_id, "TAX-TEST", "TAX_BUCKET"),
     ):
         await conn.execute(
             """
@@ -431,7 +431,7 @@ async def test_supplier_invoice_coding_rejects_cross_tenant_debit_account() -> N
                     id, organization_id, code, name, is_active, account_type,
                     level, path, created_at, updated_at
                 )
-                VALUES ($1, $2, 'FOREIGN-EXP', 'Foreign expense', true, 'EXPENSE', 1, '/', now(), now())
+                VALUES ($1, $2, 'FOREIGN-EXP', 'Foreign expense', true, 'FOREIGN_BUCKET', 1, '/', now(), now())
                 """,
                 foreign_account_id,
                 foreign_organization_id,
