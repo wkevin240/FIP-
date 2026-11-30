@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
 from app.audit.audit_context import AuditContext
+from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
+from app.models.supplier_payment_bank_reconciliation_ledger_link import (
+    SupplierPaymentBankReconciliationLedgerLink,
+)
 from app.models.supplier_payment import (
     SupplierPayment,
     SupplierPaymentMethod,
@@ -482,6 +486,31 @@ class SupplierPaymentReconciliationService:
                 transaction,
                 allow_active_reconciliation_event_id=previous_event_id,
             )
+
+        if event_type == "REVERSED":
+            latest_link = await self.session.scalar(
+                select(SupplierPaymentBankReconciliationLedgerLink)
+                .where(
+                    SupplierPaymentBankReconciliationLedgerLink.organization_id == organization_id,
+                    SupplierPaymentBankReconciliationLedgerLink.reconciliation_event_id == previous_event_id,
+                )
+                .order_by(desc(SupplierPaymentBankReconciliationLedgerLink.link_sequence))
+                .limit(1)
+                .with_for_update()
+            )
+            if latest_link is not None:
+                linked_entry_status = await self.session.scalar(
+                    select(JournalEntry.status)
+                    .where(
+                        JournalEntry.organization_id == organization_id,
+                        JournalEntry.id == latest_link.journal_entry_id,
+                    )
+                    .with_for_update()
+                )
+                if linked_entry_status != JournalEntryStatus.REVERSED:
+                    raise self._conflict(
+                        "The linked supplier journal entry must be reversed before reversing the reconciliation"
+                    )
 
         event = SupplierPaymentBankReconciliationEvent(
             id=str(uuid4()),

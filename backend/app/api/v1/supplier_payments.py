@@ -7,6 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import CurrentTenant, require_permission
 from app.db.session import get_db
 from app.models.supplier_payment import SupplierPaymentMethod
+from app.schemas.supplier_payment_ledger_link import (
+    SupplierPaymentBankReconciliationLedgerLinkCreate,
+    SupplierPaymentBankReconciliationLedgerLinkResponse,
+)
 from app.schemas.supplier_payment import (
     SupplierPaymentAllocationCreate,
     SupplierPaymentAllocationResponse,
@@ -28,6 +32,7 @@ from app.services.supplier_payment_service import SupplierPaymentService
 from app.services.supplier_payment_reconciliation_service import (
     SupplierPaymentReconciliationService,
 )
+from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
 
 router = APIRouter()
 
@@ -48,6 +53,12 @@ async def get_supplier_payment_reconciliation_service(
     session: AsyncSession = Depends(get_db),
 ) -> SupplierPaymentReconciliationService:
     return SupplierPaymentReconciliationService(session)
+
+
+async def get_supplier_payment_ledger_link_service(
+    session: AsyncSession = Depends(get_db),
+) -> SupplierPaymentLedgerLinkService:
+    return SupplierPaymentLedgerLinkService(session)
 
 
 @router.post("/", response_model=SupplierPaymentResponse, status_code=status.HTTP_201_CREATED)
@@ -267,3 +278,50 @@ async def read_supplier_payment_bank_reconciliation_history(
     ),
 ):
     return await service.history(tenant.organization_id, payment_id)
+
+
+@router.post(
+    "/{payment_id}/reconciliation/transactions/{bank_transaction_id}/confirmations/{confirmation_event_id}/ledger-links",
+    response_model=SupplierPaymentBankReconciliationLedgerLinkResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def link_supplier_payment_reconciliation_to_posted_entry(
+    payment_id: str,
+    bank_transaction_id: str,
+    confirmation_event_id: str,
+    payload: SupplierPaymentBankReconciliationLedgerLinkCreate,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:link_ledger")
+    ),
+    service: SupplierPaymentLedgerLinkService = Depends(get_supplier_payment_ledger_link_service),
+):
+    return await service.link_posted_entry(
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        bank_transaction_id,
+        confirmation_event_id,
+        payload.journal_entry_id,
+        payload.idempotency_key,
+    )
+
+
+@router.get(
+    "/{payment_id}/reconciliation/transactions/{bank_transaction_id}/confirmations/{confirmation_event_id}/ledger-links",
+    response_model=list[SupplierPaymentBankReconciliationLedgerLinkResponse],
+)
+async def read_supplier_payment_reconciliation_ledger_links(
+    payment_id: str,
+    bank_transaction_id: str,
+    confirmation_event_id: str,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:read")
+    ),
+    service: SupplierPaymentLedgerLinkService = Depends(get_supplier_payment_ledger_link_service),
+):
+    return await service.list_links(
+        tenant.organization_id,
+        payment_id,
+        bank_transaction_id,
+        confirmation_event_id,
+    )

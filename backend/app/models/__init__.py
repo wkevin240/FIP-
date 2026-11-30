@@ -21,6 +21,9 @@ from app.models.supplier_payment import (
 from app.models.supplier_payment_bank_reconciliation_event import (
     SupplierPaymentBankReconciliationEvent,
 )
+from app.models.supplier_payment_bank_reconciliation_ledger_link import (
+    SupplierPaymentBankReconciliationLedgerLink,
+)
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.fiscal_period import FiscalPeriod
@@ -53,6 +56,7 @@ __all__ = [
     "SupplierPaymentAllocation",
     "SupplierPaymentReversal",
     "SupplierPaymentBankReconciliationEvent",
+    "SupplierPaymentBankReconciliationLedgerLink",
     "Account",
     "FiscalYear",
     "FiscalPeriod",

@@ -247,3 +247,54 @@ The tests inspect pg_stat_activity for actual lock waits rather than relying
 only on task scheduling or sequential calls. They assert the persisted event
 and audit counts, and remove all uniquely scoped fixture rows during cleanup.
 They introduce no migration, seed, or persistent business data.
+
+
+### Supplier payment reconciliation to posted ledger provenance
+
+The supplier-payment bank-reconciliation lifecycle can now be linked to an
+existing accounting journal entry after the bank-debit reconciliation has been
+confirmed. This is a provenance operation; it does not create, edit or post a
+journal entry.
+
+#### API
+
+- `POST /api/v1/supplier-payments/{payment_id}/reconciliation/transactions/{bank_transaction_id}/confirmations/{confirmation_event_id}/ledger-links`
+  accepts `journal_entry_id` and `idempotency_key`.
+- `GET` on the same path returns the append-only link history.
+
+#### Link requirements
+
+- The supplied event must be the latest active `CONFIRMED` event for the
+  tenant-scoped bank debit and the specified supplier payment.
+- The confirmer cannot create the ledger link. The link action has its own
+  accountant permission; managers decide the reconciliation, and auditors
+  retain read-only access.
+- The payment, negative bank movement, mapped bank-account currency, operation
+  date and absolute amount must still agree exactly.
+- The retained statement bytes are re-hashed with SHA-256. The imported source
+  line must still be `IMPORTED`, retain the same row hash and match the source
+  row captured in the original proposal evidence.
+- The journal entry must already be `POSTED`, have posted metadata, have a
+  different creator and poster, and fall within its tenant-owned fiscal period
+  on the bank transaction date.
+- Every journal-entry line must have exactly one matching immutable
+  `LedgerPosting`. The mapped bank ledger account must be credited exactly
+  once for the supplier debit amount; total debits and credits must each equal
+  that amount, and no other account may carry a credit in this payment entry.
+- A journal entry cannot be linked to both a customer receipt reconciliation
+  and a supplier payment reconciliation.
+- A replacement link is permitted only after the previously linked journal
+  entry is reversed. Link sequence and predecessor are retained.
+
+PostgreSQL repeats the critical tenant, event-state, maker-checker, source-row,
+journal-status, ledger-line and bank-credit invariants in a BEFORE INSERT
+trigger. Link rows are append-only. Reversing the supplier bank reconciliation
+is blocked while its latest linked journal entry remains `POSTED`; the journal
+entry must be reversed first.
+
+The link operation records the evidence snapshot and its SHA-256 digest in the
+existing hash-chained AuditLog in the same transaction. It does not initiate a
+bank transfer, assert bank settlement, infer a counterpart account, generate a
+journal entry, apply an OHADA account mapping, calculate tax or convert
+currency. The journal entry's counterpart accounts remain those already
+approved and posted in Accounting.

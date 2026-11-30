@@ -28,6 +28,7 @@ class PermissionService:
             "supplier_invoice:approve", "supplier_invoice:cancel",
             "supplier_payment:create", "supplier_payment:read", "supplier_payment:allocate",
             "supplier_payment_reconciliation:read", "supplier_payment_reconciliation:propose",
+            "supplier_payment_reconciliation:link_ledger",
         }),
         MembershipRole.MANAGER.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
