@@ -193,3 +193,41 @@ uses the existing disposable integration database and rolls back the outer
 transaction. The invoice, coding, users, organization, accounts and period are
 synthetic test fixtures only; this is not evidence from a real company's books
 and does not establish accounting classification or tax treatment.
+
+
+## Full invoice-to-ledger HTTP integration proof
+
+The PostgreSQL integration suite includes a full source-to-ledger scenario through
+the authenticated FastAPI application. Unlike the journal-only HTTP contract,
+this scenario creates and approves the supplier invoice through the API, creates
+the manual coding through the API, obtains an independent coding decision, then
+creates and posts the source-linked journal through the existing endpoints.
+
+The scenario verifies:
+
+- invoice creation as DRAFT by an ACCOUNTANT;
+- rejection of invoice self-approval and approval by a distinct MANAGER;
+- coding creation with explicit payable, tax-component and subtotal-allocation
+  accounts, using a tenant-scoped Idempotency-Key;
+- rejection of coding self-approval and approval by a distinct reviewer;
+- journal-draft creation from the approved invoice and coding, with an explicit
+  OPEN period and entry date;
+- posting through the shared accounting journal endpoint by a user distinct
+  from the journal creator;
+- a repeated posting request without duplicate ledger rows;
+- persisted source-link identity, exact account IDs, debit/credit equality and
+  ordered AuditLog events with adjacent hash-chain links.
+
+The disposable organization, supplier, users, accounts and open fiscal period
+are prepared as PostgreSQL integration fixtures. The supplier invoice and its
+accounting coding are not inserted or approved directly in SQL in this
+scenario: those lifecycle transitions are performed through the real HTTP
+routes. Only get_db is overridden to bind the application to the outer
+rollback-scoped PostgreSQL transaction; JWT verification, tenant resolution,
+permission checks, route handlers and production services remain active.
+
+This is an integration proof of the implemented workflow mechanics, not an
+accounting opinion. The manually selected accounts are test fixtures, not
+SYSCOHADA recommendations. The test does not establish tax treatment, VAT
+recoverability, FX conversion, bank settlement, real-company posting accuracy
+or production deployment readiness.
