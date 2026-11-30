@@ -1,0 +1,634 @@
+"""PostgreSQL contract for the Treasury extension of period close checks.
+
+All master and movement rows are disposable fixtures inside an outer transaction
+that is rolled back. The test exercises the real FiscalPeriodService queries.
+"""
+
+import hashlib
+import os
+from contextlib import asynccontextmanager
+from datetime import date
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from app.schemas.accounting.fiscal_period import FiscalPeriodCloseChecklistResponse
+from app.services.accounting.fiscal_period_service import FiscalPeriodService
+
+
+@asynccontextmanager
+async def postgres_session():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        yield None
+        return
+
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+    )
+    try:
+        async with engine.connect() as connection:
+            outer_transaction = await connection.begin()
+            try:
+                async with AsyncSession(
+                    bind=connection,
+                    expire_on_commit=False,
+                    autoflush=False,
+                    join_transaction_mode="create_savepoint",
+                ) as session:
+                    try:
+                        yield session
+                    finally:
+                        await session.rollback()
+            finally:
+                if outer_transaction.is_active:
+                    await outer_transaction.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def _insert_bank_movement(
+    session: AsyncSession,
+    *,
+    organization_id: str,
+    bank_account_id: str,
+    import_id: str,
+    suffix: str,
+    transaction_date: date,
+    line_number: int,
+    amount: Decimal = Decimal("125.00"),
+) -> str:
+    transaction_id = f"close-bank-tx-{suffix}"
+    external_id = f"CLOSE-BANK-{suffix}"
+    row_hash = hashlib.sha256(external_id.encode("utf-8")).hexdigest()
+    await session.execute(
+        text(
+            """
+            INSERT INTO bank_transactions (
+                id, organization_id, treasury_bank_account_id, source_import_id,
+                transaction_date, value_date, amount, description, reference,
+                external_id, row_hash
+            ) VALUES (
+                :id, :organization_id, :bank_account_id, :import_id,
+                :transaction_date, NULL, :amount, 'Close checklist movement',
+                NULL, :external_id, :row_hash
+            )
+            """
+        ),
+        {
+            "id": transaction_id,
+            "organization_id": organization_id,
+            "bank_account_id": bank_account_id,
+            "import_id": import_id,
+            "transaction_date": transaction_date,
+            "amount": amount,
+            "external_id": external_id,
+            "row_hash": row_hash,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO bank_statement_import_lines (
+                id, organization_id, statement_import_id, line_number,
+                external_id, bank_transaction_id, row_hash, status
+            ) VALUES (
+                :id, :organization_id, :import_id, :line_number,
+                :external_id, :transaction_id, :row_hash, 'IMPORTED'
+            )
+            """
+        ),
+        {
+            "id": f"close-bank-line-{suffix}",
+            "organization_id": organization_id,
+            "import_id": import_id,
+            "line_number": line_number,
+            "external_id": external_id,
+            "transaction_id": transaction_id,
+            "row_hash": row_hash,
+        },
+    )
+    return transaction_id
+
+
+async def _insert_receipt(
+    session: AsyncSession,
+    *,
+    organization_id: str,
+    customer_id: str,
+    actor_id: str,
+    suffix: str,
+) -> str:
+    receipt_id = f"close-receipt-{suffix}"
+    await session.execute(
+        text(
+            """
+            INSERT INTO customer_receipts (
+                id, organization_id, customer_id, receipt_number,
+                receipt_date, currency_code, amount, created_by
+            ) VALUES (
+                :id, :organization_id, :customer_id, :number,
+                DATE '2026-01-12', 'XAF', 125.00, :actor_id
+            )
+            """
+        ),
+        {
+            "id": receipt_id,
+            "organization_id": organization_id,
+            "customer_id": customer_id,
+            "number": f"RCPT-{suffix}",
+            "actor_id": actor_id,
+        },
+    )
+    return receipt_id
+
+
+@pytest.mark.asyncio
+async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_link_gaps():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        organization_id = f"close-treasury-org-{suffix}"
+        actor_id = f"close-treasury-user-{suffix}"
+        account_id = f"close-treasury-ledger-account-{suffix}"
+        bank_account_id = f"close-treasury-bank-account-{suffix}"
+        import_id = f"close-treasury-import-{suffix}"
+        customer_id = f"close-treasury-customer-{suffix}"
+        supplier_id = f"close-treasury-supplier-{suffix}"
+        fiscal_year_id = f"close-treasury-year-{suffix}"
+        period_id = f"close-treasury-period-{suffix}"
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO organizations (id, name, is_active)
+                VALUES (:id, :name, TRUE)
+                """
+            ),
+            {"id": organization_id, "name": organization_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO users (
+                    id, email, full_name, hashed_password, is_active, is_superuser
+                ) VALUES (
+                    :id, :email, 'Close checklist integration actor',
+                    'not-a-real-password-hash', TRUE, FALSE
+                )
+                """
+            ),
+            {"id": actor_id, "email": f"{actor_id}@example.invalid"},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active,
+                    account_type, level, path
+                ) VALUES (
+                    :id, :organization_id, :code, 'Treasury ledger account',
+                    TRUE, 'ASSET', 1, '/BANK/'
+                )
+                """
+            ),
+            {
+                "id": account_id,
+                "organization_id": organization_id,
+                "code": f"B{suffix[:12].upper()}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO customers (
+                    id, organization_id, code, legal_name, is_active,
+                    created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, :code, 'Close checklist customer',
+                    TRUE, :actor_id, :actor_id
+                )
+                """
+            ),
+            {
+                "id": customer_id,
+                "organization_id": organization_id,
+                "code": f"C{suffix[:12].upper()}",
+                "actor_id": actor_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO suppliers (
+                    id, organization_id, code, legal_name, is_active,
+                    created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, :code, 'Close checklist supplier',
+                    TRUE, :actor_id, :actor_id
+                )
+                """
+            ),
+            {
+                "id": supplier_id,
+                "organization_id": organization_id,
+                "code": f"S{suffix[:12].upper()}",
+                "actor_id": actor_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_years (
+                    id, organization_id, name, start_date, end_date, status
+                ) VALUES (
+                    :id, :organization_id, '2026', DATE '2026-01-01',
+                    DATE '2026-12-31', 'OPEN'
+                )
+                """
+            ),
+            {"id": fiscal_year_id, "organization_id": organization_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO fiscal_periods (
+                    id, organization_id, fiscal_year_id, name,
+                    start_date, end_date, status
+                ) VALUES (
+                    :id, :organization_id, :year_id, 'January 2026',
+                    DATE '2026-01-01', DATE '2026-01-31', 'OPEN'
+                )
+                """
+            ),
+            {
+                "id": period_id,
+                "organization_id": organization_id,
+                "year_id": fiscal_year_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO treasury_bank_accounts (
+                    id, organization_id, ledger_account_id, bank_name,
+                    account_name, currency_code, is_active, created_by
+                ) VALUES (
+                    :id, :organization_id, :ledger_account_id, 'Integration bank',
+                    'Operating account', 'XAF', TRUE, :actor_id
+                )
+                """
+            ),
+            {
+                "id": bank_account_id,
+                "organization_id": organization_id,
+                "ledger_account_id": account_id,
+                "actor_id": actor_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_statement_imports (
+                    id, organization_id, treasury_bank_account_id,
+                    imported_by_user_id, idempotency_key, content_hash,
+                    source_filename, format_version, row_count,
+                    imported_count, duplicate_count, status
+                ) VALUES (
+                    :id, :organization_id, :bank_account_id, :actor_id,
+                    :idempotency_key, :content_hash, 'statement.csv',
+                    'CSV_V1', 6, 6, 0, 'COMPLETED'
+                )
+                """
+            ),
+            {
+                "id": import_id,
+                "organization_id": organization_id,
+                "bank_account_id": bank_account_id,
+                "actor_id": actor_id,
+                "idempotency_key": f"import-{suffix}",
+                "content_hash": "a" * 64,
+            },
+        )
+
+        movement_ids = {}
+        movement_specs = [
+            ("no-event", date(2026, 1, 10), Decimal("125.00")),
+            ("proposed", date(2026, 1, 11), Decimal("125.00")),
+            ("receipt-confirmed", date(2026, 1, 12), Decimal("125.00")),
+            ("payment-confirmed", date(2026, 1, 13), Decimal("-125.00")),
+            ("receipt-reversed", date(2026, 1, 14), Decimal("125.00")),
+            ("outside-period", date(2026, 2, 1), Decimal("125.00")),
+        ]
+        for index, (name, movement_date, amount) in enumerate(movement_specs, start=2):
+            movement_ids[name] = await _insert_bank_movement(
+                session,
+                organization_id=organization_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                suffix=f"{suffix}-{name}",
+                transaction_date=movement_date,
+                line_number=index,
+                amount=amount,
+            )
+
+        proposed_receipt_id = await _insert_receipt(
+            session,
+            organization_id=organization_id,
+            customer_id=customer_id,
+            actor_id=actor_id,
+            suffix=f"{suffix}-proposed",
+        )
+        confirmed_receipt_id = await _insert_receipt(
+            session,
+            organization_id=organization_id,
+            customer_id=customer_id,
+            actor_id=actor_id,
+            suffix=f"{suffix}-confirmed",
+        )
+        reversed_receipt_id = await _insert_receipt(
+            session,
+            organization_id=organization_id,
+            customer_id=customer_id,
+            actor_id=actor_id,
+            suffix=f"{suffix}-reversed",
+        )
+        supplier_payment_id = f"close-payment-{suffix}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO supplier_payments (
+                    id, organization_id, supplier_id, payment_reference,
+                    payment_date, currency_code, amount, payment_method,
+                    idempotency_key, created_by
+                ) VALUES (
+                    :id, :organization_id, :supplier_id, :reference,
+                    DATE '2026-01-13', 'XAF', 125.00, 'BANK_TRANSFER',
+                    :idempotency_key, :actor_id
+                )
+                """
+            ),
+            {
+                "id": supplier_payment_id,
+                "organization_id": organization_id,
+                "supplier_id": supplier_id,
+                "reference": f"PAY-{suffix}",
+                "idempotency_key": f"payment-{suffix}",
+                "actor_id": actor_id,
+            },
+        )
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_reconciliation_events (
+                    id, organization_id, bank_transaction_id, receipt_id,
+                    event_sequence, event_type, previous_event_id, actor_id,
+                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
+                ) VALUES (
+                    :id, :organization_id, :transaction_id, :receipt_id,
+                    1, 'PROPOSED', NULL, :actor_id, :idempotency_key,
+                    now(), NULL, 'AMOUNT_DATE', '{}'
+                )
+                """
+            ),
+            {
+                "id": f"close-event-proposed-{suffix}",
+                "organization_id": organization_id,
+                "transaction_id": movement_ids["proposed"],
+                "receipt_id": proposed_receipt_id,
+                "actor_id": actor_id,
+                "idempotency_key": f"proposed-{suffix}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_reconciliation_events (
+                    id, organization_id, bank_transaction_id, receipt_id,
+                    event_sequence, event_type, previous_event_id, actor_id,
+                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
+                ) VALUES (
+                    :id, :organization_id, :transaction_id, :receipt_id,
+                    1, 'CONFIRMED', NULL, :actor_id, :idempotency_key,
+                    now(), NULL, NULL, NULL
+                )
+                """
+            ),
+            {
+                "id": f"close-event-confirmed-{suffix}",
+                "organization_id": organization_id,
+                "transaction_id": movement_ids["receipt-confirmed"],
+                "receipt_id": confirmed_receipt_id,
+                "actor_id": actor_id,
+                "idempotency_key": f"confirmed-{suffix}",
+            },
+        )
+        reversed_confirmation_id = f"close-event-reversed-confirmation-{suffix}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_reconciliation_events (
+                    id, organization_id, bank_transaction_id, receipt_id,
+                    event_sequence, event_type, previous_event_id, actor_id,
+                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
+                ) VALUES (
+                    :id, :organization_id, :transaction_id, :receipt_id,
+                    1, 'CONFIRMED', NULL, :actor_id, :idempotency_key,
+                    now(), NULL, NULL, NULL
+                )
+                """
+            ),
+            {
+                "id": reversed_confirmation_id,
+                "organization_id": organization_id,
+                "transaction_id": movement_ids["receipt-reversed"],
+                "receipt_id": reversed_receipt_id,
+                "actor_id": actor_id,
+                "idempotency_key": f"reversed-confirmation-{suffix}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_reconciliation_events (
+                    id, organization_id, bank_transaction_id, receipt_id,
+                    event_sequence, event_type, previous_event_id, actor_id,
+                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
+                ) VALUES (
+                    :id, :organization_id, :transaction_id, :receipt_id,
+                    2, 'REVERSED', :previous_event_id, :actor_id, :idempotency_key,
+                    now(), 'Reversal fixture for close checklist', NULL, NULL
+                )
+                """
+            ),
+            {
+                "id": f"close-event-reversed-{suffix}",
+                "organization_id": organization_id,
+                "transaction_id": movement_ids["receipt-reversed"],
+                "receipt_id": reversed_receipt_id,
+                "previous_event_id": reversed_confirmation_id,
+                "actor_id": actor_id,
+                "idempotency_key": f"reversed-{suffix}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO supplier_payment_bank_reconciliation_events (
+                    id, organization_id, bank_transaction_id, supplier_payment_id,
+                    event_sequence, event_type, previous_event_id, actor_id,
+                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
+                ) VALUES (
+                    :id, :organization_id, :transaction_id, :payment_id,
+                    1, 'CONFIRMED', NULL, :actor_id, :idempotency_key,
+                    now(), NULL, NULL, NULL
+                )
+                """
+            ),
+            {
+                "id": f"close-payment-event-confirmed-{suffix}",
+                "organization_id": organization_id,
+                "transaction_id": movement_ids["payment-confirmed"],
+                "payment_id": supplier_payment_id,
+                "actor_id": actor_id,
+                "idempotency_key": f"payment-confirmed-{suffix}",
+            },
+        )
+
+        other_org_id = f"close-treasury-other-org-{suffix}"
+        other_actor_id = f"close-treasury-other-user-{suffix}"
+        other_account_id = f"close-treasury-other-ledger-{suffix}"
+        other_bank_account_id = f"close-treasury-other-bank-{suffix}"
+        other_import_id = f"close-treasury-other-import-{suffix}"
+        await session.execute(
+            text(
+                "INSERT INTO organizations (id, name, is_active) VALUES (:id, :name, TRUE)"
+            ),
+            {"id": other_org_id, "name": other_org_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO users (
+                    id, email, full_name, hashed_password, is_active, is_superuser
+                ) VALUES (
+                    :id, :email, 'Other tenant integration actor',
+                    'not-a-real-password-hash', TRUE, FALSE
+                )
+                """
+            ),
+            {"id": other_actor_id, "email": f"{other_actor_id}@example.invalid"},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active,
+                    account_type, level, path
+                ) VALUES (
+                    :id, :organization_id, :code, 'Other tenant bank ledger',
+                    TRUE, 'ASSET', 1, '/BANK/'
+                )
+                """
+            ),
+            {
+                "id": other_account_id,
+                "organization_id": other_org_id,
+                "code": f"O{suffix[:12].upper()}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO treasury_bank_accounts (
+                    id, organization_id, ledger_account_id, bank_name,
+                    account_name, currency_code, is_active, created_by
+                ) VALUES (
+                    :id, :organization_id, :ledger_account_id, 'Other bank',
+                    'Other tenant account', 'XAF', TRUE, :actor_id
+                )
+                """
+            ),
+            {
+                "id": other_bank_account_id,
+                "organization_id": other_org_id,
+                "ledger_account_id": other_account_id,
+                "actor_id": other_actor_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_statement_imports (
+                    id, organization_id, treasury_bank_account_id,
+                    imported_by_user_id, idempotency_key, content_hash,
+                    source_filename, format_version, row_count,
+                    imported_count, duplicate_count, status
+                ) VALUES (
+                    :id, :organization_id, :bank_account_id, :actor_id,
+                    :idempotency_key, :content_hash, 'other.csv',
+                    'CSV_V1', 1, 1, 0, 'COMPLETED'
+                )
+                """
+            ),
+            {
+                "id": other_import_id,
+                "organization_id": other_org_id,
+                "bank_account_id": other_bank_account_id,
+                "actor_id": other_actor_id,
+                "idempotency_key": f"other-import-{suffix}",
+                "content_hash": "b" * 64,
+            },
+        )
+        await _insert_bank_movement(
+            session,
+            organization_id=other_org_id,
+            bank_account_id=other_bank_account_id,
+            import_id=other_import_id,
+            suffix=f"{suffix}-other-tenant",
+            transaction_date=date(2026, 1, 15),
+            line_number=2,
+        )
+
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        audit_count_before = await session.scalar(
+            text("SELECT count(*) FROM audit_logs WHERE organization_id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+
+        checklist = await FiscalPeriodService(session).close_checklist(
+            organization_id,
+            period_id,
+        )
+        response = FiscalPeriodCloseChecklistResponse.model_validate(checklist)
+        checks = {check.code: check for check in response.checks}
+        audit_count_after = await session.scalar(
+            text("SELECT count(*) FROM audit_logs WHERE organization_id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+
+        assert response.ledger_gate_passed is True
+        assert response.review_required is True
+        assert checks["BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH"].count == 3
+        assert checks["CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK"].count == 2
+        assert checks["BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH"].scope == "TREASURY"
+        assert checks["CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK"].scope == "TREASURY"
+        assert checks["BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH"].blocks_close is False
+        assert checks["CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK"].blocks_close is False
+        assert response.status.value == "OPEN"
+        assert audit_count_after == audit_count_before
