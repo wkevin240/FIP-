@@ -252,7 +252,8 @@ jobs:
             backend/tests/integration/test_supplier_invoice_postgres_integrity.py \
             backend/tests/integration/test_supplier_invoice_api_postgres.py \
             backend/tests/integration/test_supplier_payment_postgres_integrity.py \
-            backend/tests/integration/test_supplier_payment_workflow.py
+            backend/tests/integration/test_supplier_payment_workflow.py \
+            backend/tests/integration/test_organization_functional_currency_postgres.py
       - name: Verify latest migration downgrade and re-upgrade
         env:
           POSTGRES_SERVER: localhost
