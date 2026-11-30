@@ -161,3 +161,35 @@ This contract proves the application/database lifecycle against PostgreSQL.
 It does not validate the economic substance of a real invoice, the selected
 account classification, tax deductibility, VAT recoverability, or any
 OHADA/SYSCOHADA treatment.
+
+
+## Authenticated HTTP contract
+
+The PostgreSQL integration suite also drives the journal-draft and posting
+workflow through the real FastAPI application using signed access tokens and
+the normal tenant/permission dependencies. Only the database dependency is
+overridden to keep the fixture inside an outer transaction that is rolled back
+after the test.
+
+The HTTP contract covers:
+
+- unauthenticated reads are rejected with HTTP 401;
+- a MANAGER cannot create a journal draft or post a journal without the
+  corresponding ACCOUNTANT permission (HTTP 403);
+- the journal creator cannot post their own draft (HTTP 403);
+- the required Idempotency-Key header is enforced (HTTP 422);
+- an exact create retry returns the same draft and journal, while reusing the
+  key with a different request returns HTTP 409;
+- a second organization cannot read the source-linked draft (HTTP 404);
+- a pending void blocks posting (HTTP 409), while a manager's rejection permits
+  the distinct posting actor to post;
+- the journal read endpoint reports POSTED after the operation;
+- repeating the HTTP posting request does not duplicate ledger rows or the
+  JOURNAL_ENTRY_POSTED audit event.
+
+The test inspects the persisted PostgreSQL LedgerPosting rows, exact debit and
+credit totals, posted_by, event order, and adjacent AuditLog hash links. It
+uses the existing disposable integration database and rolls back the outer
+transaction. The invoice, coding, users, organization, accounts and period are
+synthetic test fixtures only; this is not evidence from a real company's books
+and does not establish accounting classification or tax treatment.

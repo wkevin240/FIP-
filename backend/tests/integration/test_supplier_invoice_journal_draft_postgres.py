@@ -1171,3 +1171,261 @@ async def test_supplier_invoice_draft_post_service_rejects_pending_and_approved_
         await transaction.rollback()
         await connection.close()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_journal_lifecycle_is_enforced_through_authenticated_api():
+    import httpx
+    from decimal import Decimal
+
+    from sqlalchemy import func, select
+
+    from app.api.dependencies import get_db
+    from app.core.security import create_access_token
+    from app.main import create_application
+    from app.models.accounting.journal_entry import JournalEntry
+    from app.models.accounting.ledger_posting import LedgerPosting
+    from app.models.audit.audit_log import AuditLog
+    from app.models.membership import OrganizationMembership
+    from app.models.organization import Organization
+    from app.models.user import User
+
+    engine, connection, transaction, session = await _open_ap_posting_session()
+    application = create_application()
+
+    async def override_get_db():
+        yield session
+
+    application.dependency_overrides[get_db] = override_get_db
+
+    try:
+        fixture = await _ap_posting_fixture(session)
+        organization_id = fixture["organization_id"]
+        other_organization_id = str(uuid.uuid4())
+        other_actor_id = str(uuid.uuid4())
+        session.add_all(
+            [
+                Organization(
+                    id=other_organization_id,
+                    name=f"ap-api-other-{other_organization_id}",
+                    is_active=True,
+                ),
+                User(
+                    id=other_actor_id,
+                    email=f"ap-api-other-{other_actor_id}@example.invalid",
+                    full_name="Other tenant reader",
+                    hashed_password="integration-only",
+                    is_active=True,
+                    is_superuser=False,
+                ),
+            ]
+        )
+        await session.flush()
+        session.add(
+            OrganizationMembership(
+                user_id=other_actor_id,
+                organization_id=other_organization_id,
+                role="MANAGER",
+                is_active=True,
+            )
+        )
+        await session.flush()
+
+        tokens = {
+            key: create_access_token(user_id, organization_id)
+            for key, user_id in fixture["users"].items()
+        }
+        other_tenant_token = create_access_token(other_actor_id, other_organization_id)
+
+        def auth(actor_key: str) -> dict[str, str]:
+            return {"Authorization": f"Bearer {tokens[actor_key]}"}
+
+        invoice_url = f"/api/v1/supplier-invoices/{fixture['invoice_id']}"
+        draft_url = f"{invoice_url}/accounting-journal-draft"
+        payload = {
+            "coding_id": fixture["coding_id"],
+            "fiscal_period_id": fixture["fiscal_period_id"],
+            "entry_date": "2026-11-15",
+        }
+        transport = httpx.ASGITransport(app=application)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            unauthenticated = await client.get(draft_url)
+            assert unauthenticated.status_code == 401
+
+            manager_create = await client.post(
+                draft_url,
+                json=payload,
+                headers={**auth("invoice_approver"), "Idempotency-Key": "manager-forbidden"},
+            )
+            assert manager_create.status_code == 403
+
+            missing_idempotency_key = await client.post(
+                draft_url,
+                json=payload,
+                headers=auth("journal_creator"),
+            )
+            assert missing_idempotency_key.status_code == 422
+
+            create_headers = {
+                **auth("journal_creator"),
+                "Idempotency-Key": "api-ap-journal-draft-1",
+            }
+            created_response = await client.post(
+                draft_url,
+                json=payload,
+                headers=create_headers,
+            )
+            assert created_response.status_code == 201, created_response.text
+            created = created_response.json()
+            draft_id = created["id"]
+            journal_entry_id = created["journal_entry_id"]
+            assert created["organization_id"] == organization_id
+            assert created["invoice_id"] == fixture["invoice_id"]
+            assert created["journal_entry"]["status"] == "DRAFT"
+
+            exact_retry = await client.post(
+                draft_url,
+                json=payload,
+                headers=create_headers,
+            )
+            assert exact_retry.status_code == 201, exact_retry.text
+            assert exact_retry.json()["id"] == draft_id
+            assert exact_retry.json()["journal_entry_id"] == journal_entry_id
+
+            conflicting_retry = await client.post(
+                draft_url,
+                json={**payload, "entry_date": "2026-11-16"},
+                headers=create_headers,
+            )
+            assert conflicting_retry.status_code == 409
+
+            manager_read = await client.get(
+                draft_url,
+                headers=auth("invoice_approver"),
+            )
+            assert manager_read.status_code == 200, manager_read.text
+            assert manager_read.json()["id"] == draft_id
+
+            other_tenant_read = await client.get(
+                draft_url,
+                headers={"Authorization": f"Bearer {other_tenant_token}"},
+            )
+            assert other_tenant_read.status_code == 404
+
+            journal_post_url = f"/api/v1/accounting/journal-entries/{journal_entry_id}/post"
+            creator_post = await client.post(
+                journal_post_url,
+                headers=auth("journal_creator"),
+            )
+            assert creator_post.status_code == 403
+            assert "creator cannot post" in creator_post.json()["detail"].lower()
+
+            manager_post = await client.post(
+                journal_post_url,
+                headers=auth("invoice_approver"),
+            )
+            assert manager_post.status_code == 403
+
+            void_base_url = f"{draft_url}/{draft_id}"
+            void_request = await client.post(
+                f"{void_base_url}/void-request",
+                json={"reason": "Review the posting date before final posting"},
+                headers=auth("void_requester"),
+            )
+            assert void_request.status_code == 201, void_request.text
+            assert void_request.json()["event_type"] == "VOID_REQUESTED"
+
+            pending_post = await client.post(
+                journal_post_url,
+                headers=auth("poster"),
+            )
+            assert pending_post.status_code == 409
+
+            rejected_void = await client.post(
+                f"{void_base_url}/void-decision",
+                json={
+                    "approve": False,
+                    "reason": "The source date is supported; retain the draft",
+                },
+                headers=auth("void_decider"),
+            )
+            assert rejected_void.status_code == 200, rejected_void.text
+            assert rejected_void.json()["event_type"] == "VOID_REJECTED"
+
+            lifecycle = await client.get(
+                f"{void_base_url}/void-lifecycle",
+                headers=auth("invoice_approver"),
+            )
+            assert lifecycle.status_code == 200, lifecycle.text
+            assert [event["event_type"] for event in lifecycle.json()["events"]] == [
+                "VOID_REQUESTED",
+                "VOID_REJECTED",
+            ]
+
+            posted_response = await client.post(
+                journal_post_url,
+                headers=auth("poster"),
+            )
+            assert posted_response.status_code == 200, posted_response.text
+            posted = posted_response.json()
+            assert posted["status"] == "POSTED"
+            assert posted["posted_by"] == fixture["users"]["poster"]
+
+            posting_retry = await client.post(
+                journal_post_url,
+                headers=auth("poster"),
+            )
+            assert posting_retry.status_code == 200, posting_retry.text
+            assert posting_retry.json()["status"] == "POSTED"
+            assert posting_retry.json()["posted_by"] == fixture["users"]["poster"]
+
+            journal_read = await client.get(
+                f"/api/v1/accounting/journal-entries/{journal_entry_id}",
+                headers=auth("invoice_approver"),
+            )
+            assert journal_read.status_code == 200, journal_read.text
+            assert journal_read.json()["status"] == "POSTED"
+
+        postings = list(
+            await session.scalars(
+                select(LedgerPosting)
+                .where(
+                    LedgerPosting.organization_id == organization_id,
+                    LedgerPosting.journal_entry_id == journal_entry_id,
+                )
+                .order_by(LedgerPosting.line_number)
+            )
+        )
+        assert len(postings) == 3
+        assert sum((Decimal(row.debit) for row in postings), Decimal("0.00")) == Decimal("118.00")
+        assert sum((Decimal(row.credit) for row in postings), Decimal("0.00")) == Decimal("118.00")
+
+        persisted_entry = await session.get(JournalEntry, journal_entry_id)
+        assert persisted_entry is not None
+        assert persisted_entry.status.value == "POSTED"
+        assert persisted_entry.posted_by == fixture["users"]["poster"]
+
+        audit_rows = list(
+            await session.scalars(
+                select(AuditLog)
+                .where(AuditLog.organization_id == organization_id)
+                .order_by(AuditLog.sequence_no)
+            )
+        )
+        assert [row.action for row in audit_rows] == [
+            "JOURNAL_ENTRY_CREATED",
+            "SUPPLIER_INVOICE_JOURNAL_DRAFT_CREATED",
+            "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_REQUESTED",
+            "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_REJECTED",
+            "JOURNAL_ENTRY_POSTED",
+        ]
+        assert all(
+            current.previous_hash == previous.record_hash
+            for previous, current in zip(audit_rows, audit_rows[1:])
+        )
+    finally:
+        application.dependency_overrides.clear()
+        await session.close()
+        await transaction.rollback()
+        await connection.close()
+        await engine.dispose()
