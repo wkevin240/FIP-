@@ -291,15 +291,23 @@ def upgrade() -> None:
                     END IF;
                 END IF;
 
+                IF NEW.created_by IN (v_invoice.created_by, v_invoice.approved_by) THEN
+                    RAISE EXCEPTION 'Accounting coding creator must differ from invoice creator and approver'
+                        USING ERRCODE = '23514';
+                END IF;
+
                 SELECT EXISTS (
                     SELECT 1
-                      FROM organization_memberships m
-                      JOIN users u ON u.id = m.user_id
-                     WHERE m.organization_id = NEW.organization_id
-                       AND m.user_id = NEW.created_by
-                       AND m.is_active IS TRUE
+                      FROM users u
+                      LEFT JOIN organization_memberships m
+                        ON m.user_id = u.id
+                       AND m.organization_id = NEW.organization_id
+                     WHERE u.id = NEW.created_by
                        AND u.is_active IS TRUE
-                       AND (m.role IN ('ACCOUNTANT', 'OWNER', 'ADMIN') OR u.is_superuser IS TRUE)
+                       AND (
+                           u.is_superuser IS TRUE
+                           OR (m.is_active IS TRUE AND m.role IN ('ACCOUNTANT', 'OWNER', 'ADMIN'))
+                       )
                 ) INTO v_actor_allowed;
                 IF NOT v_actor_allowed THEN
                     RAISE EXCEPTION 'Coding creator must be an active authorized tenant member'
@@ -341,15 +349,15 @@ def upgrade() -> None:
 
                 SELECT EXISTS (
                     SELECT 1
-                      FROM organization_memberships m
-                      JOIN users u ON u.id = m.user_id
-                     WHERE m.organization_id = NEW.organization_id
-                       AND m.user_id = NEW.decided_by
-                       AND m.is_active IS TRUE
+                      FROM users u
+                      LEFT JOIN organization_memberships m
+                        ON m.user_id = u.id
+                       AND m.organization_id = NEW.organization_id
+                     WHERE u.id = NEW.decided_by
                        AND u.is_active IS TRUE
                        AND (
-                           m.role IN ('MANAGER', 'OWNER', 'ADMIN')
-                           OR u.is_superuser IS TRUE
+                           u.is_superuser IS TRUE
+                           OR (m.is_active IS TRUE AND m.role IN ('MANAGER', 'OWNER', 'ADMIN'))
                        )
                 ) INTO v_actor_allowed;
                 IF NOT v_actor_allowed THEN
@@ -379,6 +387,27 @@ def upgrade() -> None:
                    OR v_invoice.total_amount IS DISTINCT FROM NEW.total_amount_snapshot THEN
                     RAISE EXCEPTION 'Supplier invoice accounting coding snapshot is no longer current'
                         USING ERRCODE = '23514';
+                END IF;
+
+                SELECT is_active, account_type INTO v_account_active, v_account_type
+                  FROM accounts
+                 WHERE organization_id = NEW.organization_id
+                   AND id = NEW.payable_account_id;
+                IF NOT FOUND OR NOT v_account_active OR v_account_type <> 'LIABILITY' THEN
+                    RAISE EXCEPTION 'Supplier payable account must remain an active tenant liability account'
+                        USING ERRCODE = '23514';
+                END IF;
+
+                IF NEW.tax_component_account_id IS NOT NULL THEN
+                    SELECT is_active, account_type INTO v_account_active, v_account_type
+                      FROM accounts
+                     WHERE organization_id = NEW.organization_id
+                       AND id = NEW.tax_component_account_id;
+                    IF NOT FOUND OR NOT v_account_active
+                       OR v_account_type NOT IN ('ASSET', 'EXPENSE') THEN
+                        RAISE EXCEPTION 'Tax component account must remain an active tenant asset or expense account'
+                            USING ERRCODE = '23514';
+                    END IF;
                 END IF;
 
                 RETURN NEW;
