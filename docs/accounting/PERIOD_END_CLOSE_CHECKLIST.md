@@ -13,7 +13,7 @@ The endpoint is read-only. It does not create a close run, mutate invoices, post
 The response separates two concepts:
 
 - `ledger_gate_passed`: the existing technical conditions enforced by `close_period` are satisfied.
-- `review_required`: at least one Accounts Payable review item needs human attention.
+- `review_required`: at least one Accounts Payable or Treasury review item needs human attention.
 
 Each check reports its code, scope, severity, count, pass state, whether it blocks the existing close operation, and supporting details.
 
@@ -37,21 +37,29 @@ The first operational extension reports supplier invoices whose invoice date fal
 
 The source-link check uses `supplier_invoice_journal_drafts` and the linked `JournalEntry` status. A DRAFT, REVERSED, missing, or voided source-linked journal does not count as a posted journal.
 
+### Treasury review items
+
+The Treasury extension evaluates imported bank movements whose transaction date falls inclusively within the selected period:
+
+- `BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH`: movements for which neither the customer-receipt nor supplier-payment reconciliation stream has a latest event of `CONFIRMED`. No event, `PROPOSED`, `REJECTED`, and `REVERSED` latest states remain review exceptions.
+- `CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK`: movements with a latest `CONFIRMED` reconciliation event in either supported stream but no linked journal currently in `POSTED` status. A link to a `DRAFT` or `REVERSED` journal does not satisfy this check.
+
+These checks are based on the append-only reconciliation event histories and their corresponding ledger-link tables. Counts are movements, not amounts; the checklist does not aggregate or compare different bank-account currencies.
+
 ## Important operating boundary
 
-AP checks have severity `REVIEW` and `blocks_close=false` in v1. They set `review_required=true`, but do not change `ledger_gate_passed` and do not prevent the existing close endpoint from closing a period whose ledger hard gates pass.
+AP and Treasury checks have severity `REVIEW` and `blocks_close=false` in v2. They set `review_required=true`, but do not change `ledger_gate_passed` and do not prevent the existing close endpoint from closing a period whose ledger hard gates pass.
 
 This is deliberate. The repository does not yet define a formally approved accounting policy that makes every invoice-date exception a legal close blocker. In particular, the endpoint does not infer an accrual, a cut-off adjustment, an accounting date, or a tax treatment. A finance reviewer must investigate the reported exceptions.
 
-The checklist is calculated on demand and is not a persisted sign-off. Its AP counts are calculated in separate tenant-scoped SQL statements; v1 does not promise a single repeatable-read snapshot across every check. Concurrent invoice or journal changes can therefore be reflected at different points in the response. Re-run the checklist before acting on review items. The close endpoint re-evaluates its existing hard ledger controls at the time of closing; it does not require a review acknowledgement in this version.
+The checklist is calculated on demand and is not a persisted sign-off. Its AP and Treasury counts are calculated in separate tenant-scoped SQL statements; v2 does not promise a single repeatable-read snapshot across every check. Concurrent invoice or journal changes can therefore be reflected at different points in the response. Re-run the checklist before acting on review items. The close endpoint re-evaluates its existing hard ledger controls at the time of closing; it does not require a review acknowledgement in this version.
 
 ## Not covered yet
 
-This is an AP-aware first increment, not a complete period-end close process. It does not yet assess:
+This is an AP/Treasury-aware increment, not a complete period-end close process. It does not yet assess:
 
-- customer invoices, receipt allocations, or AR subledger completeness;
-- supplier-payment reconciliation and bank-statement exceptions;
-- unmatched bank movements not classified as supplier payments;
+- customer invoice issue completeness, receipt allocations, or AR subledger completeness;
+- bank-match journal links whose posting period differs from the bank movement period;
 - payroll, fixed assets, inventory, tax declarations, accruals, provisions, or FX revaluation;
 - independent review approval or a durable close-run snapshot.
 
