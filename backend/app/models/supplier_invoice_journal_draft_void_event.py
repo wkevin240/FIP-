@@ -52,11 +52,11 @@ class SupplierInvoiceJournalDraftVoidEvent(Base):
         CheckConstraint(
             "length(btrim(request_id)) > 0",
             name="ck_ap_invoice_journal_draft_void_event_request_not_blank",
-        ),
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(
             "length(btrim(reason)) > 0",
             name="ck_ap_invoice_journal_draft_void_event_reason_not_blank",
-        ),
+        ).ddl_if(dialect="postgresql"),
         Index(
             "ix_ap_invoice_journal_draft_void_events_org_draft_sequence",
             "organization_id",
