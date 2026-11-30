@@ -173,16 +173,48 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
     assert cancel_active.value.status_code == 409
 
     with pytest.raises(HTTPException) as self_reverse:
-        await payments.reverse(organization.id, creator.id, payment["id"], SupplierPaymentReverse(reason="duplicate"))
+        await payments.reverse(
+            organization.id,
+            creator.id,
+            payment["id"],
+            SupplierPaymentReverse(reason="duplicate"),
+            "self-reversal-key",
+        )
     assert self_reverse.value.status_code == 403
 
+    reversal_data = SupplierPaymentReverse(reason="Duplicate bank instruction")
     reversed_payment = await payments.reverse(
-        organization.id, manager.id, payment["id"],
-        SupplierPaymentReverse(reason="Duplicate bank instruction"),
+        organization.id, manager.id, payment["id"], reversal_data, "payment-reversal-key"
     )
     assert reversed_payment["status"] == "REVERSED"
     assert reversed_payment["allocated_amount"] == Decimal("0.00")
     assert reversed_payment["allocation_count"] == 0
+
+    reversal_replay = await payments.reverse(
+        organization.id, manager.id, payment["id"], reversal_data, "payment-reversal-key"
+    )
+    assert reversal_replay["id"] == reversed_payment["id"]
+    assert reversal_replay["status"] == "REVERSED"
+
+    with pytest.raises(HTTPException) as changed_payload:
+        await payments.reverse(
+            organization.id,
+            manager.id,
+            payment["id"],
+            SupplierPaymentReverse(reason="Different reason"),
+            "payment-reversal-key",
+        )
+    assert changed_payload.value.status_code == 409
+
+    with pytest.raises(HTTPException) as second_reversal:
+        await payments.reverse(
+            organization.id, manager.id, payment["id"], reversal_data, "different-reversal-key"
+        )
+    assert second_reversal.value.status_code == 409
+
+    with pytest.raises(HTTPException) as blank_key:
+        await payments.reverse(organization.id, manager.id, payment["id"], reversal_data, "   ")
+    assert blank_key.value.status_code == 422
 
     restored_aging = await invoice_service.approved_exposure_aging(organization.id, date(2026, 11, 29))
     assert restored_aging[0]["total_amount"] == Decimal("140.00")

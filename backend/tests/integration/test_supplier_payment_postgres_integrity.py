@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.schemas.supplier_payment import SupplierPaymentCreate, SupplierPaymentWorklistStatus
+from app.schemas.supplier_payment import SupplierPaymentCreate, SupplierPaymentReverse, SupplierPaymentWorklistStatus
 from app.models.supplier_payment import SupplierPaymentMethod
 from app.services.supplier_payment_service import SupplierPaymentService
 
@@ -68,6 +68,8 @@ async def test_supplier_payment_tables_constraints_and_triggers_are_deployed():
             "fk_supplier_payment_allocation_invoice_same_organization",
             "fk_supplier_payment_allocation_payment_same_organization",
             "uq_supplier_payment_reversal_payment",
+            "uq_supplier_payment_reversal_org_idempotency",
+            "ck_supplier_payment_reversal_idempotency_not_blank",
         }
         rows = await conn.fetch(
             "SELECT conname, convalidated FROM pg_constraint WHERE conname=ANY($1::text[])",
@@ -80,13 +82,14 @@ async def test_supplier_payment_tables_constraints_and_triggers_are_deployed():
                 "trg_supplier_payment_active_supplier",
                 "trg_supplier_payment_allocation_invariants",
                 "trg_supplier_payment_reversal_separation",
+                "trg_supplier_payment_reversal_idempotency_required",
                 "trg_supplier_payments_append_only",
                 "trg_supplier_payment_allocations_append_only",
                 "trg_supplier_payment_reversals_append_only",
                 "trg_supplier_invoice_payment_invariants",
             ],
         )
-        assert len(rows) == 7
+        assert len(rows) == 8
     finally:
         await conn.close()
 
@@ -199,18 +202,27 @@ async def test_supplier_payment_postgres_guards_overallocation_reversal_and_invo
             conn,
             """
             INSERT INTO supplier_payment_reversals (
-                id, organization_id, payment_id, reason, reversed_by, reversed_at
-            ) VALUES ($1, $2, $3, 'same actor', $4, now())
+                id, organization_id, payment_id, idempotency_key, reason, reversed_by, reversed_at
+            ) VALUES ($1, $2, $3, NULL, 'missing idempotency key', $4, now())
             """,
-            f"self-reversal-{suffix}", org_id, payment_one, creator_id, sqlstate="42501",
+            f"missing-reversal-key-{suffix}", org_id, payment_one, manager_id, sqlstate="23514",
+        )
+        await _expect_rejected(
+            conn,
+            """
+            INSERT INTO supplier_payment_reversals (
+                id, organization_id, payment_id, idempotency_key, reason, reversed_by, reversed_at
+            ) VALUES ($1, $2, $3, $4, 'same actor', $5, now())
+            """,
+            f"self-reversal-{suffix}", org_id, payment_one, f"self-reversal-key-{suffix}", creator_id, sqlstate="42501",
         )
         await conn.execute(
             """
             INSERT INTO supplier_payment_reversals (
-                id, organization_id, payment_id, reason, reversed_by, reversed_at
-            ) VALUES ($1, $2, $3, 'duplicate payment instruction', $4, now())
+                id, organization_id, payment_id, idempotency_key, reason, reversed_by, reversed_at
+            ) VALUES ($1, $2, $3, $4, 'duplicate payment instruction', $5, now())
             """,
-            reversal_one, org_id, payment_one, manager_id,
+            reversal_one, org_id, payment_one, f"reversal-key-{suffix}", manager_id,
         )
         active = await conn.fetchval(
             """
@@ -239,6 +251,15 @@ async def test_supplier_payment_postgres_guards_overallocation_reversal_and_invo
                       'XAF', 60, 'BANK_TRANSFER', $4, $5)
             """,
             payment_two, org_id, supplier_id, f"key-two-{suffix}", creator_id,
+        )
+        await _expect_rejected(
+            conn,
+            """
+            INSERT INTO supplier_payment_reversals (
+                id, organization_id, payment_id, idempotency_key, reason, reversed_by, reversed_at
+            ) VALUES ($1, $2, $3, $4, 'duplicate key on another payment', $5, now())
+            """,
+            f"duplicate-reversal-key-{suffix}", org_id, payment_two, f"reversal-key-{suffix}", manager_id, sqlstate="23505",
         )
         await conn.execute(
             """
@@ -608,12 +629,13 @@ async def test_supplier_payment_worklist_keyset_and_filters_on_postgresql():
         await blocker.execute(
             """
             INSERT INTO supplier_payment_reversals (
-                id, organization_id, payment_id, reason, reversed_by, reversed_at
-            ) VALUES ($1, $2, $3, 'Duplicate instruction', $4, now())
+                id, organization_id, payment_id, idempotency_key, reason, reversed_by, reversed_at
+            ) VALUES ($1, $2, $3, $4, 'Duplicate instruction', $5, now())
             """,
             f"payment-worklist-reversal-{suffix}",
             organization_id,
             payment_ids[2],
+            f"payment-worklist-reversal-key-{suffix}",
             manager_id,
         )
 
@@ -695,6 +717,192 @@ async def test_supplier_payment_worklist_keyset_and_filters_on_postgresql():
             await blocker.execute(
                 "DELETE FROM organizations WHERE id = ANY($1::text[])",
                 organization_ids,
+            )
+        finally:
+            await blocker.execute("SET session_replication_role = origin")
+            await blocker.close()
+
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_key_supplier_payment_reversal_returns_one_persisted_reversal():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    database_uri = (
+        f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
+        f":{os.getenv('POSTGRES_PASSWORD', 'fip_password')}@{server}"
+        f":{os.getenv('POSTGRES_PORT', '5432')}/{os.getenv('POSTGRES_DB', 'fip_db')}"
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    suffix = uuid4().hex
+    organization_id = f"payment-reversal-org-{suffix}"
+    creator_id = f"payment-reversal-creator-{suffix}"
+    manager_id = f"payment-reversal-manager-{suffix}"
+    supplier_id = f"payment-reversal-supplier-{suffix}"
+    payment_id = f"payment-reversal-payment-{suffix}"
+    idempotency_key = f"payment-reversal-key-{suffix}"
+    payment_reference = f"REV-{suffix[:20].upper()}"
+    blocker = await _connection(admin=True)
+    lock_transaction = blocker.transaction()
+    lock_released = False
+    tasks = []
+    both_queries_started = asyncio.Event()
+    arrivals = 0
+
+    try:
+        # Commit the fixture rows first so the service sessions can see the
+        # payment; then hold its row lock to queue both reversal requests.
+        await blocker.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id,
+            f"Payment reversal concurrency {suffix}",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE),
+                   ($3, $4, 'integration-only', TRUE, FALSE)
+            """,
+            creator_id,
+            f"payment-reversal-creator-{suffix}@example.test",
+            manager_id,
+            f"payment-reversal-manager-{suffix}@example.test",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, 'Payment reversal concurrency supplier', TRUE, $4, $4)
+            """,
+            supplier_id,
+            organization_id,
+            f"R{suffix[:12].upper()}",
+            creator_id,
+        )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_payments (
+                id, organization_id, supplier_id, payment_reference, payment_date,
+                currency_code, amount, payment_method, idempotency_key, created_by
+            ) VALUES ($1, $2, $3, $4, DATE '2026-11-29', 'XAF', 125.50,
+                      'BANK_TRANSFER', $5, $6)
+            """,
+            payment_id,
+            organization_id,
+            supplier_id,
+            payment_reference,
+            f"payment-create-key-{suffix}",
+            creator_id,
+        )
+        await lock_transaction.start()
+        await blocker.fetchrow(
+            "SELECT id FROM supplier_payments WHERE organization_id=$1 AND id=$2 FOR UPDATE",
+            organization_id,
+            payment_id,
+        )
+
+        async def reverse_payment():
+            nonlocal arrivals
+            async with sessions() as session:
+                pid_result = await session.execute(text("SELECT pg_backend_pid()"))
+                backend_pid = pid_result.scalar_one()
+                original_scalar = session.scalar
+                first_call = True
+
+                class StartBarrier:
+                    def __init__(self, wrapped):
+                        self._wrapped = wrapped
+
+                    async def scalar(self, statement, *args, **kwargs):
+                        nonlocal arrivals, first_call
+                        if first_call:
+                            first_call = False
+                            arrivals += 1
+                            if arrivals == 2:
+                                both_queries_started.set()
+                        return await original_scalar(statement, *args, **kwargs)
+
+                    def __getattr__(self, name):
+                        return getattr(self._wrapped, name)
+
+                service = SupplierPaymentService(StartBarrier(session))
+                response = await service.reverse(
+                    organization_id,
+                    manager_id,
+                    payment_id,
+                    SupplierPaymentReverse(reason="Concurrent duplicate reversal"),
+                    idempotency_key,
+                )
+                return response, backend_pid
+
+        tasks = [
+            asyncio.create_task(reverse_payment()),
+            asyncio.create_task(reverse_payment()),
+        ]
+        await asyncio.wait_for(both_queries_started.wait(), timeout=5)
+        await lock_transaction.commit()
+        lock_released = True
+
+        first_result, second_result = await asyncio.gather(*tasks)
+        first, first_pid = first_result
+        second, second_pid = second_result
+
+        assert first_pid != second_pid
+        assert first["id"] == second["id"] == payment_id
+        assert first["status"] == second["status"] == "REVERSED"
+        assert await blocker.fetchval(
+            "SELECT count(*) FROM supplier_payment_reversals WHERE organization_id=$1 AND payment_id=$2",
+            organization_id,
+            payment_id,
+        ) == 1
+        assert await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+            WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_REVERSED'
+            """,
+            organization_id,
+        ) == 1
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not lock_released:
+            try:
+                await lock_transaction.rollback()
+            except Exception:
+                pass
+        await engine.dispose()
+        try:
+            await blocker.execute("SET session_replication_role = replica")
+            await blocker.execute(
+                "DELETE FROM audit_logs WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payment_reversals WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payments WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM suppliers WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM users WHERE id=ANY($1::text[])",
+                [creator_id, manager_id],
+            )
+            await blocker.execute(
+                "DELETE FROM organizations WHERE id=$1",
+                organization_id,
             )
         finally:
             await blocker.execute("SET session_replication_role = origin")

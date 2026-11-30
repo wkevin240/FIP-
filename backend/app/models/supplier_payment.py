@@ -108,6 +108,11 @@ class SupplierPaymentReversal(Base):
     __tablename__ = "supplier_payment_reversals"
     __table_args__ = (
         UniqueConstraint("organization_id", "payment_id", name="uq_supplier_payment_reversal_payment"),
+        UniqueConstraint("organization_id", "idempotency_key", name="uq_supplier_payment_reversal_org_idempotency"),
+        CheckConstraint(
+            "idempotency_key IS NULL OR btrim(idempotency_key) <> ''",
+            name="ck_supplier_payment_reversal_idempotency_not_blank",
+        ).ddl_if(dialect="postgresql"),
         ForeignKeyConstraint(
             ["organization_id", "payment_id"],
             ["supplier_payments.organization_id", "supplier_payments.id"],
@@ -119,6 +124,7 @@ class SupplierPaymentReversal(Base):
 
     organization_id = Column(String, ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False, index=True)
     payment_id = Column(String, nullable=False, index=True)
+    idempotency_key = Column(String(128), nullable=True)
     reason = Column(String(500), nullable=False)
     reversed_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     reversed_at = Column(DateTime(timezone=True), nullable=False)
