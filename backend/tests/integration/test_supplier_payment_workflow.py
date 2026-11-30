@@ -454,6 +454,10 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
         )
     ).all()
     service = SupplierPaymentService(db_session)
+    legacy_detail = await service.get(organization.id, payments[0].id)
+    assert legacy_detail["supplier_code"] == supplier.code
+    assert legacy_detail["supplier_name"] == supplier.legal_name
+    assert legacy_detail["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
     first_page = await service.list_payments(organization.id, limit=2)
 
     assert [item["id"] for item in first_page["items"]] == [
