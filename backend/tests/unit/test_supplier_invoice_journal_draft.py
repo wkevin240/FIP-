@@ -272,8 +272,13 @@ async def test_journal_draft_rejects_payable_account_reused_as_a_debit_allocatio
     invoice = _invoice()
     coding = _coding()
     coding.lines[0].account_id = coding.payable_account_id
+    period = SimpleNamespace(
+        status=FiscalPeriodStatus.OPEN,
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 11, 30),
+    )
     session = FakeSession(
-        scalar_values=[None, invoice, coding, SimpleNamespace(functional_currency_code="XAF")],
+        scalar_values=[None, invoice, coding, SimpleNamespace(functional_currency_code="XAF"), period],
     )
     service = SupplierInvoiceJournalDraftService(session)
 
