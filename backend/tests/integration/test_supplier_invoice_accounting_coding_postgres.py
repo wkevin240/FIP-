@@ -616,9 +616,9 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
                 await decision_task
             except BaseException:
                 pass
-        if decision_transaction.is_active:
+        if decision_transaction.is_active():
             await decision_transaction.rollback()
-        if lock_transaction.is_active:
+        if lock_transaction.is_active():
             await lock_transaction.rollback()
         await locker.close()
         await decider.close()
