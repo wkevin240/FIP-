@@ -93,17 +93,6 @@ class SupplierPaymentBankMatchingService:
                 blockers=blockers,
             )
 
-        latest_event_type = (
-            select(BankTransaction.id)
-            .where(
-                BankTransaction.organization_id == organization_id,
-                BankTransaction.id == BankTransaction.id,
-            )
-            .limit(1)
-            .scalar_subquery()
-        )
-        del latest_event_type  # The AP preview does not reuse customer-receipt event state.
-
         candidate_total = func.count().over().label("candidate_total")
         statement = (
             select(
