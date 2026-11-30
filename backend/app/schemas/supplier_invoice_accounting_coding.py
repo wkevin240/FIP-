@@ -48,6 +48,8 @@ class SupplierInvoiceAccountingCodingCreate(BaseModel):
             raise ValueError("Each subtotal debit account may appear only once")
         if self.payable_account_id in account_ids:
             raise ValueError("Payable account cannot also be a subtotal debit account")
+        if self.tax_component_account_id == self.payable_account_id:
+            raise ValueError("Tax-component account cannot be the supplier payable account")
         return self
 
 
