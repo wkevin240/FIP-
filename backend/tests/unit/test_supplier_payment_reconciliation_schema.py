@@ -74,4 +74,9 @@ def test_supplier_payment_reconciliation_response_cannot_claim_automatic_match()
     assert response.requires_human_confirmation is True
 
     with pytest.raises(ValidationError):
-        response.model_copy(update={"automatic_match_created": True})
+        SupplierPaymentReconciliationResponse.model_validate(
+            {
+                **response.model_dump(),
+                "automatic_match_created": True,
+            }
+        )
