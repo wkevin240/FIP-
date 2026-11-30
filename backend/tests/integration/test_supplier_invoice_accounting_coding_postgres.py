@@ -419,7 +419,7 @@ async def test_supplier_invoice_coding_rejects_cross_tenant_debit_account() -> N
                 foreign_account_id,
                 foreign_organization_id,
             )
-            with pytest.raises(asyncpg.PostgresError, match="active tenant asset or expense"):
+            with pytest.raises(asyncpg.PostgresError, match="active and belong to this organization"):
                 async with conn.transaction():
                     await conn.execute(
                         """
