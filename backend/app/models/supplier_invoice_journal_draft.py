@@ -23,16 +23,6 @@ class SupplierInvoiceJournalDraft(Base):
         ),
         UniqueConstraint(
             "organization_id",
-            "invoice_id",
-            name="uq_supplier_invoice_journal_drafts_org_invoice",
-        ),
-        UniqueConstraint(
-            "organization_id",
-            "coding_id",
-            name="uq_supplier_invoice_journal_drafts_org_coding",
-        ),
-        UniqueConstraint(
-            "organization_id",
             "journal_entry_id",
             name="uq_supplier_invoice_journal_drafts_org_journal",
         ),
