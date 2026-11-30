@@ -3221,3 +3221,159 @@ async def test_supplier_payment_ledger_link_rejects_draft_wrong_direction_and_am
                 SupplierPaymentBankReconciliationLedgerLink.organization_id == fixture["organization_id"]
             )
         ) == 0
+
+@pytest.mark.asyncio
+async def test_supplier_payment_reconciliation_status_tracks_latest_event_and_ledger_link():
+    from app.repositories.audit.audit_log_repository import AuditLogRepository
+    from app.schemas.accounting.journal_entry import JournalEntryReverse
+    from app.services.accounting.journal_entry_service import JournalEntryService
+    from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
+    from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
+    from app.services.supplier_payment_reconciliation_status_service import (
+        SupplierPaymentReconciliationStatusService,
+    )
+
+    async with _supplier_bank_preview_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        fixture = await _create_supplier_ledger_link_fixture(session, suffix)
+        status_service = SupplierPaymentReconciliationStatusService(session)
+        reconciliation_service = SupplierPaymentReconciliationService(session)
+
+        unmatched = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        assert unmatched["status"] == "UNMATCHED"
+        assert unmatched["latest_event"] is None
+        assert unmatched["bank_transaction"] is None
+        assert unmatched["latest_ledger_link"] is None
+
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as tenant_error:
+            await status_service.get_status(
+                f"other-tenant-{suffix}", fixture["payment_id"]
+            )
+        assert tenant_error.value.status_code == 404
+
+        first_proposal = await reconciliation_service.propose(
+            fixture["organization_id"],
+            fixture["actor_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            f"status-first-proposal-{suffix}",
+        )
+        pending = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        assert pending["status"] == "PROPOSAL_PENDING"
+        assert pending["latest_event"]["id"] == first_proposal["id"]
+        assert pending["bank_transaction"]["id"] == fixture["bank_transaction_id"]
+
+        await reconciliation_service.reject(
+            fixture["organization_id"],
+            fixture["manager_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            first_proposal["id"],
+            f"status-reject-proposal-{suffix}",
+            "The first evidence review was rejected",
+        )
+        rejected = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        assert rejected["status"] == "REJECTED"
+
+        second_proposal = await reconciliation_service.propose(
+            fixture["organization_id"],
+            fixture["actor_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            f"status-second-proposal-{suffix}",
+        )
+        confirmation = await reconciliation_service.confirm(
+            fixture["organization_id"],
+            fixture["manager_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            second_proposal["id"],
+            f"status-confirm-proposal-{suffix}",
+        )
+        confirmed = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        assert confirmed["status"] == "CONFIRMED_NOT_LINKED"
+        assert confirmed["latest_event"]["id"] == confirmation["id"]
+        assert confirmed["latest_ledger_link"] is None
+
+        journal_entry_id = await _create_supplier_ledger_link_journal_entry(
+            session, fixture, f"{suffix}-status", bank_credit=True
+        )
+        link = await SupplierPaymentLedgerLinkService(session).link_posted_entry(
+            fixture["organization_id"],
+            fixture["actor_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            confirmation["id"],
+            journal_entry_id,
+            f"status-ledger-link-{suffix}",
+        )
+        linked = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        assert linked["status"] == "LINKED_TO_POSTED_ENTRY"
+        assert linked["latest_ledger_link"]["id"] == link["id"]
+        assert linked["latest_ledger_link"]["journal_entry_status"] == "POSTED"
+
+        audit_valid_before, audit_count_before = await AuditLogRepository(
+            session
+        ).inspect_organization_chain(fixture["organization_id"])
+        assert audit_valid_before is True
+        repeated_read = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        audit_valid_after, audit_count_after = await AuditLogRepository(
+            session
+        ).inspect_organization_chain(fixture["organization_id"])
+        assert repeated_read["status"] == "LINKED_TO_POSTED_ENTRY"
+        assert audit_valid_after is True
+        assert audit_count_after == audit_count_before
+
+        await JournalEntryService(session).reverse(
+            fixture["organization_id"],
+            journal_entry_id,
+            fixture["reviewer_id"],
+            JournalEntryReverse(
+                idempotency_key=f"status-reverse-journal-{suffix}"
+            ),
+        )
+        linked_reversed = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        assert linked_reversed["status"] == "LINKED_ENTRY_REVERSED"
+        assert linked_reversed["latest_ledger_link"]["journal_entry_status"] == "REVERSED"
+
+        await reconciliation_service.reverse(
+            fixture["organization_id"],
+            fixture["reviewer_id"],
+            fixture["payment_id"],
+            fixture["bank_transaction_id"],
+            confirmation["id"],
+            f"status-reverse-reconciliation-{suffix}",
+            "The linked journal entry was reversed",
+        )
+        reversed_status = await status_service.get_status(
+            fixture["organization_id"], fixture["payment_id"]
+        )
+        assert reversed_status["status"] == "REVERSED"
+        assert reversed_status["latest_event"]["event_type"] == "REVERSED"
+        assert reversed_status["latest_ledger_link"]["journal_entry_status"] == "REVERSED"
+        assert reversed_status["payment_reversed"] is False
+
+        audit_valid, audit_count = await AuditLogRepository(
+            session
+        ).inspect_organization_chain(fixture["organization_id"])
+        assert audit_valid is True
+        assert audit_count >= 8
