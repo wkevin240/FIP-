@@ -83,7 +83,6 @@ class SupplierPaymentBankMatchingService:
             "candidate_count": 0,
             "candidates_truncated": False,
             "candidates": [],
-            "blockers": [],
             "matching_policy": self.MATCHING_POLICY,
         }
 
