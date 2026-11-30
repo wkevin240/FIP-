@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import os
+from contextlib import asynccontextmanager
 from datetime import date
 from decimal import Decimal
 from uuid import uuid4
@@ -7,7 +9,8 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.schemas.supplier_payment import SupplierPaymentCreate, SupplierPaymentReverse, SupplierPaymentWorklistStatus
 from app.models.supplier_payment import SupplierPaymentMethod
@@ -1012,3 +1015,509 @@ async def test_concurrent_same_key_supplier_payment_reversal_returns_one_persist
         finally:
             await blocker.execute("SET session_replication_role = origin")
             await blocker.close()
+
+
+@asynccontextmanager
+async def _supplier_bank_preview_session():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        yield None
+        return
+
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.getenv("POSTGRES_USER", "fip_user"),
+            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            host=server,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.getenv("POSTGRES_DB", "fip_db"),
+        ),
+        pool_pre_ping=True,
+    )
+    try:
+        async with engine.connect() as connection:
+            outer_transaction = await connection.begin()
+            try:
+                async with AsyncSession(
+                    bind=connection,
+                    expire_on_commit=False,
+                    autoflush=False,
+                    join_transaction_mode="create_savepoint",
+                ) as session:
+                    try:
+                        yield session
+                    finally:
+                        await session.rollback()
+            finally:
+                if outer_transaction.is_active:
+                    await outer_transaction.rollback()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_scoped():
+    from app.services.supplier_payment_bank_matching_service import (
+        SupplierPaymentBankMatchingService,
+    )
+
+    async with _supplier_bank_preview_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        organization_id = f"ap-bank-preview-org-{suffix}"
+        foreign_organization_id = f"ap-bank-preview-foreign-org-{suffix}"
+        actor_id = f"ap-bank-preview-actor-{suffix}"
+        manager_id = f"ap-bank-preview-manager-{suffix}"
+        foreign_actor_id = f"ap-bank-preview-foreign-actor-{suffix}"
+        supplier_id = f"ap-bank-preview-supplier-{suffix}"
+        foreign_supplier_id = f"ap-bank-preview-foreign-supplier-{suffix}"
+
+        bank_accounts = {
+            "xaf": f"ap-bank-preview-xaf-{suffix}",
+            "eur": f"ap-bank-preview-eur-{suffix}",
+            "xaf_second": f"ap-bank-preview-xaf-second-{suffix}",
+            "foreign_xaf": f"ap-bank-preview-foreign-xaf-{suffix}",
+        }
+        ledger_accounts = {
+            "xaf": f"ap-bank-preview-ledger-xaf-{suffix}",
+            "eur": f"ap-bank-preview-ledger-eur-{suffix}",
+            "xaf_second": f"ap-bank-preview-ledger-xaf-second-{suffix}",
+            "foreign_xaf": f"ap-bank-preview-ledger-foreign-xaf-{suffix}",
+        }
+
+        await session.execute(
+            text(
+                "INSERT INTO organizations (id, name, is_active) "
+                "VALUES (:id, :name, TRUE), (:foreign_id, :foreign_name, TRUE)"
+            ),
+            {
+                "id": organization_id,
+                "name": organization_id,
+                "foreign_id": foreign_organization_id,
+                "foreign_name": foreign_organization_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO users (
+                    id, email, full_name, hashed_password, is_active, is_superuser
+                ) VALUES
+                    (:actor_id, :actor_email, 'AP bank preview actor', 'integration-only', TRUE, FALSE),
+                    (:manager_id, :manager_email, 'AP bank preview manager', 'integration-only', TRUE, FALSE),
+                    (:foreign_actor_id, :foreign_email, 'Foreign AP bank preview actor', 'integration-only', TRUE, FALSE)
+                """
+            ),
+            {
+                "actor_id": actor_id,
+                "actor_email": f"{actor_id}@example.invalid",
+                "manager_id": manager_id,
+                "manager_email": f"{manager_id}@example.invalid",
+                "foreign_actor_id": foreign_actor_id,
+                "foreign_email": f"{foreign_actor_id}@example.invalid",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO organization_memberships (
+                    id, user_id, organization_id, role, is_active
+                ) VALUES
+                    (:actor_membership, :actor_id, :organization_id, 'ACCOUNTANT', TRUE),
+                    (:manager_membership, :manager_id, :organization_id, 'MANAGER', TRUE),
+                    (:foreign_membership, :foreign_actor_id, :foreign_organization_id, 'ACCOUNTANT', TRUE)
+                """
+            ),
+            {
+                "actor_membership": f"ap-bank-preview-membership-actor-{suffix}",
+                "actor_id": actor_id,
+                "organization_id": organization_id,
+                "manager_membership": f"ap-bank-preview-membership-manager-{suffix}",
+                "manager_id": manager_id,
+                "foreign_membership": f"ap-bank-preview-membership-foreign-{suffix}",
+                "foreign_actor_id": foreign_actor_id,
+                "foreign_organization_id": foreign_organization_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO suppliers (
+                    id, organization_id, code, legal_name, is_active, created_by, updated_by
+                ) VALUES
+                    (:supplier_id, :organization_id, :supplier_code, 'AP preview supplier', TRUE, :actor_id, :actor_id),
+                    (:foreign_supplier_id, :foreign_organization_id, :foreign_supplier_code,
+                     'Foreign AP preview supplier', TRUE, :foreign_actor_id, :foreign_actor_id)
+                """
+            ),
+            {
+                "supplier_id": supplier_id,
+                "organization_id": organization_id,
+                "supplier_code": f"S{suffix[:12].upper()}",
+                "actor_id": actor_id,
+                "foreign_supplier_id": foreign_supplier_id,
+                "foreign_organization_id": foreign_organization_id,
+                "foreign_supplier_code": f"F{suffix[:12].upper()}",
+                "foreign_actor_id": foreign_actor_id,
+            },
+        )
+
+        for key, currency, owner_id in (
+            ("xaf", "XAF", organization_id),
+            ("eur", "EUR", organization_id),
+            ("xaf_second", "XAF", organization_id),
+            ("foreign_xaf", "XAF", foreign_organization_id),
+        ):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO accounts (
+                        id, organization_id, code, name, is_active, account_type, level, path
+                    ) VALUES (
+                        :id, :organization_id, :code, 'Bank preview ledger account',
+                        TRUE, 'ASSET', 1, '/BANK/AP-PREVIEW/'
+                    )
+                    """
+                ),
+                {
+                    "id": ledger_accounts[key],
+                    "organization_id": owner_id,
+                    "code": f"B{suffix[:8].upper()}{key.upper()}",
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO treasury_bank_accounts (
+                        id, organization_id, ledger_account_id, bank_name,
+                        account_name, currency_code, is_active, created_by
+                    ) VALUES (
+                        :id, :organization_id, :ledger_account_id, 'Integration bank',
+                        :account_name, :currency_code, TRUE, :actor_id
+                    )
+                    """
+                ),
+                {
+                    "id": bank_accounts[key],
+                    "organization_id": owner_id,
+                    "ledger_account_id": ledger_accounts[key],
+                    "account_name": f"AP preview {key}",
+                    "currency_code": currency,
+                    "actor_id": foreign_actor_id if key == "foreign_xaf" else actor_id,
+                },
+            )
+
+        payment_ids = {
+            "exact": f"ap-bank-preview-payment-exact-{suffix}",
+            "conflict": f"ap-bank-preview-payment-conflict-{suffix}",
+            "cash": f"ap-bank-preview-payment-cash-{suffix}",
+            "reversed": f"ap-bank-preview-payment-reversed-{suffix}",
+            "evidence": f"ap-bank-preview-payment-evidence-{suffix}",
+            "none": f"ap-bank-preview-payment-none-{suffix}",
+        }
+        payment_specs = (
+            ("exact", "SUP-TRF-EXACT", date(2026, 11, 20), "125.50", "BANK_TRANSFER"),
+            ("conflict", "SUP-TRF-CONFLICT", date(2026, 11, 21), "50.00", "BANK_TRANSFER"),
+            ("cash", "SUP-CASH", date(2026, 11, 20), "20.00", "CASH"),
+            ("reversed", "SUP-TRF-REVERSED", date(2026, 11, 20), "30.00", "BANK_TRANSFER"),
+            ("evidence", "SUP-TRF-EVIDENCE", date(2026, 11, 22), "15.00", "BANK_TRANSFER"),
+            ("none", "SUP-TRF-NONE", date(2026, 11, 23), "10.00", "BANK_TRANSFER"),
+        )
+        for key, reference, payment_date, amount, method in payment_specs:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO supplier_payments (
+                        id, organization_id, supplier_id, payment_reference,
+                        payment_date, currency_code, amount, payment_method,
+                        idempotency_key, created_by
+                    ) VALUES (
+                        :id, :organization_id, :supplier_id, :reference,
+                        :payment_date, 'XAF', :amount, :method, :idempotency_key, :actor_id
+                    )
+                    """
+                ),
+                {
+                    "id": payment_ids[key],
+                    "organization_id": organization_id,
+                    "supplier_id": supplier_id,
+                    "reference": reference,
+                    "payment_date": payment_date,
+                    "amount": amount,
+                    "method": method,
+                    "idempotency_key": f"ap-bank-preview-key-{key}-{suffix}",
+                    "actor_id": actor_id,
+                },
+            )
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO supplier_payment_reversals (
+                    id, organization_id, payment_id, idempotency_key,
+                    reason, reversed_by, reversed_at
+                ) VALUES (
+                    :id, :organization_id, :payment_id, :idempotency_key,
+                    'Reversed before bank reconciliation preview', :manager_id, now()
+                )
+                """
+            ),
+            {
+                "id": f"ap-bank-preview-reversal-{suffix}",
+                "organization_id": organization_id,
+                "payment_id": payment_ids["reversed"],
+                "idempotency_key": f"ap-bank-preview-reversal-key-{suffix}",
+                "manager_id": manager_id,
+            },
+        )
+
+        async def add_bank_movement(
+            *,
+            bank_account_id: str,
+            owner_id: str,
+            importer_id: str,
+            key: str,
+            amount: str,
+            transaction_date: date,
+            reference: str,
+            source_available: bool = True,
+        ) -> str:
+            import_id = f"ap-bank-preview-import-{key}-{suffix}"
+            transaction_id = f"ap-bank-preview-transaction-{key}-{suffix}"
+            external_id = f"EXT-{key}-{suffix[:10]}"
+            source_content = b"original statement bytes" if source_available else None
+            content_hash = hashlib.sha256(
+                source_content if source_content is not None else b"original statement omitted"
+            ).hexdigest()
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bank_statement_imports (
+                        id, organization_id, treasury_bank_account_id, imported_by_user_id,
+                        idempotency_key, content_hash, source_filename, source_content,
+                        source_size_bytes, format_version, row_count, imported_count,
+                        duplicate_count, status
+                    ) VALUES (
+                        :id, :organization_id, :bank_account_id, :importer_id,
+                        :idempotency_key, :content_hash, 'statement.csv', :source_content,
+                        :source_size_bytes, 'CSV_V1', 1, 1, 0, 'COMPLETED'
+                    )
+                    """
+                ),
+                {
+                    "id": import_id,
+                    "organization_id": owner_id,
+                    "bank_account_id": bank_account_id,
+                    "importer_id": importer_id,
+                    "idempotency_key": f"ap-bank-preview-import-key-{key}-{suffix}",
+                    "content_hash": content_hash,
+                    "source_content": source_content,
+                    "source_size_bytes": len(source_content) if source_content is not None else None,
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bank_transactions (
+                        id, organization_id, treasury_bank_account_id, source_import_id,
+                        transaction_date, value_date, amount, description, reference,
+                        external_id, row_hash
+                    ) VALUES (
+                        :id, :organization_id, :bank_account_id, :import_id,
+                        :transaction_date, NULL, :amount, 'AP bank preview movement',
+                        :reference, :external_id, :row_hash
+                    )
+                    """
+                ),
+                {
+                    "id": transaction_id,
+                    "organization_id": owner_id,
+                    "bank_account_id": bank_account_id,
+                    "import_id": import_id,
+                    "transaction_date": transaction_date,
+                    "amount": amount,
+                    "reference": reference,
+                    "external_id": external_id,
+                    "row_hash": hashlib.sha256(external_id.encode("utf-8")).hexdigest(),
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bank_statement_import_lines (
+                        id, organization_id, statement_import_id, line_number,
+                        external_id, bank_transaction_id, row_hash, status
+                    ) VALUES (
+                        :id, :organization_id, :import_id, 2,
+                        :external_id, :transaction_id, :row_hash, 'IMPORTED'
+                    )
+                    """
+                ),
+                {
+                    "id": f"ap-bank-preview-line-{key}-{suffix}",
+                    "organization_id": owner_id,
+                    "import_id": import_id,
+                    "external_id": external_id,
+                    "transaction_id": transaction_id,
+                    "row_hash": hashlib.sha256(external_id.encode("utf-8")).hexdigest(),
+                },
+            )
+            return transaction_id
+
+        exact_transaction_id = await add_bank_movement(
+            bank_account_id=bank_accounts["xaf"],
+            owner_id=organization_id,
+            importer_id=actor_id,
+            key="exact-debit",
+            amount="-125.50",
+            transaction_date=date(2026, 11, 20),
+            reference="SUP-TRF-EXACT",
+        )
+        credit_transaction_id = await add_bank_movement(
+            bank_account_id=bank_accounts["xaf"],
+            owner_id=organization_id,
+            importer_id=actor_id,
+            key="same-reference-credit",
+            amount="125.50",
+            transaction_date=date(2026, 11, 20),
+            reference="SUP-TRF-EXACT",
+        )
+        foreign_currency_transaction_id = await add_bank_movement(
+            bank_account_id=bank_accounts["eur"],
+            owner_id=organization_id,
+            importer_id=actor_id,
+            key="wrong-currency-debit",
+            amount="-125.50",
+            transaction_date=date(2026, 11, 20),
+            reference="SUP-TRF-EXACT",
+        )
+        foreign_tenant_transaction_id = await add_bank_movement(
+            bank_account_id=bank_accounts["foreign_xaf"],
+            owner_id=foreign_organization_id,
+            importer_id=foreign_actor_id,
+            key="foreign-tenant-debit",
+            amount="-125.50",
+            transaction_date=date(2026, 11, 20),
+            reference="SUP-TRF-EXACT",
+        )
+        conflict_transaction_id = await add_bank_movement(
+            bank_account_id=bank_accounts["xaf"],
+            owner_id=organization_id,
+            importer_id=actor_id,
+            key="reference-conflict-debit",
+            amount="-45.00",
+            transaction_date=date(2026, 11, 20),
+            reference="SUP-TRF-CONFLICT",
+        )
+        await add_bank_movement(
+            bank_account_id=bank_accounts["xaf"],
+            owner_id=organization_id,
+            importer_id=actor_id,
+            key="missing-source-evidence-debit",
+            amount="-15.00",
+            transaction_date=date(2026, 11, 22),
+            reference="SUP-TRF-EVIDENCE",
+            source_available=False,
+        )
+
+        audit_before = await session.scalar(
+            text("SELECT count(*) FROM audit_logs WHERE organization_id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+        service = SupplierPaymentBankMatchingService(session)
+
+        exact_preview = await service.preview(organization_id, payment_ids["exact"])
+        assert exact_preview.status == "CANDIDATE_FOUND"
+        assert exact_preview.candidate_count == 1
+        assert [candidate.bank_transaction_id for candidate in exact_preview.candidates] == [
+            exact_transaction_id
+        ]
+        exact_candidate = exact_preview.candidates[0]
+        assert exact_candidate.bank_amount == Decimal("-125.50")
+        assert exact_candidate.amount_difference == Decimal("0.00")
+        assert exact_candidate.reference_match is True
+        assert exact_candidate.amount_match is True
+        assert exact_candidate.date_match is True
+        assert exact_candidate.currency_match is True
+        assert exact_candidate.source_available is True
+        assert exact_candidate.match_basis == "REFERENCE_AMOUNT_DATE"
+        assert exact_preview.automatic_match_created is False
+        assert credit_transaction_id not in {
+            candidate.bank_transaction_id for candidate in exact_preview.candidates
+        }
+        assert foreign_currency_transaction_id not in {
+            candidate.bank_transaction_id for candidate in exact_preview.candidates
+        }
+        assert foreign_tenant_transaction_id not in {
+            candidate.bank_transaction_id for candidate in exact_preview.candidates
+        }
+
+        second_exact_transaction_id = await add_bank_movement(
+            bank_account_id=bank_accounts["xaf_second"],
+            owner_id=organization_id,
+            importer_id=actor_id,
+            key="second-exact-debit",
+            amount="-125.50",
+            transaction_date=date(2026, 11, 20),
+            reference="UNRELATED-BANK-REFERENCE",
+        )
+        # Deferred import-line count triggers are checked only after every
+        # movement and its immutable source line have been inserted.
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        ambiguous_preview = await service.preview(
+            organization_id, payment_ids["exact"], limit=20
+        )
+        assert ambiguous_preview.status == "AMBIGUOUS"
+        assert ambiguous_preview.candidate_count == 2
+        assert ambiguous_preview.candidates_truncated is False
+        assert {
+            candidate.bank_transaction_id for candidate in ambiguous_preview.candidates
+        } == {exact_transaction_id, second_exact_transaction_id}
+        assert "MULTIPLE_BANK_DEBIT_CANDIDATES" in ambiguous_preview.blockers
+
+        truncated_preview = await service.preview(
+            organization_id, payment_ids["exact"], limit=1
+        )
+        assert truncated_preview.status == "AMBIGUOUS"
+        assert truncated_preview.candidate_count == 2
+        assert truncated_preview.candidates_truncated is True
+        assert len(truncated_preview.candidates) == 1
+        assert "BANK_DEBIT_CANDIDATES_TRUNCATED" in truncated_preview.blockers
+
+        conflict_preview = await service.preview(organization_id, payment_ids["conflict"])
+        assert conflict_preview.status == "REFERENCE_CONFLICT"
+        assert conflict_preview.candidate_count == 1
+        assert conflict_preview.candidates[0].bank_transaction_id == conflict_transaction_id
+        assert conflict_preview.candidates[0].amount_difference == Decimal("-5.00")
+        assert conflict_preview.candidates[0].date_difference_days == -1
+        assert "BANK_DEBIT_AMOUNT_MISMATCH" in conflict_preview.blockers
+        assert "BANK_DEBIT_DATE_MISMATCH" in conflict_preview.blockers
+
+        no_candidate_preview = await service.preview(
+            organization_id, payment_ids["none"]
+        )
+        assert no_candidate_preview.status == "NO_CANDIDATE"
+        assert no_candidate_preview.candidate_count == 0
+        assert "NO_ELIGIBLE_BANK_DEBIT_CANDIDATE" in no_candidate_preview.blockers
+
+        evidence_preview = await service.preview(organization_id, payment_ids["evidence"])
+        assert evidence_preview.status == "EVIDENCE_INCOMPLETE"
+        assert evidence_preview.candidates[0].source_available is False
+        assert "ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE" in evidence_preview.blockers
+
+        cash_preview = await service.preview(organization_id, payment_ids["cash"])
+        assert cash_preview.status == "NOT_APPLICABLE"
+        assert "PAYMENT_METHOD_NOT_BANK_TRANSFER" in cash_preview.blockers
+        reversed_preview = await service.preview(organization_id, payment_ids["reversed"])
+        assert reversed_preview.status == "NOT_APPLICABLE"
+        assert reversed_preview.payment_reversed is True
+        assert "PAYMENT_ALREADY_REVERSED" in reversed_preview.blockers
+
+        audit_after = await session.scalar(
+            text("SELECT count(*) FROM audit_logs WHERE organization_id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+        assert audit_after == audit_before

@@ -63,6 +63,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Supplier invoice intake, approval segregation and UTC approval provenance
 - [x] Approved supplier invoice exposure aging (not a settled balance)
 - [x] Supplier payment capture, invoice allocation, idempotent reversal and supplier-identity snapshot
+- [x] Read-only supplier payment -> bank-debit candidate preview (not a confirmed reconciliation)
 - [x] Bank statement import with retained source evidence and balance-continuity validation
 - [x] Customer receipt matching with maker-checker reconciliation events
 - [x] Confirmed customer receipt reconciliation linked to an existing POSTED journal entry
@@ -139,6 +140,6 @@ CI, migrations, authorization, audit, recovery and deployment checks must be ver
 
 The integration branch contains both the supplier invoice/payment lifecycle and the customer receipt/Treasury lifecycle. Revision 20261130_0039 joins the two Alembic heads so the combined schema has one upgrade path. CI must prove the full migration, AP and Treasury PostgreSQL contracts, and Alembic metadata parity before this integration is considered mergeable.
 
-This convergence does not yet reconcile SupplierPayment with BankTransaction. A recorded AP payment is not proof of transfer execution or bank settlement. Treasury's current maker-checker and posted-ledger link apply to customer receipt reconciliations only. The next vertical slice is an append-only supplier-payment-to-bank-debit reconciliation with tenant, currency, amount, source-evidence, idempotency and maker-checker controls. It must link only to existing, verified financial records and must not create a journal entry automatically.
+The integration now exposes a read-only SupplierPayment-to-bank-debit candidate preview. It searches only tenant-scoped negative movements in matching account currency and reports exact amount/date or exact-reference candidates, conflicts and ambiguity. It persists no match, reserves no movement and does not prove transfer execution or settlement. The next vertical slice remains an append-only supplier-payment-to-bank-debit reconciliation with tenant, currency, amount, source-evidence, idempotency and maker-checker controls. It must link only to existing, verified financial records and must not create a journal entry automatically.
 
 No OHADA or tax rule is inferred by this integration. Regulatory rules remain blocked until authoritative sources and effective dates are verified.

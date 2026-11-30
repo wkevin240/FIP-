@@ -55,8 +55,9 @@ bank has settled the payment and it does not create a journal entry.
 - `POST /api/v1/supplier-payments/{payment_id}/allocations` allocates part of
   the payment to an approved supplier invoice. An `Idempotency-Key` header
   is mandatory.
-- `GET /api/v1/supplier-payments/{payment_id}/reconciliation` returns the
-  allocated, unapplied and reversed state.
+- `GET /api/v1/supplier-payments/{payment_id}/reconciliation` returns a
+  read-only preview of candidate bank debits. It accepts an optional `limit`
+  from 1 to 100 (default 20).
 - `POST /api/v1/supplier-payments/{payment_id}/reverse` appends a reversal and
   requires an `Idempotency-Key` header (1–128 characters). The original payment
   creator cannot reverse their own payment.
@@ -151,6 +152,27 @@ allocation aggregates and reversal state. It does not create audit events,
 change allocations, or imply that a bank transfer settled. It is an operational
 register for the payment records already captured, not a bank reconciliation
 result.
+
+### Supplier payment bank-debit preview
+
+The reconciliation read endpoint is a candidate preview, not a persisted
+reconciliation. It considers only negative bank movements in the same tenant
+and in bank accounts whose currency equals the payment currency. A movement is
+returned when its absolute amount and operation date exactly match the payment,
+or when its bank reference / external ID exactly matches the payment reference.
+No date tolerance, amount tolerance, exchange rate, fuzzy reference matching or
+cross-currency conversion is applied.
+
+The preview reports `CANDIDATE_FOUND`, `AMBIGUOUS`,
+`REFERENCE_CONFLICT`, `EVIDENCE_INCOMPLETE`, `NO_CANDIDATE` or
+`NOT_APPLICABLE`. A cash, cheque, mobile-money or other non-bank-transfer
+payment is `NOT_APPLICABLE`; a reversed payment is also `NOT_APPLICABLE`.
+Missing original statement bytes are surfaced as an evidence blocker. The
+endpoint is read-only: it appends no reconciliation event or audit event,
+creates no allocation, initiates no transfer and does not claim bank settlement
+or general-ledger posting. Every candidate requires human review. The preview
+does not yet reserve a bank movement; duplicate prevention belongs to the
+separate append-only AP reconciliation workflow, which remains unimplemented.
 
 The keyset worklist contract is also exercised against PostgreSQL, not only
 the SQLite-backed service workflow: the integration test inserts temporary
