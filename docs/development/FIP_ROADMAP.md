@@ -71,6 +71,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Confirmed customer receipt reconciliation linked to an existing POSTED journal entry
 - [x] Supplier payment -> Treasury bank-debit reconciliation (append-only proposal / confirm / reject / reverse with exact source evidence and maker-checker; general-ledger linking remains separate)
 - [x] Organization functional-currency configuration foundation (one-time, pre-first-journal; existing history is not backfilled; implemented and tested on the integration feature branch)
+- [x] Supplier invoice manual accounting-coding proposal with explicit tenant accounts and maker-checker (branch-only; no journal is created or posted)
 - [ ] Supplier invoice -> accounting entry boundary
 - [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
 - [ ] Period-end control checklist
@@ -176,3 +177,27 @@ and no real supplier payment has been reconciled by these tests.
 The accounting integration branch now contains a tested organization-level functional-currency setting (FIP CI run #1440). It is nullable for all existing organizations and is never backfilled from bank accounts, supplier invoices, or payment currencies. First-time configuration is allowed only before the organization's first journal entry; after configuration it is immutable. The PostgreSQL organization-row lock shared with journal-entry inserts serializes configuration against concurrent journal creation.
 
 This is a prerequisite for a future supplier-invoice-to-journal workflow, not that workflow itself. It is not yet merged into main or deployed. It does not define account mappings, tax treatment, exchange rates, or OHADA classifications. Foreign-currency invoice posting remains unsupported until a separately reviewed exchange-rate and accounting policy exists.
+
+
+### Supplier invoice accounting coding — implementation slice
+
+A tenant-scoped, versioned coding proposal now records the accountant's
+explicit debit allocations for the invoice subtotal, a manually selected
+tax-component account when a tax amount exists, and the supplier-payable
+liability account. It requires an approved invoice and an exact match between
+invoice currency and the configured functional currency. Account selections
+must be active and belong to the same organization; subtotal allocations must
+sum exactly to the stored subtotal.
+
+A separate manager/administrator decision approves or rejects the proposal.
+The invoice creator, invoice approver, coding creator and coding reviewer are
+kept separate. PostgreSQL guards tenant references, account types, deferred
+subtotal equality, active-proposal uniqueness, immutable decisions and
+post-decision line immutability. Creation and decision append AuditLog events
+transactionally.
+
+This is **account coding only**. It does not create a JournalEntry or
+LedgerPosting, does not determine VAT deductibility, and does not infer OHADA
+account mappings. The supplier-invoice-to-journal boundary remains incomplete.
+The implementation is on a stacked development branch and is not merged,
+deployed or verified against real supplier invoices.
