@@ -2879,7 +2879,7 @@ async def _create_supplier_ledger_link_journal_entry(
         {
             "id": counterpart_account_id,
             "org": fixture["organization_id"],
-            "code": f"CP{suffix[:10].upper()}",
+            "code": f"CP{suffix[-10:].upper()}",
         },
     )
 
