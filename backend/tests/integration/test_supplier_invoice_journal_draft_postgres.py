@@ -764,6 +764,7 @@ async def test_void_rejection_restores_draft_posting_eligibility_but_not_self_ap
 
 async def _ap_posting_fixture(session):
     from datetime import date, datetime, timezone
+    from decimal import Decimal
     from uuid import uuid4
 
     from app.core.enums.accounting import FiscalPeriodStatus, FiscalYearStatus
