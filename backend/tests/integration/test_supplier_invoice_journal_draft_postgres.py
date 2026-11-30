@@ -367,6 +367,38 @@ async def test_supplier_invoice_journal_draft_requires_exact_coding_and_locks_so
             assert persisted["journal_status"] == "DRAFT"
             assert persisted["line_count"] == 3
 
+            # The normal DRAFT -> POSTED transition remains possible while all
+            # source accounts are active. Roll the savepoint back so the fixture
+            # remains a DRAFT for the negative account-deactivation check below.
+            class _RollbackPosting(Exception):
+                pass
+
+            try:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE journal_entries
+                           SET status = 'POSTED',
+                               posted_at = now(),
+                               posted_by = $1
+                         WHERE organization_id = $2 AND id = $3
+                        """,
+                        fixture["invoice_approver"],
+                        fixture["organization_id"],
+                        journal_id,
+                    )
+                    assert await conn.fetchval(
+                        "SELECT status::text FROM journal_entries WHERE id = $1",
+                        journal_id,
+                    ) == "POSTED"
+                    raise _RollbackPosting()
+            except _RollbackPosting:
+                pass
+            assert await conn.fetchval(
+                "SELECT status::text FROM journal_entries WHERE id = $1",
+                journal_id,
+            ) == "DRAFT"
+
             with pytest.raises(asyncpg.PostgresError) as link_error:
                 async with conn.transaction():
                     await conn.execute(
