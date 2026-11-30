@@ -45,16 +45,20 @@ A fiscal period can be closed only when:
 
 The existing close operation enforces these technical ledger gates and records the close in AuditLog.
 
-## AP-aware close checklist (v1)
+## AP/Treasury-aware close checklist (v2)
 
-`GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` exposes the existing ledger blockers plus three read-only Accounts Payable review counts:
+`GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` exposes the existing ledger blockers plus three read-only Accounts Payable and two Treasury review counts:
 
 - supplier invoices dated in the period that remain DRAFT;
 - approved supplier invoices with no source-linked POSTED journal;
-- approved supplier invoices whose source-linked POSTED journal is outside the selected period.
+- approved supplier invoices whose source-linked POSTED journal is outside the selected period;
+- imported bank movements without a latest confirmed customer-receipt or supplier-payment match;
+- confirmed bank matches without a linked journal currently in POSTED status.
 
-The response distinguishes `BLOCKER` checks from `REVIEW` checks. AP review items set `review_required`, but do not currently block `close_period`. This is an explicit policy boundary, not an implicit approval: FIP has not yet defined a formally approved cut-off/accrual policy that would make every such invoice exception a hard close blocker.
+The response distinguishes `BLOCKER` checks from `REVIEW` checks. AP and Treasury review items set `review_required`, but do not currently block `close_period`. This is an explicit policy boundary, not an implicit approval: FIP has not yet defined a formally approved cut-off/accrual policy that would make every invoice or bank-reconciliation exception a hard close blocker.
 
-The checklist is calculated on demand, is not a persisted sign-off, and does not mutate financial state. AR completeness, supplier-payment reconciliation, general unmatched bank movements, payroll, tax, fixed assets, inventory, FX revaluation, and independent close approval are not yet included. See `docs/accounting/PERIOD_END_CLOSE_CHECKLIST.md` for the response contract and limitations.
+Treasury review checks count imported bank movements in the period that lack a latest confirmed customer-receipt or supplier-payment match, plus confirmed matches without a link to a journal currently in `POSTED` status. They use append-only event histories and ledger-link provenance; they count movements rather than aggregating amounts across currencies. A link to a DRAFT or REVERSED journal does not satisfy the posted-link check.
+
+The checklist is calculated on demand, is not a persisted sign-off, and does not mutate financial state. Customer invoice issue completeness, receipt-allocation completeness, bank-match posting-period cut-off, payroll, tax, fixed assets, inventory, FX revaluation, and independent close approval are not yet included. See `docs/accounting/PERIOD_END_CLOSE_CHECKLIST.md` for the response contract and limitations.
 
 No OHADA/SYSCOHADA or tax treatment is inferred by the checklist.

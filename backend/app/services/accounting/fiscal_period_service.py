@@ -1,6 +1,7 @@
 from fastapi import HTTPException
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.audit.audit_context import AuditContext
 from app.core.enums.accounting import FiscalPeriodStatus, FiscalYearStatus
@@ -11,6 +12,15 @@ from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_invoice_journal_draft import SupplierInvoiceJournalDraft
+from app.models.supplier_payment_bank_reconciliation_event import (
+    SupplierPaymentBankReconciliationEvent,
+)
+from app.models.supplier_payment_bank_reconciliation_ledger_link import (
+    SupplierPaymentBankReconciliationLedgerLink,
+)
+from app.models.treasury.bank_reconciliation_event import BankReconciliationEvent
+from app.models.treasury.bank_reconciliation_ledger_link import BankReconciliationLedgerLink
+from app.models.treasury.bank_transaction import BankTransaction
 from app.repositories.accounting.fiscal_period_repository import FiscalPeriodRepository
 from app.repositories.accounting.fiscal_year_repository import FiscalYearRepository
 from app.repositories.audit.audit_log_repository import AuditLogRepository
@@ -118,7 +128,7 @@ class FiscalPeriodService:
         }
 
     async def close_checklist(self, organization_id: str, period_id: str) -> dict[str, object]:
-        """Return technical close blockers and AP review exceptions without mutating state."""
+        """Return ledger blockers plus AP and Treasury review exceptions without mutating state."""
         readiness = await self.close_readiness(organization_id, period_id)
         period = await self.get_by_id(organization_id, period_id)
 
@@ -196,6 +206,114 @@ class FiscalPeriodService:
             or 0
         )
 
+        def latest_confirmed_event_exists(event_model):
+            event_alias = aliased(event_model)
+            latest_alias = aliased(event_model)
+            latest_sequence = (
+                select(func.max(latest_alias.event_sequence))
+                .where(
+                    latest_alias.organization_id == organization_id,
+                    latest_alias.bank_transaction_id == BankTransaction.id,
+                )
+                .correlate(BankTransaction)
+                .scalar_subquery()
+            )
+            return (
+                select(event_alias.id)
+                .where(
+                    event_alias.organization_id == organization_id,
+                    event_alias.bank_transaction_id == BankTransaction.id,
+                    event_alias.event_sequence == latest_sequence,
+                    event_alias.event_type == "CONFIRMED",
+                )
+                .correlate(BankTransaction)
+                .exists()
+            )
+
+        def latest_confirmed_event_without_posted_link_exists(event_model, link_model):
+            event_alias = aliased(event_model)
+            latest_alias = aliased(event_model)
+            latest_sequence = (
+                select(func.max(latest_alias.event_sequence))
+                .where(
+                    latest_alias.organization_id == organization_id,
+                    latest_alias.bank_transaction_id == BankTransaction.id,
+                )
+                .correlate(BankTransaction)
+                .scalar_subquery()
+            )
+            posted_link_exists = (
+                select(link_model.id)
+                .join(
+                    JournalEntry,
+                    and_(
+                        JournalEntry.organization_id == link_model.organization_id,
+                        JournalEntry.id == link_model.journal_entry_id,
+                    ),
+                )
+                .where(
+                    link_model.organization_id == organization_id,
+                    link_model.reconciliation_event_id == event_alias.id,
+                    JournalEntry.status == JournalEntryStatus.POSTED,
+                )
+                .correlate(event_alias)
+                .exists()
+            )
+            return (
+                select(event_alias.id)
+                .where(
+                    event_alias.organization_id == organization_id,
+                    event_alias.bank_transaction_id == BankTransaction.id,
+                    event_alias.event_sequence == latest_sequence,
+                    event_alias.event_type == "CONFIRMED",
+                    ~posted_link_exists,
+                )
+                .correlate(BankTransaction)
+                .exists()
+            )
+
+        receipt_match_confirmed = latest_confirmed_event_exists(BankReconciliationEvent)
+        supplier_payment_match_confirmed = latest_confirmed_event_exists(
+            SupplierPaymentBankReconciliationEvent
+        )
+        bank_transaction_period_filters = (
+            BankTransaction.organization_id == organization_id,
+            BankTransaction.transaction_date >= period.start_date,
+            BankTransaction.transaction_date <= period.end_date,
+        )
+        bank_transactions_without_active_confirmed_match = int(
+            await self.session.scalar(
+                select(func.count(BankTransaction.id)).where(
+                    *bank_transaction_period_filters,
+                    ~or_(receipt_match_confirmed, supplier_payment_match_confirmed),
+                )
+            )
+            or 0
+        )
+
+        receipt_match_without_posted_link = latest_confirmed_event_without_posted_link_exists(
+            BankReconciliationEvent,
+            BankReconciliationLedgerLink,
+        )
+        supplier_payment_match_without_posted_link = (
+            latest_confirmed_event_without_posted_link_exists(
+                SupplierPaymentBankReconciliationEvent,
+                SupplierPaymentBankReconciliationLedgerLink,
+            )
+        )
+        confirmed_bank_matches_without_posted_ledger_link = int(
+            await self.session.scalar(
+                select(func.count(BankTransaction.id)).where(
+                    *bank_transaction_period_filters,
+                    or_(
+                        receipt_match_without_posted_link,
+                        supplier_payment_match_without_posted_link,
+                    ),
+                )
+            )
+            or 0
+        )
+
         reconciliation = readiness["reconciliation"]
         reconciliation_exception_count = sum(
             int(reconciliation.get(key, 0) or 0)
@@ -264,6 +382,30 @@ class FiscalPeriodService:
                 "blocks_close": False,
                 "message": "Approved supplier invoices dated in this period are linked only to POSTED journals in another period or outside the period dates.",
                 "details": {},
+            },
+            {
+                "code": "BANK_TRANSACTIONS_WITHOUT_ACTIVE_CONFIRMED_MATCH",
+                "scope": "TREASURY",
+                "severity": "REVIEW",
+                "count": bank_transactions_without_active_confirmed_match,
+                "passed": bank_transactions_without_active_confirmed_match == 0,
+                "blocks_close": False,
+                "message": "Imported bank movements dated in this period have no latest confirmed customer-receipt or supplier-payment reconciliation.",
+                "details": {
+                    "event_semantics": "A movement is treated as matched only when the latest event in either supported reconciliation stream is CONFIRMED."
+                },
+            },
+            {
+                "code": "CONFIRMED_BANK_MATCHES_WITHOUT_POSTED_LEDGER_LINK",
+                "scope": "TREASURY",
+                "severity": "REVIEW",
+                "count": confirmed_bank_matches_without_posted_ledger_link,
+                "passed": confirmed_bank_matches_without_posted_ledger_link == 0,
+                "blocks_close": False,
+                "message": "Confirmed bank reconciliations dated in this period have no linked journal entry currently in POSTED status.",
+                "details": {
+                    "link_semantics": "A missing link or a link whose journal is DRAFT or REVERSED remains a review exception."
+                },
             },
         ]
 
