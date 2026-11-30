@@ -705,17 +705,17 @@ class SupplierPaymentService:
             )
         )
         if existing_by_key is not None:
-            if not self._same_reversal(existing_by_key, payment.id, data):
+            if not self._same_reversal(existing_by_key, payment_id, data):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Idempotency-Key was already used with a different supplier payment reversal",
                 )
-            return await self._payment_response(organization_id, payment.id)
+            return await self._payment_response(organization_id, payment_id)
 
         existing_for_payment = await self.session.scalar(
             select(SupplierPaymentReversal).where(
                 SupplierPaymentReversal.organization_id == organization_id,
-                SupplierPaymentReversal.payment_id == payment.id,
+                SupplierPaymentReversal.payment_id == payment_id,
             )
         )
         if existing_for_payment is not None:
@@ -723,7 +723,7 @@ class SupplierPaymentService:
 
         reversal = SupplierPaymentReversal(
             organization_id=organization_id,
-            payment_id=payment.id,
+            payment_id=payment_id,
             idempotency_key=key,
             reason=data.reason,
             reversed_by=actor_id,
@@ -740,7 +740,7 @@ class SupplierPaymentService:
                     request_id=key,
                 ),
                 entity_type="supplier_payment",
-                entity_id=payment.id,
+                entity_id=payment_id,
                 payload={
                     "payment_reference": payment.payment_reference,
                     "reason": reversal.reason,
@@ -756,8 +756,8 @@ class SupplierPaymentService:
                     SupplierPaymentReversal.idempotency_key == key,
                 )
             )
-            if existing is not None and self._same_reversal(existing, payment.id, data):
-                return await self._payment_response(organization_id, payment.id)
+            if existing is not None and self._same_reversal(existing, payment_id, data):
+                return await self._payment_response(organization_id, payment_id)
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Supplier payment reversal conflicts with existing data",
@@ -765,4 +765,4 @@ class SupplierPaymentService:
         except Exception:
             await self.session.rollback()
             raise
-        return await self._payment_response(organization_id, payment.id)
+        return await self._payment_response(organization_id, payment_id)
