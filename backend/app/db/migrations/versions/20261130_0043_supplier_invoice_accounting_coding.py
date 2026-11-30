@@ -426,6 +426,20 @@ def upgrade() -> None:
                     END IF;
                 END IF;
 
+                IF EXISTS (
+                    SELECT 1
+                      FROM supplier_invoice_accounting_coding_lines l
+                      LEFT JOIN accounts a
+                        ON a.organization_id = l.organization_id
+                       AND a.id = l.account_id
+                     WHERE l.organization_id = NEW.organization_id
+                       AND l.coding_id = NEW.id
+                       AND a.is_active IS NOT TRUE
+                ) THEN
+                    RAISE EXCEPTION 'All debit allocation accounts must remain active at coding decision time'
+                        USING ERRCODE = '23514';
+                END IF;
+
                 RETURN NEW;
             END IF;
 
@@ -493,6 +507,16 @@ def upgrade() -> None:
             ELSE
                 v_organization_id := NEW.organization_id;
                 v_coding_id := NEW.coding_id;
+            END IF;
+
+            IF TG_OP = 'UPDATE' AND (
+                NEW.organization_id IS DISTINCT FROM OLD.organization_id
+                OR NEW.coding_id IS DISTINCT FROM OLD.coding_id
+                OR NEW.line_number IS DISTINCT FROM OLD.line_number
+                OR NEW.account_id IS DISTINCT FROM OLD.account_id
+            ) THEN
+                RAISE EXCEPTION 'Coding line identity and account are immutable after creation'
+                    USING ERRCODE = '55000';
             END IF;
 
             SELECT status INTO v_status
