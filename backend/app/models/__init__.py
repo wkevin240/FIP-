@@ -11,6 +11,13 @@ from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_receipt import CustomerReceipt
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
+from app.models.supplier import Supplier
+from app.models.supplier_invoice import SupplierInvoice
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentReversal,
+)
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.fiscal_period import FiscalPeriod
@@ -37,6 +44,11 @@ __all__ = [
     "CustomerReceipt",
     "CustomerReceiptAllocation",
     "CustomerReceiptAllocationReversal",
+    "Supplier",
+    "SupplierInvoice",
+    "SupplierPayment",
+    "SupplierPaymentAllocation",
+    "SupplierPaymentReversal",
     "Account",
     "FiscalYear",
     "FiscalPeriod",
