@@ -263,13 +263,15 @@ class JournalEntryService:
         if entry is None:
             raise HTTPException(status_code=404, detail="Journal entry not found")
         try:
+            was_already_posted = entry.status == JournalEntryStatus.POSTED
             await self._post_locked(entry, organization_id, actor_id)
-            await self.audit_repository.append(
-                AuditContext(organization_id=organization_id, actor_id=actor_id, action="JOURNAL_ENTRY_POSTED"),
-                entity_type="journal_entry",
-                entity_id=entry.id,
-                payload=self._audit_payload(entry),
-            )
+            if not was_already_posted:
+                await self.audit_repository.append(
+                    AuditContext(organization_id=organization_id, actor_id=actor_id, action="JOURNAL_ENTRY_POSTED"),
+                    entity_type="journal_entry",
+                    entity_id=entry.id,
+                    payload=self._audit_payload(entry),
+                )
             await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()
