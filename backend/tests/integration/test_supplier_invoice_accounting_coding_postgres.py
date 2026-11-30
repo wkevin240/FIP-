@@ -224,7 +224,11 @@ async def test_supplier_invoice_accounting_coding_schema_and_guards_are_deployed
             """
         )
         assert index is not None
-        assert "where (status = ANY" in index["indexdef"].lower() or "status in" in index["indexdef"].lower()
+        index_definition = index["indexdef"].lower()
+        assert "where" in index_definition
+        assert "status" in index_definition
+        assert "draft" in index_definition
+        assert "approved" in index_definition
 
         trigger_rows = await conn.fetch(
             """
