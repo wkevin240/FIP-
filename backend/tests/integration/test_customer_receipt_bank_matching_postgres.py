@@ -3034,10 +3034,10 @@ async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_jour
 
         start.set()
         deadline = asyncio.get_running_loop().time() + 10
-        blocked_by_expected_lock: set[int] = set()
+        blockers_by_pid: dict[int, list[int]] = {}
         async with session_factory() as observer:
             while asyncio.get_running_loop().time() < deadline:
-                blocked_by_expected_lock.clear()
+                blockers_by_pid.clear()
                 for backend_pid in backend_pids:
                     wait_state = (
                         await observer.execute(
@@ -3054,16 +3054,38 @@ async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_jour
                     if (
                         wait_state is not None
                         and wait_state["wait_event_type"] == "Lock"
-                        and lock_backend_pid in wait_state["blocking_pids"]
                     ):
-                        blocked_by_expected_lock.add(backend_pid)
-                if blocked_by_expected_lock == set(backend_pids):
+                        blockers_by_pid[backend_pid] = list(wait_state["blocking_pids"] or [])
+                all_waiting_on_same_lock_queue = (
+                    set(blockers_by_pid) == set(backend_pids)
+                    and lock_backend_pid
+                    in {blocker for blockers in blockers_by_pid.values() for blocker in blockers}
+                    and all(
+                        any(
+                            blocker == lock_backend_pid or blocker in backend_pids
+                            for blocker in blockers_by_pid[backend_pid]
+                        )
+                        for backend_pid in backend_pids
+                    )
+                )
+                if all_waiting_on_same_lock_queue:
                     break
                 await asyncio.sleep(0.02)
 
-        assert blocked_by_expected_lock == set(backend_pids), (
-            "Both domain services must wait on the same journal_entries row lock "
-            "before either ledger-link insert is allowed"
+        assert (
+            set(blockers_by_pid) == set(backend_pids)
+            and lock_backend_pid
+            in {blocker for blockers in blockers_by_pid.values() for blocker in blockers}
+            and all(
+                any(
+                    blocker == lock_backend_pid or blocker in backend_pids
+                    for blocker in blockers_by_pid[backend_pid]
+                )
+                for backend_pid in backend_pids
+            )
+        ), (
+            "Both domain services must be waiting in the same journal_entries "
+            f"lock queue before either insert is allowed; observed blockers={blockers_by_pid}"
         )
         await lock_session.commit()
         lock_released = True
