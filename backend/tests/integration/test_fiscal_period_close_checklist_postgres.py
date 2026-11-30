@@ -23,6 +23,12 @@ from app.services.accounting.journal_entry_service import JournalEntryService
 from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
 from app.services.treasury.customer_receipt_reconciliation_service import CustomerReceiptReconciliationService
 from app.services.treasury.customer_receipt_ledger_link_service import CustomerReceiptLedgerLinkService
+from app.services.invoicing.customer_receipt_service import CustomerReceiptService
+from app.schemas.invoicing.customer_receipt import (
+    CustomerReceiptAllocationCreate,
+    CustomerReceiptAllocationReversalCreate,
+    CustomerReceiptCreate,
+)
 
 
 @asynccontextmanager
@@ -765,6 +771,169 @@ async def test_close_checklist_reads_all_controls_in_one_postgresql_statement_sn
             },
         )
 
+        ar_creator_id = f"close-ar-creator-{suffix}"
+        ar_issuer_id = f"close-ar-issuer-{suffix}"
+        ar_reverser_id = f"close-ar-reverser-{suffix}"
+        ar_customer_id = f"close-ar-customer-{suffix}"
+        for user_id, role in (
+            (ar_creator_id, "ACCOUNTANT"),
+            (ar_issuer_id, "MANAGER"),
+            (ar_reverser_id, "MANAGER"),
+        ):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO users (
+                        id, email, full_name, hashed_password, is_active, is_superuser
+                    ) VALUES (
+                        :id, :email, :full_name,
+                        'not-a-real-password-hash', TRUE, FALSE
+                    )
+                    """
+                ),
+                {
+                    "id": user_id,
+                    "email": f"{user_id}@example.invalid",
+                    "full_name": "AR close checklist integration actor",
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO organization_memberships (
+                        id, user_id, organization_id, role, is_active
+                    ) VALUES (
+                        :id, :user_id, :organization_id, :role, TRUE
+                    )
+                    """
+                ),
+                {
+                    "id": f"membership-{user_id}",
+                    "user_id": user_id,
+                    "organization_id": organization_id,
+                    "role": role,
+                },
+            )
+        await session.execute(
+            text(
+                """
+                INSERT INTO customers (
+                    id, organization_id, code, legal_name, is_active,
+                    created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, :code, 'AR close checklist customer',
+                    TRUE, :actor_id, :actor_id
+                )
+                """
+            ),
+            {
+                "id": ar_customer_id,
+                "organization_id": organization_id,
+                "code": f"AR{suffix[:12].upper()}",
+                "actor_id": ar_creator_id,
+            },
+        )
+
+        invoice_rows = [
+            ("ar-draft", date(2026, 1, 10), "DRAFT", None, None, ar_creator_id),
+            ("ar-reversed", date(2026, 1, 11), "ISSUED", ar_issuer_id, "2026-01-15T09:00:00+00:00", ar_issuer_id),
+            ("ar-full", date(2026, 1, 12), "ISSUED", ar_issuer_id, "2026-01-15T09:00:00+00:00", ar_issuer_id),
+            ("ar-partial", date(2026, 1, 13), "ISSUED", ar_issuer_id, "2026-01-15T09:00:00+00:00", ar_issuer_id),
+        ]
+        for invoice_key, invoice_date, invoice_status, issued_by, issued_at, updated_by in invoice_rows:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO customer_invoices (
+                        id, organization_id, customer_id, invoice_number,
+                        invoice_date, due_date, currency_code, subtotal,
+                        tax_amount, total_amount, status, issued_at, issued_by,
+                        created_by, updated_by
+                    ) VALUES (
+                        :id, :organization_id, :customer_id, :invoice_number,
+                        :invoice_date, :due_date, 'XAF', 100.00,
+                        0.00, 100.00, :status, :issued_at, :issued_by,
+                        :created_by, :updated_by
+                    )
+                    """
+                ),
+                {
+                    "id": f"close-ar-invoice-{invoice_key}-{suffix}",
+                    "organization_id": organization_id,
+                    "customer_id": ar_customer_id,
+                    "invoice_number": f"{invoice_key.upper()}-{suffix[:8]}",
+                    "invoice_date": invoice_date,
+                    "due_date": date(2026, 2, 15),
+                    "status": invoice_status,
+                    "issued_at": issued_at,
+                    "issued_by": issued_by,
+                    "created_by": ar_creator_id,
+                    "updated_by": updated_by,
+                },
+            )
+
+        ar_service = CustomerReceiptService(session)
+        receipt_ids = {}
+        for receipt_key, receipt_date, amount in (
+            ("unallocated", date(2026, 1, 15), Decimal("100.00")),
+            ("reversed", date(2026, 1, 16), Decimal("100.00")),
+            ("full", date(2026, 1, 17), Decimal("100.00")),
+            ("partial", date(2026, 1, 18), Decimal("100.00")),
+            ("outside", date(2026, 2, 1), Decimal("50.00")),
+        ):
+            receipt = await ar_service.create(
+                organization_id,
+                ar_creator_id,
+                CustomerReceiptCreate(
+                    customer_id=ar_customer_id,
+                    receipt_number=f"AR-{receipt_key.upper()}-{suffix[:8]}",
+                    receipt_date=receipt_date,
+                    currency_code="XAF",
+                    amount=amount,
+                ),
+            )
+            receipt_ids[receipt_key] = receipt["id"]
+
+        reversed_allocation = await ar_service.allocate(
+            organization_id,
+            ar_creator_id,
+            receipt_ids["reversed"],
+            CustomerReceiptAllocationCreate(
+                invoice_id=f"close-ar-invoice-ar-reversed-{suffix}",
+                amount=Decimal("100.00"),
+                idempotency_key=f"close-ar-reversed-allocation-{suffix}",
+            ),
+        )
+        await ar_service.reverse_allocation(
+            organization_id,
+            ar_reverser_id,
+            receipt_ids["reversed"],
+            reversed_allocation.id,
+            CustomerReceiptAllocationReversalCreate(
+                reason="Integration fixture reversal for close checklist"
+            ),
+        )
+        await ar_service.allocate(
+            organization_id,
+            ar_creator_id,
+            receipt_ids["full"],
+            CustomerReceiptAllocationCreate(
+                invoice_id=f"close-ar-invoice-ar-full-{suffix}",
+                amount=Decimal("100.00"),
+                idempotency_key=f"close-ar-full-allocation-{suffix}",
+            ),
+        )
+        await ar_service.allocate(
+            organization_id,
+            ar_creator_id,
+            receipt_ids["partial"],
+            CustomerReceiptAllocationCreate(
+                invoice_id=f"close-ar-invoice-ar-partial-{suffix}",
+                amount=Decimal("40.00"),
+                idempotency_key=f"close-ar-partial-allocation-{suffix}",
+            ),
+        )
+
         select_statements = []
 
         def capture_select(_connection, _cursor, statement, _parameters, _context, _executemany):
@@ -784,6 +953,16 @@ async def test_close_checklist_reads_all_controls_in_one_postgresql_statement_sn
         assert len(select_statements) == 1
         assert checklist["period_id"] == period_id
         assert checklist["ledger_gate_passed"] is True
-        assert checklist["review_required"] is False
-        assert all(check["passed"] for check in checklist["checks"])
+        assert checklist["review_required"] is True
+        checks = {check["code"]: check for check in checklist["checks"]}
+        assert checks["DRAFT_CUSTOMER_INVOICES"]["count"] == 1
+        assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"]["count"] == 3
+        assert checks["DRAFT_CUSTOMER_INVOICES"]["scope"] == "ACCOUNTS_RECEIVABLE"
+        assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"]["scope"] == "ACCOUNTS_RECEIVABLE"
+        assert checks["DRAFT_CUSTOMER_INVOICES"]["blocks_close"] is False
+        assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"]["blocks_close"] is False
+        assert all(
+            check["passed"] for check in checklist["checks"]
+            if check["severity"] == "BLOCKER"
+        )
 
