@@ -1058,6 +1058,8 @@ async def _supplier_bank_preview_session():
 
 @pytest.mark.asyncio
 async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_scoped():
+    from app.schemas.supplier_payment import SupplierPaymentReverse
+    from app.services.supplier_payment_service import SupplierPaymentService
     from app.services.supplier_payment_bank_matching_service import (
         SupplierPaymentBankMatchingService,
     )
@@ -1836,11 +1838,149 @@ async def test_supplier_payment_bank_reconciliation_lifecycle_is_idempotent_and_
             )
         assert same_actor_confirmation.value.status_code == 403
 
-        second_payment_conflict = await reconciliation_service.propose(
+        with pytest.raises(HTTPException) as second_payment_conflict:
+            await reconciliation_service.propose(
+                organization_id,
+                actor_id,
+                second_payment_id,
+                transaction_id,
+                f"second-payment-proposal-{suffix}",
+            )
+        assert second_payment_conflict.value.status_code == 409
+
+        rejection = await reconciliation_service.reject(
+            organization_id,
+            manager_id,
+            payment_id,
+            transaction_id,
+            proposal["id"],
+            f"reject-1-{suffix}",
+            "Independent reviewer rejected the first proposal",
+        )
+        assert rejection["event_type"] == "REJECTED"
+        assert rejection["event_sequence"] == 2
+
+        rejection_retry = await reconciliation_service.reject(
+            organization_id,
+            manager_id,
+            payment_id,
+            transaction_id,
+            proposal["id"],
+            f"reject-1-{suffix}",
+            "Independent reviewer rejected the first proposal",
+        )
+        assert rejection_retry["id"] == rejection["id"]
+
+        second_proposal = await reconciliation_service.propose(
             organization_id,
             actor_id,
-            second_payment_id,
+            payment_id,
             transaction_id,
-            f"second-payment-proposal-{suffix}",
+            f"proposal-2-{suffix}",
         )
-        assert second_payment_conflict is None
+        assert second_proposal["event_sequence"] == 3
+
+        confirmation = await reconciliation_service.confirm(
+            organization_id,
+            manager_id,
+            payment_id,
+            transaction_id,
+            second_proposal["id"],
+            f"confirm-1-{suffix}",
+        )
+        assert confirmation["event_type"] == "CONFIRMED"
+        assert confirmation["event_sequence"] == 4
+
+        confirmation_retry = await reconciliation_service.confirm(
+            organization_id,
+            manager_id,
+            payment_id,
+            transaction_id,
+            second_proposal["id"],
+            f"confirm-1-{suffix}",
+        )
+        assert confirmation_retry["id"] == confirmation["id"]
+
+        confirmed_preview = await preview_service.preview(organization_id, payment_id)
+        assert confirmed_preview.status == "ALREADY_RECONCILED"
+        assert confirmed_preview.requires_human_confirmation is False
+
+        payment_service = SupplierPaymentService(session)
+        with pytest.raises(HTTPException) as active_match_blocks_payment_reversal:
+            await payment_service.reverse(
+                organization_id,
+                manager_id,
+                payment_id,
+                SupplierPaymentReverse(reason="Attempted before bank reconciliation reversal"),
+                f"payment-reversal-blocked-{suffix}",
+            )
+        assert active_match_blocks_payment_reversal.value.status_code == 409
+
+        reversal = await reconciliation_service.reverse(
+            organization_id,
+            actor_id,
+            payment_id,
+            transaction_id,
+            confirmation["id"],
+            f"reconciliation-reversal-{suffix}",
+            "Independent reviewer reversed the bank reconciliation",
+        )
+        assert reversal["event_type"] == "REVERSED"
+        assert reversal["event_sequence"] == 5
+
+        reversal_retry = await reconciliation_service.reverse(
+            organization_id,
+            actor_id,
+            payment_id,
+            transaction_id,
+            confirmation["id"],
+            f"reconciliation-reversal-{suffix}",
+            "Independent reviewer reversed the bank reconciliation",
+        )
+        assert reversal_retry["id"] == reversal["id"]
+
+        available_preview = await preview_service.preview(organization_id, payment_id)
+        assert available_preview.status == "CANDIDATE_FOUND"
+
+        payment_response = await payment_service.reverse(
+            organization_id,
+            manager_id,
+            payment_id,
+            SupplierPaymentReverse(reason="Payment reversed after reconciliation reversal"),
+            f"payment-reversal-allowed-{suffix}",
+        )
+        assert payment_response["status"] == "REVERSED"
+
+        reversed_payment_preview = await preview_service.preview(organization_id, payment_id)
+        assert reversed_payment_preview.status == "NOT_APPLICABLE"
+
+        history = await reconciliation_service.history(organization_id, payment_id)
+        assert [event["event_type"] for event in history] == [
+            "PROPOSED",
+            "REJECTED",
+            "PROPOSED",
+            "CONFIRMED",
+            "REVERSED",
+        ]
+        assert [event["event_sequence"] for event in history] == [1, 2, 3, 4, 5]
+
+        audit_count = await session.scalar(
+            text("SELECT count(*) FROM audit_logs WHERE organization_id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+        assert audit_count == 6
+
+        from sqlalchemy.exc import DBAPIError
+
+        savepoint = await session.begin_nested()
+        try:
+            with pytest.raises(DBAPIError):
+                await session.execute(
+                    text(
+                        "UPDATE supplier_payment_bank_reconciliation_events "
+                        "SET reason = 'tampered' WHERE id = :event_id"
+                    ),
+                    {"event_id": proposal["id"]},
+                )
+        finally:
+            await savepoint.rollback()
