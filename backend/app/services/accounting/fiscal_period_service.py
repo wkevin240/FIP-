@@ -529,9 +529,9 @@ class FiscalPeriodService:
                 detail="Only an open fiscal period can be evaluated for closing",
             )
 
-        missing_ids = decode_ids(row["missing_postings"])
-        orphan_ids = decode_ids(row["orphan_postings"])
-        mismatched_ids = decode_ids(row["mismatched_postings"])
+        missing_ids = sorted(decode_ids(row["missing_postings"]))
+        orphan_ids = sorted(decode_ids(row["orphan_postings"]))
+        mismatched_ids = sorted(decode_ids(row["mismatched_postings"]))
         ledger_reconciled = not missing_ids and not orphan_ids and not mismatched_ids
         reconciliation = {
             "organization_id": organization_id,
