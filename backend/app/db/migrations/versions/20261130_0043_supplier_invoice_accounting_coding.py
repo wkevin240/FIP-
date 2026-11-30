@@ -228,6 +228,7 @@ def upgrade() -> None:
             v_account_active boolean;
             v_actor_allowed boolean;
             v_supplier_active boolean;
+            v_account_id text;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'Supplier invoice accounting coding history cannot be deleted'
@@ -390,7 +391,8 @@ def upgrade() -> None:
                 SELECT is_active INTO v_supplier_active
                   FROM suppliers
                  WHERE organization_id = NEW.organization_id
-                   AND id = v_invoice.supplier_id;
+                   AND id = v_invoice.supplier_id
+                 FOR SHARE;
                 IF NOT FOUND OR NOT v_supplier_active THEN
                     RAISE EXCEPTION 'Supplier must remain active for accounting coding'
                         USING ERRCODE = '23514';
@@ -409,39 +411,34 @@ def upgrade() -> None:
                         USING ERRCODE = '23514';
                 END IF;
 
-                SELECT is_active INTO v_account_active
-                  FROM accounts
-                 WHERE organization_id = NEW.organization_id
-                   AND id = NEW.payable_account_id;
-                IF NOT FOUND OR NOT v_account_active THEN
-                    RAISE EXCEPTION 'Supplier payable account must remain active in this organization'
-                        USING ERRCODE = '23514';
-                END IF;
-
-                IF NEW.tax_component_account_id IS NOT NULL THEN
+                -- Lock every selected account in one deterministic order. This makes
+                -- approval serialize with account deactivation and avoids acquiring
+                -- overlapping account locks in caller-dependent order.
+                FOR v_account_id IN
+                    SELECT selected_accounts.account_id
+                      FROM (
+                          SELECT NEW.payable_account_id AS account_id
+                          UNION
+                          SELECT NEW.tax_component_account_id
+                          UNION
+                          SELECT l.account_id
+                            FROM supplier_invoice_accounting_coding_lines l
+                           WHERE l.organization_id = NEW.organization_id
+                             AND l.coding_id = NEW.id
+                      ) AS selected_accounts
+                     WHERE selected_accounts.account_id IS NOT NULL
+                     ORDER BY selected_accounts.account_id
+                LOOP
                     SELECT is_active INTO v_account_active
                       FROM accounts
                      WHERE organization_id = NEW.organization_id
-                       AND id = NEW.tax_component_account_id;
+                       AND id = v_account_id
+                     FOR SHARE;
                     IF NOT FOUND OR NOT v_account_active THEN
-                        RAISE EXCEPTION 'Tax component account must remain active in this organization'
+                        RAISE EXCEPTION 'All coding accounts must remain active and tenant-owned at coding decision time'
                             USING ERRCODE = '23514';
                     END IF;
-                END IF;
-
-                IF EXISTS (
-                    SELECT 1
-                      FROM supplier_invoice_accounting_coding_lines l
-                      LEFT JOIN accounts a
-                        ON a.organization_id = l.organization_id
-                       AND a.id = l.account_id
-                     WHERE l.organization_id = NEW.organization_id
-                       AND l.coding_id = NEW.id
-                       AND a.is_active IS NOT TRUE
-                ) THEN
-                    RAISE EXCEPTION 'All debit allocation accounts must remain active at coding decision time'
-                        USING ERRCODE = '23514';
-                END IF;
+                END LOOP;
 
                 RETURN NEW;
             END IF;
