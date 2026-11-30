@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from app.models.supplier_payment import SupplierPaymentMethod
 from app.schemas.supplier_payment import SupplierPaymentBankReconciliationEventResponse
 
 
@@ -42,8 +43,10 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
     payment_date: date
     amount: Decimal
     currency_code: str
+    payment_method: SupplierPaymentMethod
     payment_reversed: bool
     status: Literal[
+        "NOT_APPLICABLE",
         "UNMATCHED",
         "PROPOSAL_PENDING",
         "REJECTED",
