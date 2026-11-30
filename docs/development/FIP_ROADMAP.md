@@ -70,6 +70,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Customer receipt matching with maker-checker reconciliation events
 - [x] Confirmed customer receipt reconciliation linked to an existing POSTED journal entry
 - [x] Supplier payment -> Treasury bank-debit reconciliation (append-only proposal / confirm / reject / reverse with exact source evidence and maker-checker; general-ledger linking remains separate)
+- [x] Organization functional-currency configuration foundation (one-time, pre-first-journal; existing history is not backfilled; implemented and tested on the integration feature branch)
 - [ ] Supplier invoice -> accounting entry boundary
 - [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
 - [ ] Period-end control checklist
@@ -168,3 +169,10 @@ AR and AP claims on the shared journal-entry row and reject a cross-domain
 reuse. PR #154 adds a PostgreSQL concurrency test for that boundary. This is
 still branch-level implementation: it is not merged or production-deployed,
 and no real supplier payment has been reconciled by these tests.
+
+
+### Functional-currency prerequisite — implemented on the integration feature branch
+
+The accounting integration branch now contains a tested organization-level functional-currency setting (FIP CI run #1440). It is nullable for all existing organizations and is never backfilled from bank accounts, supplier invoices, or payment currencies. First-time configuration is allowed only before the organization's first journal entry; after configuration it is immutable. The PostgreSQL organization-row lock shared with journal-entry inserts serializes configuration against concurrent journal creation.
+
+This is a prerequisite for a future supplier-invoice-to-journal workflow, not that workflow itself. It is not yet merged into main or deployed. It does not define account mappings, tax treatment, exchange rates, or OHADA classifications. Foreign-currency invoice posting remains unsupported until a separately reviewed exchange-rate and accounting policy exists.

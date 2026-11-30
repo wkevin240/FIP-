@@ -14,6 +14,7 @@ class PermissionService:
             "journal:create", "journal:read", "journal:update",
             "journal_entry:create", "journal_entry:read", "journal_entry:update", "journal_entry:post",
             "ledger:read",
+            "organization:read_financial_settings",
             "profitability_mapping:create", "profitability_mapping:read",
             "balance_sheet_mapping:create", "balance_sheet_mapping:read",
             "customer:create", "customer:read", "customer:update",
@@ -33,6 +34,7 @@ class PermissionService:
         MembershipRole.MANAGER.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
             "journal:read", "journal_entry:read", "ledger:read",
+            "organization:read_financial_settings",
             "profitability_mapping:read", "balance_sheet_mapping:read",
             "customer:read", "customer_invoice:read", "customer_receipt:read",
             "treasury_receipt_matching:read", "treasury_receipt_matching:decide",
@@ -46,6 +48,7 @@ class PermissionService:
         MembershipRole.AUDITOR.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
             "journal:read", "journal_entry:read", "ledger:read",
+            "organization:read_financial_settings",
             "profitability_mapping:read", "balance_sheet_mapping:read", "audit:read",
             "customer:read", "customer_invoice:read", "customer_receipt:read",
             "treasury_receipt_matching:read", "treasury_bank_account:read", "bank_statement:read",
