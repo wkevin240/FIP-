@@ -18,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.schemas.accounting.fiscal_period import FiscalPeriodCloseChecklistResponse
 from app.services.accounting.fiscal_period_service import FiscalPeriodService
+from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
+from app.services.treasury.customer_receipt_reconciliation_service import CustomerReceiptReconciliationService
 
 
 @asynccontextmanager
@@ -130,6 +132,7 @@ async def _insert_receipt(
     customer_id: str,
     actor_id: str,
     suffix: str,
+    receipt_date: date,
 ) -> str:
     receipt_id = f"close-receipt-{suffix}"
     await session.execute(
@@ -140,7 +143,7 @@ async def _insert_receipt(
                 receipt_date, currency_code, amount, created_by
             ) VALUES (
                 :id, :organization_id, :customer_id, :number,
-                DATE '2026-01-12', 'XAF', 125.00, :actor_id
+                :receipt_date, 'XAF', 125.00, :actor_id
             )
             """
         ),
@@ -149,6 +152,7 @@ async def _insert_receipt(
             "organization_id": organization_id,
             "customer_id": customer_id,
             "number": f"RCPT-{suffix}",
+            "receipt_date": receipt_date,
             "actor_id": actor_id,
         },
     )
@@ -164,6 +168,8 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
         suffix = uuid4().hex
         organization_id = f"close-treasury-org-{suffix}"
         actor_id = f"close-treasury-user-{suffix}"
+        checker_id = f"close-treasury-checker-{suffix}"
+        reverser_id = f"close-treasury-reverser-{suffix}"
         account_id = f"close-treasury-ledger-account-{suffix}"
         bank_account_id = f"close-treasury-bank-account-{suffix}"
         import_id = f"close-treasury-import-{suffix}"
@@ -181,19 +187,41 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
             ),
             {"id": organization_id, "name": organization_id},
         )
-        await session.execute(
-            text(
-                """
-                INSERT INTO users (
-                    id, email, full_name, hashed_password, is_active, is_superuser
-                ) VALUES (
-                    :id, :email, 'Close checklist integration actor',
-                    'not-a-real-password-hash', TRUE, FALSE
-                )
-                """
-            ),
-            {"id": actor_id, "email": f"{actor_id}@example.invalid"},
-        )
+        for user_id, email, full_name in (
+            (actor_id, f"{actor_id}@example.invalid", "Close checklist proposal actor"),
+            (checker_id, f"{checker_id}@example.invalid", "Close checklist confirmation actor"),
+            (reverser_id, f"{reverser_id}@example.invalid", "Close checklist reversal actor"),
+        ):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO users (
+                        id, email, full_name, hashed_password, is_active, is_superuser
+                    ) VALUES (
+                        :id, :email, :full_name,
+                        'not-a-real-password-hash', TRUE, FALSE
+                    )
+                    """
+                ),
+                {"id": user_id, "email": email, "full_name": full_name},
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO organization_memberships (
+                        id, user_id, organization_id, role, is_active
+                    ) VALUES (
+                        :id, :user_id, :organization_id, :role, TRUE
+                    )
+                    """
+                ),
+                {
+                    "id": f"membership-{user_id}",
+                    "user_id": user_id,
+                    "organization_id": organization_id,
+                    "role": "ACCOUNTANT" if user_id == actor_id else "MANAGER",
+                },
+            )
         await session.execute(
             text(
                 """
@@ -352,6 +380,7 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
             customer_id=customer_id,
             actor_id=actor_id,
             suffix=f"{suffix}-proposed",
+            receipt_date=date(2026, 1, 11),
         )
         confirmed_receipt_id = await _insert_receipt(
             session,
@@ -359,6 +388,7 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
             customer_id=customer_id,
             actor_id=actor_id,
             suffix=f"{suffix}-confirmed",
+            receipt_date=date(2026, 1, 12),
         )
         reversed_receipt_id = await _insert_receipt(
             session,
@@ -366,6 +396,7 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
             customer_id=customer_id,
             actor_id=actor_id,
             suffix=f"{suffix}-reversed",
+            receipt_date=date(2026, 1, 14),
         )
         supplier_payment_id = f"close-payment-{suffix}"
         await session.execute(
@@ -392,122 +423,79 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
             },
         )
 
-        await session.execute(
-            text(
-                """
-                INSERT INTO bank_reconciliation_events (
-                    id, organization_id, bank_transaction_id, receipt_id,
-                    event_sequence, event_type, previous_event_id, actor_id,
-                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
-                ) VALUES (
-                    :id, :organization_id, :transaction_id, :receipt_id,
-                    1, 'PROPOSED', NULL, :actor_id, :idempotency_key,
-                    now(), NULL, 'AMOUNT_DATE', '{}'
-                )
-                """
-            ),
-            {
-                "id": f"close-event-proposed-{suffix}",
-                "organization_id": organization_id,
-                "transaction_id": movement_ids["proposed"],
-                "receipt_id": proposed_receipt_id,
-                "actor_id": actor_id,
-                "idempotency_key": f"proposed-{suffix}",
-            },
+        receipt_reconciliation = CustomerReceiptReconciliationService(session)
+        supplier_reconciliation = SupplierPaymentReconciliationService(session)
+
+        # Leave one movement with only a PROPOSED event.
+        await receipt_reconciliation.propose(
+            organization_id,
+            actor_id,
+            bank_account_id,
+            movement_ids["proposed"],
+            proposed_receipt_id,
+            f"receipt-proposed-{suffix}",
         )
-        await session.execute(
-            text(
-                """
-                INSERT INTO bank_reconciliation_events (
-                    id, organization_id, bank_transaction_id, receipt_id,
-                    event_sequence, event_type, previous_event_id, actor_id,
-                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
-                ) VALUES (
-                    :id, :organization_id, :transaction_id, :receipt_id,
-                    1, 'CONFIRMED', NULL, :actor_id, :idempotency_key,
-                    now(), NULL, NULL, NULL
-                )
-                """
-            ),
-            {
-                "id": f"close-event-confirmed-{suffix}",
-                "organization_id": organization_id,
-                "transaction_id": movement_ids["receipt-confirmed"],
-                "receipt_id": confirmed_receipt_id,
-                "actor_id": actor_id,
-                "idempotency_key": f"confirmed-{suffix}",
-            },
+
+        # Confirm a customer receipt with a distinct checker.
+        receipt_proposal = await receipt_reconciliation.propose(
+            organization_id,
+            actor_id,
+            bank_account_id,
+            movement_ids["receipt-confirmed"],
+            confirmed_receipt_id,
+            f"receipt-confirmed-proposal-{suffix}",
         )
-        reversed_confirmation_id = f"close-event-reversed-confirmation-{suffix}"
-        await session.execute(
-            text(
-                """
-                INSERT INTO bank_reconciliation_events (
-                    id, organization_id, bank_transaction_id, receipt_id,
-                    event_sequence, event_type, previous_event_id, actor_id,
-                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
-                ) VALUES (
-                    :id, :organization_id, :transaction_id, :receipt_id,
-                    1, 'CONFIRMED', NULL, :actor_id, :idempotency_key,
-                    now(), NULL, NULL, NULL
-                )
-                """
-            ),
-            {
-                "id": reversed_confirmation_id,
-                "organization_id": organization_id,
-                "transaction_id": movement_ids["receipt-reversed"],
-                "receipt_id": reversed_receipt_id,
-                "actor_id": actor_id,
-                "idempotency_key": f"reversed-confirmation-{suffix}",
-            },
+        await receipt_reconciliation.confirm(
+            organization_id,
+            checker_id,
+            bank_account_id,
+            movement_ids["receipt-confirmed"],
+            receipt_proposal["id"],
+            f"receipt-confirmed-decision-{suffix}",
         )
-        await session.execute(
-            text(
-                """
-                INSERT INTO bank_reconciliation_events (
-                    id, organization_id, bank_transaction_id, receipt_id,
-                    event_sequence, event_type, previous_event_id, actor_id,
-                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
-                ) VALUES (
-                    :id, :organization_id, :transaction_id, :receipt_id,
-                    2, 'REVERSED', :previous_event_id, :actor_id, :idempotency_key,
-                    now(), 'Reversal fixture for close checklist', NULL, NULL
-                )
-                """
-            ),
-            {
-                "id": f"close-event-reversed-{suffix}",
-                "organization_id": organization_id,
-                "transaction_id": movement_ids["receipt-reversed"],
-                "receipt_id": reversed_receipt_id,
-                "previous_event_id": reversed_confirmation_id,
-                "actor_id": actor_id,
-                "idempotency_key": f"reversed-{suffix}",
-            },
+
+        # Reverse a previously confirmed receipt match with a third actor.
+        reversed_proposal = await receipt_reconciliation.propose(
+            organization_id,
+            actor_id,
+            bank_account_id,
+            movement_ids["receipt-reversed"],
+            reversed_receipt_id,
+            f"receipt-reversed-proposal-{suffix}",
         )
-        await session.execute(
-            text(
-                """
-                INSERT INTO supplier_payment_bank_reconciliation_events (
-                    id, organization_id, bank_transaction_id, supplier_payment_id,
-                    event_sequence, event_type, previous_event_id, actor_id,
-                    idempotency_key, occurred_at, reason, matching_basis, evidence_json
-                ) VALUES (
-                    :id, :organization_id, :transaction_id, :payment_id,
-                    1, 'CONFIRMED', NULL, :actor_id, :idempotency_key,
-                    now(), NULL, NULL, NULL
-                )
-                """
-            ),
-            {
-                "id": f"close-payment-event-confirmed-{suffix}",
-                "organization_id": organization_id,
-                "transaction_id": movement_ids["payment-confirmed"],
-                "payment_id": supplier_payment_id,
-                "actor_id": actor_id,
-                "idempotency_key": f"payment-confirmed-{suffix}",
-            },
+        reversed_confirmation = await receipt_reconciliation.confirm(
+            organization_id,
+            checker_id,
+            bank_account_id,
+            movement_ids["receipt-reversed"],
+            reversed_proposal["id"],
+            f"receipt-reversed-confirmation-{suffix}",
+        )
+        await receipt_reconciliation.reverse(
+            organization_id,
+            reverser_id,
+            bank_account_id,
+            movement_ids["receipt-reversed"],
+            reversed_confirmation["id"],
+            f"receipt-reversed-decision-{suffix}",
+            "Reversal fixture for close checklist",
+        )
+
+        # Confirm a supplier-payment debit match through its real service.
+        supplier_proposal = await supplier_reconciliation.propose(
+            organization_id,
+            actor_id,
+            supplier_payment_id,
+            movement_ids["payment-confirmed"],
+            f"supplier-proposal-{suffix}",
+        )
+        await supplier_reconciliation.confirm(
+            organization_id,
+            checker_id,
+            supplier_payment_id,
+            movement_ids["payment-confirmed"],
+            supplier_proposal["id"],
+            f"supplier-confirmation-{suffix}",
         )
 
         other_org_id = f"close-treasury-other-org-{suffix}"
