@@ -47,11 +47,13 @@ The existing close operation enforces these technical ledger gates and records t
 
 ## AP/Treasury-aware close checklist (v2)
 
-`GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` exposes the existing ledger blockers plus three read-only Accounts Payable review counts:
+`GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` exposes the existing ledger blockers plus three read-only Accounts Payable and two Treasury review counts:
 
 - supplier invoices dated in the period that remain DRAFT;
 - approved supplier invoices with no source-linked POSTED journal;
-- approved supplier invoices whose source-linked POSTED journal is outside the selected period.
+- approved supplier invoices whose source-linked POSTED journal is outside the selected period;
+- imported bank movements without a latest confirmed customer-receipt or supplier-payment match;
+- confirmed bank matches without a linked journal currently in POSTED status.
 
 The response distinguishes `BLOCKER` checks from `REVIEW` checks. AP and Treasury review items set `review_required`, but do not currently block `close_period`. This is an explicit policy boundary, not an implicit approval: FIP has not yet defined a formally approved cut-off/accrual policy that would make every invoice or bank-reconciliation exception a hard close blocker.
 
