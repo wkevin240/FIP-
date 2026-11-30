@@ -346,7 +346,7 @@ async def test_active_supplier_invoice_coding_blocks_invoice_cancellation() -> N
                     await conn.execute(
                         """
                         UPDATE supplier_invoices
-                           SET status = 'CANCELLED'
+                           SET status = 'CANCELLED', approved_at = NULL
                          WHERE organization_id = $1 AND id = $2
                         """,
                         fixture["organization_id"],
