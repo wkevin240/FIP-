@@ -92,10 +92,12 @@ class SupplierInvoiceAccountingCodingService:
                 detail="Accounting coding requires an approved supplier invoice",
             )
         supplier = await self.session.scalar(
-            select(Supplier).where(
+            select(Supplier)
+            .where(
                 Supplier.organization_id == organization_id,
                 Supplier.id == invoice.supplier_id,
             )
+            .with_for_update(read=True)
         )
         if supplier is None or not supplier.is_active:
             raise HTTPException(
@@ -146,6 +148,7 @@ class SupplierInvoiceAccountingCodingService:
                     Account.organization_id == organization_id,
                     Account.id.in_(list(account_ids)),
                 )
+                .order_by(Account.id)
                 .with_for_update()
             )
         )
