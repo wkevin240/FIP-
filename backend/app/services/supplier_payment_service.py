@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -12,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.audit_context import AuditContext
+from app.core.config import settings
 from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_payment import SupplierPayment, SupplierPaymentAllocation, SupplierPaymentReversal
@@ -161,6 +164,14 @@ class SupplierPaymentService:
         }
 
     @staticmethod
+    def _worklist_cursor_signature(payload: bytes) -> bytes:
+        # Domain separation prevents this token from being confused with another
+        # HMAC use that happens to share the application's signing secret.
+        signing_key = settings.SECRET_KEY.encode("utf-8")
+        message = b"fip:supplier-payment-worklist:v2\x00" + payload
+        return hmac.new(signing_key, message, hashlib.sha256).digest()
+
+    @staticmethod
     def _encode_worklist_cursor(
         organization_id: str,
         filters: dict,
@@ -168,14 +179,17 @@ class SupplierPaymentService:
         payment_id: str,
     ) -> str:
         payload = {
-            "version": 1,
+            "version": 2,
             "organization_id": organization_id,
             "filters": filters,
             "payment_date": payment_date.isoformat(),
             "payment_id": payment_id,
         }
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        payload_part = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        signature = SupplierPaymentService._worklist_cursor_signature(raw)
+        signature_part = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+        return f"{payload_part}.{signature_part}"
 
     @staticmethod
     def _decode_worklist_cursor(
@@ -184,11 +198,37 @@ class SupplierPaymentService:
         filters: dict,
     ) -> tuple[date, str]:
         try:
-            padded = cursor + ("=" * (-len(cursor) % 4))
-            payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            payload_part, signature_part = cursor.split(".")
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            if (
+                not payload_part
+                or not signature_part
+                or any(character not in alphabet for character in payload_part)
+                or any(character not in alphabet for character in signature_part)
+            ):
+                raise ValueError("Invalid cursor encoding")
+
+            payload_raw = base64.b64decode(
+                payload_part + ("=" * (-len(payload_part) % 4)),
+                altchars=b"-_",
+                validate=True,
+            )
+            supplied_signature = base64.b64decode(
+                signature_part + ("=" * (-len(signature_part) % 4)),
+                altchars=b"-_",
+                validate=True,
+            )
+            expected_signature = SupplierPaymentService._worklist_cursor_signature(payload_raw)
+            if (
+                len(supplied_signature) != hashlib.sha256().digest_size
+                or not hmac.compare_digest(supplied_signature, expected_signature)
+            ):
+                raise ValueError("Cursor signature mismatch")
+
+            payload = json.loads(payload_raw.decode("utf-8"))
             if (
                 not isinstance(payload, dict)
-                or payload.get("version") != 1
+                or payload.get("version") != 2
                 or payload.get("organization_id") != organization_id
                 or payload.get("filters") != filters
             ):

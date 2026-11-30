@@ -107,9 +107,16 @@ register. It supports `supplier_id`, `status`, `payment_method`, inclusive
 
 The worklist is ordered by `payment_date DESC, id DESC` and uses keyset
 pagination. A cursor is bound to the organization and the complete filter
-set; reusing it with another tenant or different filters is rejected. The
-response contains the supplier code/name and the same effective allocation
-semantics as the single-payment read model:
+set; reusing it with another tenant or different filters is rejected. Cursor
+version 2 also carries an HMAC-SHA256 signature derived from the configured
+`SECRET_KEY`; the signature is checked before the payload is parsed, so a
+client cannot alter the pagination position, tenant binding or filters. The
+token is integrity-protected, not encrypted, and is not an authorization
+credential. Unsigned version-1 cursors are rejected after this change; clients
+must restart pagination from the first page when upgrading. Production must
+use a strong, private `SECRET_KEY`. The response contains the supplier
+code/name and the same effective allocation semantics as the single-payment
+read model:
 
 - `UNAPPLIED`: no allocations;
 - `PARTIALLY_ALLOCATED`: allocations are positive but below the payment amount;

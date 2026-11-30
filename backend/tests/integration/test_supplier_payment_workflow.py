@@ -1,3 +1,4 @@
+import base64
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -471,3 +472,52 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
         )
     ).all()
     assert len(audit_after) == len(audit_before)
+
+
+
+def test_supplier_payment_worklist_cursor_is_signed_and_rejects_tampering():
+    filters = SupplierPaymentService._worklist_cursor_filters(
+        supplier_id=None,
+        status_filter=None,
+        payment_method=None,
+        start_date=None,
+        end_date=None,
+    )
+    payment_date = date(2026, 11, 29)
+    cursor = SupplierPaymentService._encode_worklist_cursor(
+        "cursor-org",
+        filters,
+        payment_date,
+        "payment-123",
+    )
+
+    assert cursor.count(".") == 1
+    assert SupplierPaymentService._decode_worklist_cursor(
+        cursor, "cursor-org", filters
+    ) == (payment_date, "payment-123")
+
+    payload_part, signature_part = cursor.split(".")
+    replacement = "A" if payload_part[0] != "A" else "B"
+    tampered_payload = f"{replacement}{payload_part[1:]}.{signature_part}"
+    with pytest.raises(HTTPException) as invalid_signature:
+        SupplierPaymentService._decode_worklist_cursor(
+            tampered_payload, "cursor-org", filters
+        )
+    assert invalid_signature.value.status_code == 422
+
+    replacement = "A" if signature_part[0] != "A" else "B"
+    tampered_signature = f"{payload_part}.{replacement}{signature_part[1:]}"
+    with pytest.raises(HTTPException) as invalid_mac:
+        SupplierPaymentService._decode_worklist_cursor(
+            tampered_signature, "cursor-org", filters
+        )
+    assert invalid_mac.value.status_code == 422
+
+    legacy_unsigned_cursor = (
+        base64.urlsafe_b64encode(b'{"version":1}').decode("ascii").rstrip("=")
+    )
+    with pytest.raises(HTTPException) as legacy_cursor:
+        SupplierPaymentService._decode_worklist_cursor(
+            legacy_unsigned_cursor, "cursor-org", filters
+        )
+    assert legacy_cursor.value.status_code == 422
