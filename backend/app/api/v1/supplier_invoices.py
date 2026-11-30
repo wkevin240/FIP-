@@ -17,6 +17,10 @@ from app.schemas.supplier_invoice_accounting_coding import (
 from app.schemas.supplier_invoice_journal_draft import (
     SupplierInvoiceJournalDraftCreate,
     SupplierInvoiceJournalDraftResponse,
+    SupplierInvoiceJournalDraftVoidDecision,
+    SupplierInvoiceJournalDraftVoidEventResponse,
+    SupplierInvoiceJournalDraftVoidLifecycleResponse,
+    SupplierInvoiceJournalDraftVoidRequest,
 )
 from app.services.supplier_invoice_service import SupplierInvoiceService
 from app.services.supplier_invoice_accounting_coding_service import SupplierInvoiceAccountingCodingService
@@ -191,6 +195,52 @@ async def read_supplier_invoice_journal_draft(
     service: SupplierInvoiceJournalDraftService = Depends(get_supplier_invoice_journal_draft_service),
 ):
     return await service.get_latest(tenant.organization_id, invoice_id)
+
+
+@router.post(
+    "/{invoice_id}/accounting-journal-draft/{draft_id}/void-request",
+    response_model=SupplierInvoiceJournalDraftVoidEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def request_supplier_invoice_journal_draft_void(
+    invoice_id: str,
+    draft_id: str,
+    data: SupplierInvoiceJournalDraftVoidRequest,
+    tenant: CurrentTenant = Depends(require_permission("supplier_invoice:request_journal_draft_void")),
+    service: SupplierInvoiceJournalDraftService = Depends(get_supplier_invoice_journal_draft_service),
+):
+    return await service.request_void(
+        tenant.organization_id, tenant.user_id, invoice_id, draft_id, data.reason
+    )
+
+
+@router.post(
+    "/{invoice_id}/accounting-journal-draft/{draft_id}/void-decision",
+    response_model=SupplierInvoiceJournalDraftVoidEventResponse,
+)
+async def decide_supplier_invoice_journal_draft_void(
+    invoice_id: str,
+    draft_id: str,
+    data: SupplierInvoiceJournalDraftVoidDecision,
+    tenant: CurrentTenant = Depends(require_permission("supplier_invoice:decide_journal_draft_void")),
+    service: SupplierInvoiceJournalDraftService = Depends(get_supplier_invoice_journal_draft_service),
+):
+    return await service.decide_void(
+        tenant.organization_id, tenant.user_id, invoice_id, draft_id, data.approve, data.reason
+    )
+
+
+@router.get(
+    "/{invoice_id}/accounting-journal-draft/{draft_id}/void-lifecycle",
+    response_model=SupplierInvoiceJournalDraftVoidLifecycleResponse,
+)
+async def read_supplier_invoice_journal_draft_void_lifecycle(
+    invoice_id: str,
+    draft_id: str,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:read")),
+    service: SupplierInvoiceJournalDraftService = Depends(get_supplier_invoice_journal_draft_service),
+):
+    return await service.get_void_lifecycle(tenant.organization_id, invoice_id, draft_id)
 
 
 @router.get("/{invoice_id}", response_model=SupplierInvoiceResponse)

@@ -18,6 +18,7 @@ from app.models.supplier_invoice_accounting_coding import (
     SupplierInvoiceAccountingCodingLine,
 )
 from app.models.supplier_invoice_journal_draft import SupplierInvoiceJournalDraft
+from app.models.supplier_invoice_journal_draft_void_event import SupplierInvoiceJournalDraftVoidEvent
 from app.models.supplier_payment import (
     SupplierPayment,
     SupplierPaymentAllocation,
@@ -60,6 +61,7 @@ __all__ = [
     "SupplierInvoiceAccountingCoding",
     "SupplierInvoiceAccountingCodingLine",
     "SupplierInvoiceJournalDraft",
+    "SupplierInvoiceJournalDraftVoidEvent",
     "SupplierPayment",
     "SupplierPaymentAllocation",
     "SupplierPaymentReversal",

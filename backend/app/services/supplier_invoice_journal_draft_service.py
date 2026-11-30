@@ -6,7 +6,7 @@ import uuid
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -22,6 +22,7 @@ from app.models.organization import Organization
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_invoice_accounting_coding import SupplierInvoiceAccountingCoding
 from app.models.supplier_invoice_journal_draft import SupplierInvoiceJournalDraft
+from app.models.supplier_invoice_journal_draft_void_event import SupplierInvoiceJournalDraftVoidEvent
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntryLineCreate
 from app.schemas.supplier_invoice_journal_draft import SupplierInvoiceJournalDraftCreate
@@ -255,15 +256,31 @@ class SupplierInvoiceJournalDraftService:
                 detail="All approved coding accounts must remain active and belong to this organization",
             )
 
-        existing_invoice_link = await self.session.scalar(
-            select(SupplierInvoiceJournalDraft)
+        latest_void_event_type = (
+            select(SupplierInvoiceJournalDraftVoidEvent.event_type)
+            .where(
+                SupplierInvoiceJournalDraftVoidEvent.organization_id
+                == SupplierInvoiceJournalDraft.organization_id,
+                SupplierInvoiceJournalDraftVoidEvent.draft_id == SupplierInvoiceJournalDraft.id,
+            )
+            .order_by(SupplierInvoiceJournalDraftVoidEvent.sequence_number.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        active_invoice_draft_id = await self.session.scalar(
+            select(SupplierInvoiceJournalDraft.id)
             .where(
                 SupplierInvoiceJournalDraft.organization_id == organization_id,
                 SupplierInvoiceJournalDraft.invoice_id == invoice_id,
+                func.coalesce(latest_void_event_type, "") != "VOID_APPROVED",
             )
+            .limit(1)
         )
-        if existing_invoice_link is not None:
-            raise HTTPException(status_code=409, detail="Supplier invoice already has a journal draft")
+        if active_invoice_draft_id is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Supplier invoice already has an active or unresolved journal draft",
+            )
 
         journal_idempotency_key = f"ap-invoice:{normalized_key}"
         existing_journal = await self.session.scalar(
@@ -451,6 +468,11 @@ class SupplierInvoiceJournalDraftService:
                 SupplierInvoiceJournalDraft.organization_id == organization_id,
                 SupplierInvoiceJournalDraft.invoice_id == invoice_id,
             )
+            .order_by(
+                SupplierInvoiceJournalDraft.created_at.desc(),
+                SupplierInvoiceJournalDraft.id.desc(),
+            )
+            .limit(1)
         )
         if draft is None:
             invoice_exists = await self.session.scalar(
@@ -463,3 +485,251 @@ class SupplierInvoiceJournalDraftService:
                 raise HTTPException(status_code=404, detail="Supplier invoice not found")
             raise HTTPException(status_code=404, detail="Supplier invoice journal draft not found")
         return draft
+
+
+    async def _lock_void_context(
+        self,
+        organization_id: str,
+        invoice_id: str,
+        draft_id: str,
+    ) -> tuple[SupplierInvoiceJournalDraft, JournalEntry, SupplierInvoice, list[SupplierInvoiceJournalDraftVoidEvent]]:
+        draft_ref = await self.session.scalar(
+            select(SupplierInvoiceJournalDraft).where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.invoice_id == invoice_id,
+                SupplierInvoiceJournalDraft.id == draft_id,
+            )
+        )
+        if draft_ref is None:
+            raise HTTPException(status_code=404, detail="Supplier invoice journal draft not found")
+
+        # Keep the same lock order as the database event trigger and the journal
+        # posting row update: journal -> invoice -> immutable source link.
+        journal = await self.session.scalar(
+            select(JournalEntry)
+            .where(
+                JournalEntry.organization_id == organization_id,
+                JournalEntry.id == draft_ref.journal_entry_id,
+            )
+            .with_for_update()
+        )
+        if journal is None:
+            raise HTTPException(status_code=409, detail="Linked journal entry is missing")
+
+        invoice = await self.session.scalar(
+            select(SupplierInvoice)
+            .where(
+                SupplierInvoice.organization_id == organization_id,
+                SupplierInvoice.id == invoice_id,
+            )
+            .with_for_update()
+        )
+        if invoice is None:
+            raise HTTPException(status_code=404, detail="Supplier invoice not found")
+
+        draft = await self.session.scalar(
+            select(SupplierInvoiceJournalDraft)
+            .where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.invoice_id == invoice_id,
+                SupplierInvoiceJournalDraft.id == draft_id,
+            )
+            .with_for_update()
+        )
+        if draft is None:
+            raise HTTPException(status_code=404, detail="Supplier invoice journal draft not found")
+
+        events = list(
+            await self.session.scalars(
+                select(SupplierInvoiceJournalDraftVoidEvent)
+                .where(
+                    SupplierInvoiceJournalDraftVoidEvent.organization_id == organization_id,
+                    SupplierInvoiceJournalDraftVoidEvent.draft_id == draft_id,
+                )
+                .order_by(SupplierInvoiceJournalDraftVoidEvent.sequence_number.asc())
+            )
+        )
+        return draft, journal, invoice, events
+
+    async def request_void(
+        self,
+        organization_id: str,
+        actor_id: str,
+        invoice_id: str,
+        draft_id: str,
+        reason: str,
+    ) -> SupplierInvoiceJournalDraftVoidEvent:
+        draft, journal, _invoice, events = await self._lock_void_context(
+            organization_id, invoice_id, draft_id
+        )
+        if journal.status != JournalEntryStatus.DRAFT:
+            raise HTTPException(status_code=409, detail="Only an unposted journal draft can be voided")
+        last_event = events[-1] if events else None
+        if last_event is not None and last_event.event_type != "VOID_REJECTED":
+            raise HTTPException(status_code=409, detail="A void request is already pending or the draft is voided")
+        if actor_id == draft.created_by:
+            raise HTTPException(status_code=403, detail="Journal draft creator cannot request its own void")
+
+        event = SupplierInvoiceJournalDraftVoidEvent(
+            id=str(uuid.uuid4()),
+            organization_id=organization_id,
+            draft_id=draft_id,
+            sequence_number=(last_event.sequence_number + 1) if last_event else 1,
+            request_id=str(uuid.uuid4()),
+            event_type="VOID_REQUESTED",
+            reason=reason.strip(),
+            actor_id=actor_id,
+        )
+        self.session.add(event)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_REQUESTED",
+                ),
+                entity_type="supplier_invoice_journal_draft",
+                entity_id=draft_id,
+                payload={
+                    "invoice_id": invoice_id,
+                    "journal_entry_id": journal.id,
+                    "event_id": event.id,
+                    "request_id": event.request_id,
+                    "sequence_number": event.sequence_number,
+                    "reason": event.reason,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise HTTPException(status_code=409, detail="Journal draft void request conflicts with its current state") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        return event
+
+    async def decide_void(
+        self,
+        organization_id: str,
+        actor_id: str,
+        invoice_id: str,
+        draft_id: str,
+        approve: bool,
+        reason: str,
+    ) -> SupplierInvoiceJournalDraftVoidEvent:
+        draft, journal, _invoice, events = await self._lock_void_context(
+            organization_id, invoice_id, draft_id
+        )
+        if journal.status != JournalEntryStatus.DRAFT:
+            raise HTTPException(status_code=409, detail="Only an unposted journal draft can receive a void decision")
+        last_event = events[-1] if events else None
+        if last_event is None or last_event.event_type != "VOID_REQUESTED":
+            raise HTTPException(status_code=409, detail="There is no pending journal draft void request")
+        if actor_id in {draft.created_by, last_event.actor_id}:
+            raise HTTPException(
+                status_code=403,
+                detail="Void decision maker must differ from the journal draft creator and requester",
+            )
+
+        event = SupplierInvoiceJournalDraftVoidEvent(
+            id=str(uuid.uuid4()),
+            organization_id=organization_id,
+            draft_id=draft_id,
+            sequence_number=last_event.sequence_number + 1,
+            request_id=last_event.request_id,
+            event_type="VOID_APPROVED" if approve else "VOID_REJECTED",
+            reason=reason.strip(),
+            actor_id=actor_id,
+        )
+        self.session.add(event)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action=(
+                        "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_APPROVED"
+                        if approve
+                        else "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_REJECTED"
+                    ),
+                ),
+                entity_type="supplier_invoice_journal_draft",
+                entity_id=draft_id,
+                payload={
+                    "invoice_id": invoice_id,
+                    "journal_entry_id": journal.id,
+                    "event_id": event.id,
+                    "request_id": event.request_id,
+                    "sequence_number": event.sequence_number,
+                    "reason": event.reason,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise HTTPException(status_code=409, detail="Journal draft void decision conflicts with its current state") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        return event
+
+    async def get_void_lifecycle(
+        self,
+        organization_id: str,
+        invoice_id: str,
+        draft_id: str,
+    ) -> dict:
+        result = await self.session.execute(
+            select(SupplierInvoiceJournalDraft, JournalEntry, SupplierInvoiceJournalDraftVoidEvent)
+            .join(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == SupplierInvoiceJournalDraft.organization_id,
+                    JournalEntry.id == SupplierInvoiceJournalDraft.journal_entry_id,
+                ),
+            )
+            .outerjoin(
+                SupplierInvoiceJournalDraftVoidEvent,
+                and_(
+                    SupplierInvoiceJournalDraftVoidEvent.organization_id == SupplierInvoiceJournalDraft.organization_id,
+                    SupplierInvoiceJournalDraftVoidEvent.draft_id == SupplierInvoiceJournalDraft.id,
+                ),
+            )
+            .where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.invoice_id == invoice_id,
+                SupplierInvoiceJournalDraft.id == draft_id,
+            )
+            .order_by(SupplierInvoiceJournalDraftVoidEvent.sequence_number.asc())
+        )
+        rows = result.all()
+        if not rows:
+            invoice_exists = await self.session.scalar(
+                select(SupplierInvoice.id).where(
+                    SupplierInvoice.organization_id == organization_id,
+                    SupplierInvoice.id == invoice_id,
+                )
+            )
+            if invoice_exists is None:
+                raise HTTPException(status_code=404, detail="Supplier invoice not found")
+            raise HTTPException(status_code=404, detail="Supplier invoice journal draft not found")
+
+        journal = rows[0][1]
+        events = [row[2] for row in rows if row[2] is not None]
+        last_event = events[-1] if events else None
+        if last_event is None or last_event.event_type == "VOID_REJECTED":
+            lifecycle_status = "ACTIVE"
+        elif last_event.event_type == "VOID_REQUESTED":
+            lifecycle_status = "VOID_REQUESTED"
+        else:
+            lifecycle_status = "VOIDED"
+
+        return {
+            "draft_id": draft_id,
+            "journal_entry_id": journal.id,
+            "journal_status": journal.status.value if hasattr(journal.status, "value") else str(journal.status),
+            "lifecycle_status": lifecycle_status,
+            "events": events,
+        }
