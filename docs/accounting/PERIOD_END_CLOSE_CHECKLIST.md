@@ -1,4 +1,4 @@
-# Period-end close checklist — v2
+# Period-end close checklist — v3
 
 ## API
 
@@ -13,7 +13,7 @@ The endpoint is read-only. It does not create a close run, mutate invoices, post
 The response separates two concepts:
 
 - `ledger_gate_passed`: the existing technical conditions enforced by `close_period` are satisfied.
-- `review_required`: at least one Accounts Payable or Treasury review item needs human attention.
+- `review_required`: at least one Accounts Receivable, Accounts Payable or Treasury review item needs human attention.
 
 Each check reports its code, scope, severity, count, pass state, whether it blocks the existing close operation, and supporting details.
 
@@ -26,6 +26,17 @@ These are the controls already enforced by the period-close service:
 3. The selected period trial balance is balanced.
 
 The checklist exposes these controls; it does not replace them.
+
+### Accounts Receivable review items
+
+The AR extension reports source-document and receipt-allocation states whose dates fall inclusively within the selected period:
+
+- `DRAFT_CUSTOMER_INVOICES`: customer invoices dated in the period that remain DRAFT and have not been issued.
+- `CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE`: receipts dated in the period whose recorded amount exceeds the sum of active allocations. An allocation with an append-only reversal is excluded from the active sum.
+
+The second check counts receipts, not money. It does not aggregate across currencies and does not assume that every unapplied amount is an error: it may represent a customer advance, a partial allocation, or work awaiting allocation. These items require review and do not block the existing close operation.
+
+FIP does not yet expose a durable customer-invoice-to-journal provenance relation. The checklist therefore does not infer accounting recognition from invoice number, journal description, or an idempotency-key string, and it makes no claim that the AR subledger is complete against the general ledger.
 
 ### Accounts Payable review items
 
@@ -48,7 +59,7 @@ These checks are based on the append-only reconciliation event histories and the
 
 ## Important operating boundary
 
-AP and Treasury checks have severity `REVIEW` and `blocks_close=false` in v2. They set `review_required=true`, but do not change `ledger_gate_passed` and do not prevent the existing close endpoint from closing a period whose ledger hard gates pass.
+AR, AP and Treasury checks have severity `REVIEW` and `blocks_close=false` in v3. They set `review_required=true`, but do not change `ledger_gate_passed` and do not prevent the existing close endpoint from closing a period whose ledger hard gates pass.
 
 This is deliberate. The repository does not yet define a formally approved accounting policy that makes every invoice-date or bank-reconciliation exception a close blocker. In particular, the endpoint does not infer an accrual, a cut-off adjustment, an accounting date, or a tax treatment. A finance reviewer must investigate the reported exceptions.
 
@@ -56,9 +67,9 @@ The checklist is calculated on demand and is not a persisted sign-off. The selec
 
 ## Not covered yet
 
-This is an AP/Treasury-aware increment, not a complete period-end close process. It does not yet assess:
+This is an AR/AP/Treasury-aware increment, not a complete period-end close process. It does not yet assess:
 
-- customer invoice issue completeness, receipt allocations, or AR subledger completeness;
+- customer invoice-to-ledger provenance and full AR subledger-to-ledger completeness;
 - bank-match journal links whose posting period differs from the bank movement period;
 - payroll, fixed assets, inventory, tax declarations, accruals, provisions, or FX revaluation;
 - independent review approval or a durable close-run snapshot.
@@ -72,4 +83,4 @@ Automated fixtures can prove query scoping and status mechanics only. They do no
 
 ## Snapshot consistency
 
-The checklist query deliberately keeps the period row, journal/ledger reconciliation, trial-balance totals, supplier-invoice exceptions and both Treasury event streams in one `SELECT`. The PostgreSQL integration contract asserts that one call emits exactly one `SELECT`. This gives the response one statement snapshot without changing the existing close-period transaction or claiming a durable close-run snapshot.
+The checklist query deliberately keeps the period row, journal/ledger reconciliation, trial-balance totals, AR source/receipt-allocation checks, supplier-invoice exceptions and both Treasury event streams in one `SELECT`. The PostgreSQL integration contract asserts that one call emits exactly one `SELECT`. This gives the response one statement snapshot without changing the existing close-period transaction or claiming a durable close-run snapshot.
