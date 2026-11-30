@@ -70,13 +70,21 @@ class SupplierInvoiceJournalDraft(Base):
     )
 
     organization_id = Column(
-        String, ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False, index=True
+        String, ForeignKey(
+            "organizations.id",
+            name="fk_supplier_invoice_journal_drafts_organization",
+            ondelete="RESTRICT",
+        ), nullable=False, index=True
     )
     invoice_id = Column(String, nullable=False, index=True)
     coding_id = Column(String, nullable=False, index=True)
     journal_entry_id = Column(String, nullable=False, index=True)
     idempotency_key = Column(String(128), nullable=False)
     request_hash = Column(String(64), nullable=False)
-    created_by = Column(String, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_by = Column(String, ForeignKey(
+        "users.id",
+        name="fk_supplier_invoice_journal_drafts_creator",
+        ondelete="RESTRICT",
+    ), nullable=False)
 
     journal_entry = relationship("JournalEntry")
