@@ -328,17 +328,19 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
                 "actor_id": actor_id,
             },
         )
+        source_content = f"statement-source-{suffix}".encode("utf-8")
         await session.execute(
             text(
                 """
                 INSERT INTO bank_statement_imports (
                     id, organization_id, treasury_bank_account_id,
                     imported_by_user_id, idempotency_key, content_hash,
-                    source_filename, format_version, row_count,
-                    imported_count, duplicate_count, status
+                    source_filename, source_content, source_size_bytes,
+                    format_version, row_count, imported_count, duplicate_count, status
                 ) VALUES (
                     :id, :organization_id, :bank_account_id, :actor_id,
                     :idempotency_key, :content_hash, 'statement.csv',
+                    :source_content, :source_size_bytes,
                     'CSV_V1', 6, 6, 0, 'COMPLETED'
                 )
                 """
@@ -349,7 +351,9 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
                 "bank_account_id": bank_account_id,
                 "actor_id": actor_id,
                 "idempotency_key": f"import-{suffix}",
-                "content_hash": "a" * 64,
+                "content_hash": hashlib.sha256(source_content).hexdigest(),
+                "source_content": source_content,
+                "source_size_bytes": len(source_content),
             },
         )
 
@@ -559,17 +563,19 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
                 "actor_id": other_actor_id,
             },
         )
+        other_source_content = f"other-statement-source-{suffix}".encode("utf-8")
         await session.execute(
             text(
                 """
                 INSERT INTO bank_statement_imports (
                     id, organization_id, treasury_bank_account_id,
                     imported_by_user_id, idempotency_key, content_hash,
-                    source_filename, format_version, row_count,
-                    imported_count, duplicate_count, status
+                    source_filename, source_content, source_size_bytes,
+                    format_version, row_count, imported_count, duplicate_count, status
                 ) VALUES (
                     :id, :organization_id, :bank_account_id, :actor_id,
                     :idempotency_key, :content_hash, 'other.csv',
+                    :source_content, :source_size_bytes,
                     'CSV_V1', 1, 1, 0, 'COMPLETED'
                 )
                 """
@@ -580,7 +586,9 @@ async def test_close_checklist_reports_latest_treasury_match_state_and_ledger_li
                 "bank_account_id": other_bank_account_id,
                 "actor_id": other_actor_id,
                 "idempotency_key": f"other-import-{suffix}",
-                "content_hash": "b" * 64,
+                "content_hash": hashlib.sha256(other_source_content).hexdigest(),
+                "source_content": other_source_content,
+                "source_size_bytes": len(other_source_content),
             },
         )
         await _insert_bank_movement(
