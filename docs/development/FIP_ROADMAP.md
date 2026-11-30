@@ -1,5 +1,7 @@
 # FIP — Engineering Roadmap to Delivery
 
+**Status convention:** `[x]` means implementation and automated tests exist on the active development/integration branch. It does not mean the work is merged into `main`, deployed, or independently validated against real accounting records.
+
 FIP is being developed as a Financial Operating System, not as a collection of CRUD screens. The delivery target is **31 December 2026**. The roadmap therefore prioritizes complete, verifiable vertical slices over breadth without executable business logic.
 
 ## Delivery principles
@@ -69,7 +71,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Confirmed customer receipt reconciliation linked to an existing POSTED journal entry
 - [x] Supplier payment -> Treasury bank-debit reconciliation (append-only proposal / confirm / reject / reverse with exact source evidence and maker-checker; general-ledger linking remains separate)
 - [ ] Supplier invoice -> accounting entry boundary
-- [ ] Supplier payment -> allocation -> general-ledger boundary
+- [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
 - [ ] Period-end control checklist
 - [x] Role separation for implemented invoice, payment, receipt and reconciliation transitions
 
@@ -138,28 +140,31 @@ CI, migrations, authorization, audit, recovery and deployment checks must be ver
 
 ## Current focus
 
-The integration branch contains both the supplier invoice/payment lifecycle and the customer receipt/Treasury lifecycle. Revision 20261130_0039 joins the two Alembic heads so the combined schema has one upgrade path. CI must prove the full migration, AP and Treasury PostgreSQL contracts, and Alembic metadata parity before this integration is considered mergeable.
+The stacked AP/Treasury integration line currently consists of PRs #147–#154. PR #147 joins the AP and Treasury migration histories at revision `20261130_0039`; #148–#150 add the supplier-payment bank-debit preview and append-only reconciliation lifecycle; #151 verifies proposal concurrency on PostgreSQL; #152 adds an append-only provenance link to an existing verified POSTED journal entry; #153 exposes the consolidated supplier-payment reconciliation status; and #154 verifies cross-domain AR/AP journal-link exclusivity under PostgreSQL concurrency.
 
-The integration exposes a read-only SupplierPayment-to-bank-debit candidate preview and an append-only supplier-payment reconciliation lifecycle. The preview searches tenant-scoped negative movements in matching account currency, reports exact amount/date or exact-reference candidates, conflicts and ambiguity, and includes the retained statement-file hash plus the exact imported source-line number/hash. Proposal requires exact amount/date/currency and complete, hash-verified source evidence. The event lifecycle supports proposal, maker-checker confirmation, rejection and reversal, with bank-transaction / supplier-payment row locks, idempotency, event sequencing, active-match uniqueness and transactional AuditLog entries. A payment cannot be reversed while a proposal or confirmation remains active. This workflow does not initiate a transfer, prove bank settlement or create a journal entry; linking to an existing verified POSTED journal entry remains a separate next step.
+The latest CI run associated with each of the eight PR heads completed successfully. These results validate the development branch contracts; they do not mean the stack has been merged, deployed, or reconciled against real business records. The aggregate feature head compares as 374 commits ahead and 3 commits behind `main`; the commits unique to `main` add the Claude Code workflow files. A consolidated draft integration PR is being prepared against the current `main` so the complete tree can be validated together.
+
+The supplier-payment preview searches tenant-scoped negative movements in matching account currency, reports exact amount/date or exact-reference candidates, conflicts and ambiguity, and carries file- and row-level source provenance. Proposal requires exact amount/date/currency and complete source evidence. The append-only event lifecycle supports proposal, maker-checker confirmation, rejection and reversal, with bank-transaction / supplier-payment row locks, idempotency, event sequencing, active-match uniqueness and transactional AuditLog entries. A payment cannot be reversed while a proposal or confirmation remains active. The ledger-link step validates the retained statement evidence, source row, journal maker-checker metadata, fiscal period and complete JournalEntryLine-to-LedgerPosting correspondence. It only links to an existing POSTED entry; it does not initiate a transfer, prove bank settlement, create or post a journal, infer counterpart accounts, or apply tax/OHADA mappings.
 
 No OHADA or tax rule is inferred by this integration. Regulatory rules remain blocked until authoritative sources and effective dates are verified.
 
 
 ### Supplier payment to posted-ledger provenance — implementation slice
 
-The supplier-payment reconciliation ledger-link slice is now implemented on a
-stacked development branch pending CI and review. It adds an append-only link
-from the latest confirmed supplier bank-debit reconciliation to an existing
-POSTED journal entry. The link validates the retained statement file hash and
-the exact imported source row, tenant, payment amount/date/currency, journal
-maker-checker metadata, fiscal-period date and the full JournalEntryLine to
-LedgerPosting correspondence. For an outgoing supplier payment, the mapped bank
-ledger account must be credited exactly once and the journal must balance to
-the bank-debit amount.
+The supplier-payment reconciliation ledger-link slice is implemented on the
+stacked integration branch and its PR-head CI run passed. It adds an append-only
+link from the latest confirmed supplier bank-debit reconciliation to an
+existing POSTED journal entry. The link validates the retained statement file
+hash and exact imported source row, tenant, payment amount/date/currency,
+journal maker-checker metadata, fiscal-period date and complete
+JournalEntryLine-to-LedgerPosting correspondence. For an outgoing supplier
+payment, the mapped bank ledger account must be credited exactly once and the
+journal must balance to the bank-debit amount.
 
 The link does not create or post a journal entry. It preserves a link chain when
-a previously linked journal is reversed, and it blocks reconciliation reversal
-until the latest linked journal entry is reversed. Customer-receipt and
-supplier-payment reconciliation link tables also guard against using the same
-journal entry in both domains. CI and review remain release gates; this work
-must not be described as merged or production-deployed until those gates pass.
+a previously linked journal is reversed, and blocks reconciliation reversal
+until the latest linked journal entry is reversed. Database guards serialize
+AR and AP claims on the shared journal-entry row and reject a cross-domain
+reuse. PR #154 adds a PostgreSQL concurrency test for that boundary. This is
+still branch-level implementation: it is not merged or production-deployed,
+and no real supplier payment has been reconciled by these tests.
