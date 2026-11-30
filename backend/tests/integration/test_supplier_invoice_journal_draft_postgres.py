@@ -663,6 +663,8 @@ async def test_void_approval_blocks_posting_and_allows_a_new_immutable_draft_ver
                         approval_event_id,
                     )
             assert immutable_error.value.sqlstate == "55000"
+    finally:
+        await conn.close()
 
 
 @pytest.mark.asyncio
