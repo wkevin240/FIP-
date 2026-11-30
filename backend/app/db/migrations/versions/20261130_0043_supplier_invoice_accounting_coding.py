@@ -228,6 +228,7 @@ def upgrade() -> None:
             v_account_type text;
             v_account_active boolean;
             v_actor_allowed boolean;
+            v_supplier_active boolean;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'Supplier invoice accounting coding history cannot be deleted'
@@ -376,6 +377,15 @@ def upgrade() -> None:
                         USING ERRCODE = '23514';
                 END IF;
 
+                SELECT is_active INTO v_supplier_active
+                  FROM suppliers
+                 WHERE organization_id = NEW.organization_id
+                   AND id = v_invoice.supplier_id;
+                IF NOT FOUND OR NOT v_supplier_active THEN
+                    RAISE EXCEPTION 'Supplier must remain active for accounting coding'
+                        USING ERRCODE = '23514';
+                END IF;
+
                 SELECT functional_currency_code INTO v_currency
                   FROM organizations
                  WHERE id = NEW.organization_id
@@ -423,6 +433,38 @@ def upgrade() -> None:
         CREATE TRIGGER trg_ap_coding_header_guard
         BEFORE INSERT OR UPDATE OR DELETE ON supplier_invoice_accounting_codings
         FOR EACH ROW EXECUTE FUNCTION fip_guard_ap_coding_header();
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION fip_guard_supplier_invoice_cancel_after_coding()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $
+        BEGIN
+            IF OLD.status::text = 'APPROVED'
+               AND NEW.status::text = 'CANCELLED'
+               AND EXISTS (
+                   SELECT 1
+                     FROM supplier_invoice_accounting_codings
+                    WHERE organization_id = OLD.organization_id
+                      AND invoice_id = OLD.id
+                      AND status IN ('DRAFT', 'APPROVED')
+               ) THEN
+                RAISE EXCEPTION 'Supplier invoice with active accounting coding cannot be cancelled'
+                    USING ERRCODE = '55000';
+            END IF;
+            RETURN NEW;
+        END;
+        $;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_supplier_invoice_cancel_after_coding
+        BEFORE UPDATE OF status ON supplier_invoices
+        FOR EACH ROW EXECUTE FUNCTION fip_guard_supplier_invoice_cancel_after_coding();
         """
     )
 
@@ -570,6 +612,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("DROP TRIGGER IF EXISTS trg_supplier_invoice_cancel_after_coding ON supplier_invoices")
+    op.execute("DROP FUNCTION IF EXISTS fip_guard_supplier_invoice_cancel_after_coding()")
     op.execute("DROP TRIGGER IF EXISTS trg_ap_coding_line_balance ON supplier_invoice_accounting_coding_lines")
     op.execute("DROP TRIGGER IF EXISTS trg_ap_coding_header_balance ON supplier_invoice_accounting_codings")
     op.execute("DROP TRIGGER IF EXISTS trg_ap_coding_line_guard ON supplier_invoice_accounting_coding_lines")
