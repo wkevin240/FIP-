@@ -304,6 +304,13 @@ class SupplierPaymentReconciliationService:
         idempotency_key: str,
     ) -> dict:
         key = self._validate_key(idempotency_key)
+        if event_type in {"REJECTED", "REVERSED"}:
+            reason = reason.strip() if isinstance(reason, str) else ""
+            if not reason:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="A nonblank reason is required for rejection or reversal",
+                )
         transaction = await self._transaction_for_update(organization_id, bank_transaction_id)
         payment = await self._payment_for_update(organization_id, payment_id)
 
