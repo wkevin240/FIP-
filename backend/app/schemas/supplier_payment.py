@@ -126,8 +126,63 @@ class SupplierPaymentAllocationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True, extra="forbid")
 
 
-class SupplierPaymentReconciliationResponse(SupplierPaymentResponse):
-    pass
+class SupplierPaymentBankMatchCandidate(BaseModel):
+    treasury_bank_account_id: str
+    bank_name: str | None
+    account_name: str
+    bank_account_active: bool
+    bank_transaction_id: str
+    source_import_id: str
+    source_format_version: str
+    source_content_hash: str
+    source_available: bool
+    transaction_date: date
+    bank_amount: Decimal = Field(lt=Decimal("0"))
+    payment_amount: Decimal = Field(gt=Decimal("0"))
+    amount_difference: Decimal
+    date_difference_days: int
+    currency_code: str
+    external_id: str
+    reference: str | None
+    reference_match: bool
+    amount_match: bool
+    date_match: bool
+    currency_match: bool
+    match_basis: Literal["REFERENCE_AMOUNT_DATE", "AMOUNT_DATE", "REFERENCE_ONLY"]
+    blockers: list[str]
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class SupplierPaymentReconciliationResponse(BaseModel):
+    payment_id: str
+    organization_id: str
+    payment_reference: str
+    payment_date: date
+    currency_code: str
+    payment_amount: Decimal = Field(gt=Decimal("0"))
+    payment_method: SupplierPaymentMethod
+    payment_reversed: bool
+    reversal_id: str | None
+    status: Literal[
+        "NOT_APPLICABLE",
+        "NO_CANDIDATE",
+        "CANDIDATE_FOUND",
+        "AMBIGUOUS",
+        "REFERENCE_CONFLICT",
+        "EVIDENCE_INCOMPLETE",
+    ]
+    candidate_count: int = Field(ge=0)
+    candidates_truncated: bool
+    candidates: list[SupplierPaymentBankMatchCandidate]
+    blockers: list[str]
+    requires_human_confirmation: Literal[True] = True
+    automatic_match_created: Literal[False] = False
+    matching_policy: str = (
+        "EXACT_NEGATIVE_BANK_AMOUNT_AND_OPERATION_DATE_IN_ACCOUNT_CURRENCY_OR_EXACT_PAYMENT_REFERENCE"
+    )
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class SupplierPaymentWorklistItem(BaseModel):
