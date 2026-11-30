@@ -2,6 +2,11 @@ from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.schema import CreateTable
+
+import app.models  # noqa: F401 - register mapped tables for DDL compilation
+from app.db.base import Base
 
 from app.api.v1.supplier_invoices import router
 from app.core.enums.users import MembershipRole
@@ -95,3 +100,13 @@ def test_supplier_invoice_accounting_coding_routes_are_registered() -> None:
     assert ("/{invoice_id}/accounting-coding", "GET") in routes
     assert ("/{invoice_id}/accounting-coding/{coding_id}/approve", "POST") in routes
     assert ("/{invoice_id}/accounting-coding/{coding_id}/reject", "POST") in routes
+
+
+
+def test_postgresql_only_coding_checks_are_not_emitted_for_sqlite() -> None:
+    table = Base.metadata.tables["supplier_invoice_accounting_codings"]
+    sqlite_ddl = str(CreateTable(table).compile(dialect=sqlite.dialect()))
+    postgres_ddl = str(CreateTable(table).compile(dialect=postgresql.dialect()))
+
+    assert "btrim" not in sqlite_ddl
+    assert "btrim" in postgres_ddl
