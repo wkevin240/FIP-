@@ -176,6 +176,7 @@ async def _insert_coding_fixture(conn: asyncpg.Connection) -> dict[str, str]:
         coding_id,
         debit_account_id,
     )
+    await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
     return {
         "organization_id": organization_id,
         "invoice_id": invoice_id,
@@ -347,7 +348,6 @@ async def test_supplier_invoice_accounting_coding_rejects_incomplete_subtotal_al
                         fixture["organization_id"],
                         fixture["coding_id"],
                     )
-                    await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
     finally:
         await conn.close()
 
