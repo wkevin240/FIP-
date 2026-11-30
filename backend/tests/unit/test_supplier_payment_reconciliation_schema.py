@@ -99,3 +99,17 @@ def test_supplier_payment_bank_preview_exposes_source_row_provenance():
 def test_supplier_payment_bank_preview_rejects_invalid_source_row_hash():
     with pytest.raises(ValidationError):
         _candidate(source_row_hash="not-a-sha256")
+
+
+def test_supplier_payment_bank_preview_can_report_missing_source_line_without_fabricating_provenance():
+    candidate = _candidate(
+        source_line_number=None,
+        source_row_hash=None,
+        source_line_status=None,
+        source_line_available=False,
+        blockers=["ORIGINAL_BANK_STATEMENT_LINE_UNAVAILABLE"],
+    )
+    assert candidate.source_line_available is False
+    assert candidate.source_line_number is None
+    assert candidate.source_row_hash is None
+    assert candidate.source_line_status is None
