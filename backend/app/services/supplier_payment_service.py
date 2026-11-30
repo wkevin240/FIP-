@@ -80,7 +80,10 @@ class SupplierPaymentService:
             await self.session.execute(
                 select(
                     SupplierPayment,
+                    SupplierPaymentReversal.id,
                     SupplierPaymentReversal.reversed_at,
+                    SupplierPaymentReversal.reason,
+                    SupplierPaymentReversal.reversed_by,
                     allocation_summary.c.allocated_amount,
                     allocation_summary.c.allocation_count,
                 )
@@ -107,7 +110,15 @@ class SupplierPaymentService:
         if row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
 
-        payment, reversed_at, allocated_raw, count_raw = row
+        (
+            payment,
+            reversal_id,
+            reversed_at,
+            reversal_reason,
+            reversed_by,
+            allocated_raw,
+            count_raw,
+        ) = row
         if reversed_at is not None:
             allocated = Decimal("0.00")
             allocation_count = 0
@@ -146,6 +157,9 @@ class SupplierPaymentService:
             "unapplied_amount": unapplied,
             "allocation_count": allocation_count,
             "reversed_at": reversed_at,
+            "reversal_id": reversal_id,
+            "reversal_reason": reversal_reason,
+            "reversed_by": reversed_by,
         }
 
     async def get(self, organization_id: str, payment_id: str) -> dict:
@@ -320,7 +334,10 @@ class SupplierPaymentService:
                 SupplierPayment,
                 Supplier.code,
                 Supplier.legal_name,
+                SupplierPaymentReversal.id,
                 SupplierPaymentReversal.reversed_at,
+                SupplierPaymentReversal.reason,
+                SupplierPaymentReversal.reversed_by,
                 allocated_expr.label("allocated_amount"),
                 allocation_summary.c.allocation_count,
                 payment_status_expr.label("payment_status"),
@@ -383,7 +400,18 @@ class SupplierPaymentService:
         page_rows = rows[:limit]
 
         items = []
-        for payment, supplier_code, supplier_name, reversed_at, allocated_raw, count_raw, payment_status in page_rows:
+        for (
+            payment,
+            supplier_code,
+            supplier_name,
+            reversal_id,
+            reversed_at,
+            reversal_reason,
+            reversed_by,
+            allocated_raw,
+            count_raw,
+            payment_status,
+        ) in page_rows:
             if reversed_at is not None:
                 allocated = Decimal("0.00")
                 unapplied = Decimal("0.00")
@@ -420,6 +448,9 @@ class SupplierPaymentService:
                     "unapplied_amount": unapplied,
                     "allocation_count": allocation_count,
                     "reversed_at": reversed_at,
+                    "reversal_id": reversal_id,
+                    "reversal_reason": reversal_reason,
+                    "reversed_by": reversed_by,
                 }
             )
 
