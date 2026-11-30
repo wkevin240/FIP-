@@ -461,7 +461,7 @@ def upgrade() -> None:
         CREATE OR REPLACE FUNCTION fip_guard_supplier_invoice_cancel_after_coding()
         RETURNS trigger
         LANGUAGE plpgsql
-        AS $
+        AS $$
         BEGIN
             IF OLD.status::text = 'APPROVED'
                AND NEW.status::text = 'CANCELLED'
@@ -477,7 +477,7 @@ def upgrade() -> None:
             END IF;
             RETURN NEW;
         END;
-        $;
+        $$;
         """
     )
     op.execute(
