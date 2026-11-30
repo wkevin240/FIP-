@@ -3023,7 +3023,7 @@ async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_jour
                     return "supplier", backend_pid, exc.status_code
 
         tasks = [
-            asyncio.create_task(link_customer()),
+            asyncio.create_task(link_customer_receipt()),
             asyncio.create_task(link_supplier_payment()),
         ]
         ready_items = [await asyncio.wait_for(ready.get(), timeout=8) for _ in range(2)]
