@@ -77,7 +77,10 @@ async def test_functional_currency_constraints_and_triggers_are_deployed() -> No
             "trg_organization_functional_currency_guard",
             "trg_journal_entry_lock_organization",
         }
-        assert "historical journal currency cannot be inferred" not in (
+        assert "immutable once configured" in (
+            triggers["trg_organization_functional_currency_guard"]["function_definition"].lower()
+        )
+        assert "before the first journal entry" in (
             triggers["trg_organization_functional_currency_guard"]["function_definition"].lower()
         )
         assert "for update" in (
