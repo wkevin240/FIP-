@@ -8,6 +8,11 @@ from app.core.enums.accounting import FiscalPeriodStatus
 from app.models import Organization
 from app.models.audit.audit_log import AuditLog
 from app.models.accounting.account import Account
+from app.models.customer import Customer
+from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.customer_receipt import CustomerReceipt
+from app.models.customer_receipt_allocation import CustomerReceiptAllocation
+from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine, JournalEntryStatus
@@ -413,3 +418,235 @@ def test_close_checklist_route_is_registered():
 
     expected_path = "/api/v1/accounting/fiscal-periods/{period_id}/close-checklist"
     assert any(route.path == expected_path for route in app.routes)
+
+
+@pytest.mark.asyncio
+async def test_close_checklist_reports_ar_draft_invoices_and_net_unapplied_receipts(
+    db_session,
+):
+    organization_id = "org-period-close-checklist-ar"
+    creator = User(
+        id="close-checklist-ar-creator",
+        email="close-checklist-ar-creator@example.invalid",
+        hashed_password="test-only-hash",
+    )
+    issuer = User(
+        id="close-checklist-ar-issuer",
+        email="close-checklist-ar-issuer@example.invalid",
+        hashed_password="test-only-hash",
+    )
+    reverser = User(
+        id="close-checklist-ar-reverser",
+        email="close-checklist-ar-reverser@example.invalid",
+        hashed_password="test-only-hash",
+    )
+    organization = Organization(id=organization_id, name="AR close checklist fixture")
+    customer = Customer(
+        id="close-checklist-ar-customer",
+        organization_id=organization_id,
+        code="AR-CHECKLIST",
+        legal_name="AR close checklist customer fixture",
+        created_by=creator.id,
+        updated_by=creator.id,
+    )
+    year = FiscalYear(
+        id="close-checklist-ar-year",
+        organization_id=organization_id,
+        name="2026",
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 12, 31),
+    )
+    period = FiscalPeriod(
+        id="close-checklist-ar-january",
+        organization_id=organization_id,
+        fiscal_year_id=year.id,
+        name="January",
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 31),
+    )
+
+    def customer_invoice(invoice_id: str, invoice_date: date, status: CustomerInvoiceStatus):
+        issued = status == CustomerInvoiceStatus.ISSUED
+        return CustomerInvoice(
+            id=invoice_id,
+            organization_id=organization_id,
+            customer_id=customer.id,
+            invoice_number=invoice_id,
+            invoice_date=invoice_date,
+            due_date=invoice_date.replace(day=min(invoice_date.day + 5, 28)),
+            currency_code="XAF",
+            subtotal=Decimal("100.00"),
+            tax_amount=Decimal("0.00"),
+            total_amount=Decimal("100.00"),
+            status=status,
+            issued_at=datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc) if issued else None,
+            issued_by=issuer.id if issued else None,
+            created_by=creator.id,
+            updated_by=issuer.id if issued else creator.id,
+        )
+
+    draft_invoice = customer_invoice(
+        "close-checklist-ar-draft-invoice",
+        date(2026, 1, 10),
+        CustomerInvoiceStatus.DRAFT,
+    )
+    reversed_invoice = customer_invoice(
+        "close-checklist-ar-reversed-invoice",
+        date(2026, 1, 11),
+        CustomerInvoiceStatus.ISSUED,
+    )
+    fully_allocated_invoice = customer_invoice(
+        "close-checklist-ar-full-invoice",
+        date(2026, 1, 12),
+        CustomerInvoiceStatus.ISSUED,
+    )
+    partially_allocated_invoice = customer_invoice(
+        "close-checklist-ar-partial-invoice",
+        date(2026, 1, 13),
+        CustomerInvoiceStatus.ISSUED,
+    )
+
+    unallocated_receipt = CustomerReceipt(
+        id="close-checklist-ar-unallocated-receipt",
+        organization_id=organization_id,
+        customer_id=customer.id,
+        receipt_number="AR-UNALLOCATED",
+        receipt_date=date(2026, 1, 15),
+        currency_code="XAF",
+        amount=Decimal("100.00"),
+        created_by=creator.id,
+    )
+    reversed_receipt = CustomerReceipt(
+        id="close-checklist-ar-reversed-receipt",
+        organization_id=organization_id,
+        customer_id=customer.id,
+        receipt_number="AR-REVERSED",
+        receipt_date=date(2026, 1, 16),
+        currency_code="XAF",
+        amount=Decimal("100.00"),
+        created_by=creator.id,
+    )
+    fully_allocated_receipt = CustomerReceipt(
+        id="close-checklist-ar-full-receipt",
+        organization_id=organization_id,
+        customer_id=customer.id,
+        receipt_number="AR-FULL",
+        receipt_date=date(2026, 1, 17),
+        currency_code="XAF",
+        amount=Decimal("100.00"),
+        created_by=creator.id,
+    )
+    partially_allocated_receipt = CustomerReceipt(
+        id="close-checklist-ar-partial-receipt",
+        organization_id=organization_id,
+        customer_id=customer.id,
+        receipt_number="AR-PARTIAL",
+        receipt_date=date(2026, 1, 18),
+        currency_code="XAF",
+        amount=Decimal("100.00"),
+        created_by=creator.id,
+    )
+    outside_period_receipt = CustomerReceipt(
+        id="close-checklist-ar-outside-receipt",
+        organization_id=organization_id,
+        customer_id=customer.id,
+        receipt_number="AR-OUTSIDE",
+        receipt_date=date(2026, 2, 1),
+        currency_code="XAF",
+        amount=Decimal("50.00"),
+        created_by=creator.id,
+    )
+
+    def allocation(
+        allocation_id: str,
+        receipt: CustomerReceipt,
+        invoice: CustomerInvoice,
+        amount: str,
+    ):
+        return CustomerReceiptAllocation(
+            id=allocation_id,
+            organization_id=organization_id,
+            receipt_id=receipt.id,
+            invoice_id=invoice.id,
+            customer_id=customer.id,
+            amount=Decimal(amount),
+            idempotency_key=f"key-{allocation_id}",
+            idempotency_hash="a" * 64,
+            allocated_by=creator.id,
+            allocated_at=datetime(2026, 1, 20, 10, 0, tzinfo=timezone.utc),
+        )
+
+    reversed_allocation = allocation(
+        "close-checklist-ar-reversed-allocation",
+        reversed_receipt,
+        reversed_invoice,
+        "100.00",
+    )
+    fully_allocated = allocation(
+        "close-checklist-ar-full-allocation",
+        fully_allocated_receipt,
+        fully_allocated_invoice,
+        "100.00",
+    )
+    partially_allocated = allocation(
+        "close-checklist-ar-partial-allocation",
+        partially_allocated_receipt,
+        partially_allocated_invoice,
+        "40.00",
+    )
+    reversal = CustomerReceiptAllocationReversal(
+        id="close-checklist-ar-allocation-reversal",
+        organization_id=organization_id,
+        allocation_id=reversed_allocation.id,
+        receipt_id=reversed_receipt.id,
+        invoice_id=reversed_invoice.id,
+        customer_id=customer.id,
+        amount=Decimal("100.00"),
+        reason="Test reversal; allocation remains in history",
+        reversed_by=reverser.id,
+        reversed_at=datetime(2026, 1, 21, 10, 0, tzinfo=timezone.utc),
+    )
+
+    db_session.add_all(
+        [
+            organization,
+            creator,
+            issuer,
+            reverser,
+            customer,
+            year,
+            period,
+            draft_invoice,
+            reversed_invoice,
+            fully_allocated_invoice,
+            partially_allocated_invoice,
+            unallocated_receipt,
+            reversed_receipt,
+            fully_allocated_receipt,
+            partially_allocated_receipt,
+            outside_period_receipt,
+            reversed_allocation,
+            fully_allocated,
+            partially_allocated,
+            reversal,
+        ]
+    )
+    await db_session.commit()
+
+    checklist = await FiscalPeriodService(db_session).close_checklist(
+        organization_id,
+        period.id,
+    )
+    response = FiscalPeriodCloseChecklistResponse.model_validate(checklist)
+    checks = {check.code: check for check in response.checks}
+
+    assert response.ledger_gate_passed is True
+    assert response.review_required is True
+    assert checks["DRAFT_CUSTOMER_INVOICES"].count == 1
+    assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"].count == 3
+    assert checks["DRAFT_CUSTOMER_INVOICES"].scope == "ACCOUNTS_RECEIVABLE"
+    assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"].scope == "ACCOUNTS_RECEIVABLE"
+    assert checks["DRAFT_CUSTOMER_INVOICES"].blocks_close is False
+    assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"].blocks_close is False
+    assert all(check.passed for check in response.checks if check.severity == "BLOCKER")
+

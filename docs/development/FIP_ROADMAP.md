@@ -74,7 +74,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Supplier invoice manual accounting-coding proposal with explicit tenant accounts and maker-checker (branch-only; no journal is created or posted)
 - [x] Supplier invoice -> balanced DRAFT journal -> POSTED ledger path through the shared posting service, with append-only maker-checker void and controlled replacement; PostgreSQL tests cover posting after rejection and blocking pending/approved voids (branch-level; no real-record validation)
 - [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
-- [ ] Period-end control checklist (AP/Treasury read-only v2 implemented on the stacked branch; AR invoice/receipt-allocation completeness, bank-link cut-off, tax and independent sign-off remain open)
+- [ ] Period-end control checklist (AR/AP/Treasury read-only v3 implemented on the stacked branch; AR invoice-to-ledger provenance, bank-link cut-off, tax and independent sign-off remain open)
 - [x] Role separation for implemented invoice, payment, receipt and reconciliation transitions
 
 The AP and Treasury migration histories are joined by 20261130_0039. This is a schema-history convergence point; it does not itself create a supplier-payment bank match or a supplier-payment journal entry.
@@ -210,13 +210,19 @@ FX conversion.
 
 PR #163 now provides the full invoice-to-ledger HTTP proof: invoice creation and approval, manual coding and independent approval, source-linked journal draft creation and shared ledger posting. Its master data and open period remain rollback-scoped PostgreSQL fixtures. This proves workflow mechanics, not real-company account classification, tax treatment, bank settlement or production deployment.
 
-### Period-end close checklist — AP/Treasury review extension
+### Period-end close checklist — AR/AP/Treasury review extension
 
-PR #164 adds the read-only `GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` endpoint and its first AP review controls. The Treasury extension on the current stacked branch adds two further read-only checks: imported bank movements without a latest confirmed customer-receipt or supplier-payment reconciliation, and confirmed matches without a linked journal currently in POSTED status. These are movement counts derived from tenant-scoped append-only event histories and ledger-link tables; no cross-currency amounts are aggregated.
+PR #164 adds the read-only `GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` endpoint and its first AP review controls. PR #165 extends it with Treasury review counts for imported bank movements without a latest confirmed customer-receipt or supplier-payment reconciliation and confirmed matches without a linked journal currently in POSTED status. PR #166 consolidates the period, general-ledger, AP and Treasury reads into one SQL statement snapshot. The current AR increment adds review counts for customer invoices still in DRAFT and customer receipts with an unapplied balance after excluding reversed allocations.
 
-The existing close gate is intentionally unchanged. AP and Treasury exceptions set `review_required` but are not hard blockers pending formally approved cut-off and reconciliation policies. The checklist remains on-demand, not a persisted sign-off; its period, GL, AP and Treasury controls are now read by one SQL statement and therefore share one PostgreSQL statement snapshot. This does not lock the period or prevent later activity. Customer invoice issue and receipt-allocation completeness, bank-link posting-period cut-off, payroll, tax, fixed assets, inventory, FX revaluation and independent close approval remain open. No OHADA/SYSCOHADA or tax rule is inferred.
+The existing close gate is intentionally unchanged. AR, AP and Treasury exceptions set `review_required` but are not hard blockers. The checklist remains on-demand, not a persisted sign-off; its period, GL and subledger controls are read by one SQL statement and share one PostgreSQL statement snapshot. This does not lock the period or prevent later activity. The customer-invoice accounting-entry path does not yet persist a dedicated source-to-journal link, so no AR invoice-to-ledger completeness claim is made and no reference/idempotency-string inference is used. Bank-link posting-period cut-off, payroll, tax, fixed assets, inventory, FX revaluation and independent close approval remain open. No OHADA/SYSCOHADA or tax rule is inferred.
 
 
 ### Period-close checklist snapshot consistency
 
 The AP/Treasury close checklist has been refactored to return the selected period, GL reconciliation, trial-balance totals and subledger review counts from one SQL statement. A PostgreSQL integration test asserts the one-SELECT contract. This removes the prior mixed-statement snapshot limitation but is not a durable close run, a period lock, or an independent sign-off.
+
+### AR close-review evidence — current increment
+
+The checklist adds `DRAFT_CUSTOMER_INVOICES` and `CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE` as REVIEW-only checks. The receipt count uses the same active-allocation semantics as the customer receipt repository: a full allocation reversal removes that allocation from the active sum. Counts are per receipt and do not aggregate different currencies. These signals do not classify customer advances as errors and do not block period closure.
+
+The current customer invoice accounting-entry service creates a journal entry but does not persist a dedicated invoice-to-journal provenance record. Until that relationship is implemented with tenant-scoped database integrity and tests, the close checklist must not infer AR recognition from invoice number, journal description, or an idempotency-key convention.
