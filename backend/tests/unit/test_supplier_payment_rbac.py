@@ -11,3 +11,35 @@ def test_supplier_payment_permissions_preserve_maker_checker_boundary():
     assert not PermissionService.role_allows(MembershipRole.MANAGER.value, "supplier_payment:create")
     assert PermissionService.role_allows(MembershipRole.AUDITOR.value, "supplier_payment:read")
     assert not PermissionService.role_allows(MembershipRole.AUDITOR.value, "supplier_payment:allocate")
+
+
+
+def test_supplier_payment_reconciliation_permissions_separate_proposal_from_decision():
+    assert PermissionService.role_allows("ACCOUNTANT", "supplier_payment_reconciliation:read")
+    assert PermissionService.role_allows("ACCOUNTANT", "supplier_payment_reconciliation:propose")
+    assert not PermissionService.role_allows("ACCOUNTANT", "supplier_payment_reconciliation:decide")
+    assert not PermissionService.role_allows("ACCOUNTANT", "supplier_payment_reconciliation:reverse")
+
+    assert PermissionService.role_allows("MANAGER", "supplier_payment_reconciliation:read")
+    assert not PermissionService.role_allows("MANAGER", "supplier_payment_reconciliation:propose")
+    assert PermissionService.role_allows("MANAGER", "supplier_payment_reconciliation:decide")
+    assert PermissionService.role_allows("MANAGER", "supplier_payment_reconciliation:reverse")
+
+    assert PermissionService.role_allows("AUDITOR", "supplier_payment_reconciliation:read")
+    assert not PermissionService.role_allows("AUDITOR", "supplier_payment_reconciliation:propose")
+    assert not PermissionService.role_allows("AUDITOR", "supplier_payment_reconciliation:decide")
+    assert not PermissionService.role_allows("AUDITOR", "supplier_payment_reconciliation:reverse")
+
+
+def test_supplier_payment_reconciliation_routes_are_registered():
+    from app.api.v1.router import api_router
+
+    expected = {
+        "/supplier-payments/{payment_id}/reconciliation/proposals",
+        "/supplier-payments/{payment_id}/reconciliation/transactions/{bank_transaction_id}/proposals/{proposal_id}/confirm",
+        "/supplier-payments/{payment_id}/reconciliation/transactions/{bank_transaction_id}/proposals/{proposal_id}/reject",
+        "/supplier-payments/{payment_id}/reconciliation/transactions/{bank_transaction_id}/confirmations/{confirmation_event_id}/reversal",
+        "/supplier-payments/{payment_id}/reconciliation/events",
+    }
+    registered = {route.path for route in api_router.routes}
+    assert expected.issubset(registered)
