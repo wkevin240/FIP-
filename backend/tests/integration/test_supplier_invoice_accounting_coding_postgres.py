@@ -92,7 +92,6 @@ async def _insert_coding_fixture(conn: asyncpg.Connection) -> dict[str, str]:
         supplier_id,
         f"INV-{invoice_id[:8]}",
         invoice_creator,
-        invoice_approver,
     )
 
     await conn.execute(
