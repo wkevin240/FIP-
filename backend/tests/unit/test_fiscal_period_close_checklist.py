@@ -2,6 +2,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import func, select
 
 from app.core.enums.accounting import FiscalPeriodStatus
 from app.models import Organization
@@ -332,6 +333,8 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         period=february,
         creator=creator,
         approver=approver,
+        journal_creator=journal_creator,
+        journal_poster=journal_poster,
         debit_account=debit_account,
         payable_account=payable_account,
         amount=Decimal("100.00"),
