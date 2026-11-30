@@ -530,11 +530,13 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
     fixture_key: str,
 ) -> None:
     setup = await _connection()
-    fixture_transaction = setup.transaction()
-    await fixture_transaction.start()
-    fixture = await _insert_coding_fixture(setup)
-    await fixture_transaction.commit()
-    await setup.close()
+    try:
+        fixture_transaction = setup.transaction()
+        await fixture_transaction.start()
+        fixture = await _insert_coding_fixture(setup)
+        await fixture_transaction.commit()
+    finally:
+        await setup.close()
 
     locker = await _connection()
     decider = await _connection()
@@ -542,8 +544,11 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
     lock_transaction = locker.transaction()
     decision_transaction = decider.transaction()
     decision_task: asyncio.Task | None = None
+    lock_started = False
+    decision_started = False
     try:
         await lock_transaction.start()
+        lock_started = True
         target_id = fixture[fixture_key]
         locked = await locker.fetchrow(
             f"SELECT id FROM {table_name} WHERE organization_id = $1 AND id = $2 FOR UPDATE",
@@ -558,6 +563,7 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
         )
 
         await decision_transaction.start()
+        decision_started = True
         waiting_pid = await decider.fetchval("SELECT pg_backend_pid()")
         decision_task = asyncio.create_task(
             decider.execute(
@@ -575,11 +581,13 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
         blocked = await _wait_for_lock_wait(observer, waiting_pid)
         if not blocked:
             await lock_transaction.rollback()
+            lock_started = False
             try:
                 await decision_task
             except asyncpg.PostgresError:
                 pass
             await decision_transaction.rollback()
+            decision_started = False
             pytest.fail(
                 f"Coding approval did not wait for concurrent {target_name} deactivation"
             )
@@ -587,11 +595,13 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
         # Once the deactivation commits, the waiting database guard must observe
         # the inactive row and reject the approval rather than approve stale evidence.
         await lock_transaction.commit()
+        lock_started = False
         with pytest.raises(asyncpg.PostgresError) as decision_error:
             await decision_task
         assert decision_error.value.sqlstate == "23514"
         assert "active" in str(decision_error.value).lower()
         await decision_transaction.rollback()
+        decision_started = False
 
         persisted_status = await observer.fetchval(
             """
@@ -616,9 +626,9 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
                 await decision_task
             except BaseException:
                 pass
-        if decision_transaction.is_active():
+        if decision_started:
             await decision_transaction.rollback()
-        if lock_transaction.is_active():
+        if lock_started:
             await lock_transaction.rollback()
         await locker.close()
         await decider.close()
