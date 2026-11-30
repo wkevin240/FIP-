@@ -206,3 +206,17 @@ posting audit event. This remains branch-level implementation: it is not
 merged, deployed or verified against real supplier invoices. It does not
 calculate VAT, determine deductibility, infer OHADA account mappings or perform
 FX conversion.
+
+
+The next API-level proof is tracked in PR #163. Its PostgreSQL integration
+scenario creates and approves the supplier invoice through authenticated HTTP,
+creates and independently approves the explicit accounting coding through
+HTTP, generates the source-linked journal draft, posts it through the shared
+journal endpoint, and checks the persisted source link, LedgerPosting rows and
+AuditLog chain. Master data and the open period remain rollback-scoped test
+fixtures. This narrows the gap between the earlier PR #162 test (which seeded
+the approved invoice/coding fixtures directly) and a complete invoice-to-ledger
+API workflow. It still does not verify real-company account classification,
+tax treatment, bank settlement or production deployment. PR #163 is a branch
+candidate until its CI and dependency chain have been reviewed; do not treat
+this test as evidence that the stacked AP/Treasury changes are merged.
