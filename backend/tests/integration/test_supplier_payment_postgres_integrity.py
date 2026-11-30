@@ -754,7 +754,8 @@ async def test_concurrent_same_key_supplier_payment_reversal_returns_one_persist
     arrivals = 0
 
     try:
-        await lock_transaction.start()
+        # Commit the fixture rows first so the service sessions can see the
+        # payment; then hold its row lock to queue both reversal requests.
         await blocker.execute(
             "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
             organization_id,
@@ -797,6 +798,7 @@ async def test_concurrent_same_key_supplier_payment_reversal_returns_one_persist
             f"payment-create-key-{suffix}",
             creator_id,
         )
+        await lock_transaction.start()
         await blocker.fetchrow(
             "SELECT id FROM supplier_payments WHERE organization_id=$1 AND id=$2 FOR UPDATE",
             organization_id,
