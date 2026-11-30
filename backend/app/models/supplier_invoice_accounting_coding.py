@@ -64,11 +64,11 @@ class SupplierInvoiceAccountingCoding(Base):
             "(status = 'REJECTED' AND decided_by IS NOT NULL AND decided_at IS NOT NULL "
             "AND decision_reason IS NOT NULL AND btrim(decision_reason) <> '')",
             name="ck_supplier_invoice_accounting_codings_decision_metadata",
-        ),
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(
             "length(btrim(idempotency_key)) > 0",
             name="ck_supplier_invoice_accounting_codings_idempotency_not_blank",
-        ),
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(
             "request_hash ~ '^[0-9a-f]{64}$'",
             name="ck_supplier_invoice_accounting_codings_request_hash_sha256",
