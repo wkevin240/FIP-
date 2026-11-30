@@ -355,3 +355,113 @@ def test_journal_draft_void_contract_normalizes_reason() -> None:
         reason="  Approved after review  ",
     )
     assert decision.reason == "Approved after review"
+
+
+@pytest.mark.asyncio
+async def test_request_void_appends_reasoned_event_and_audit() -> None:
+    draft_ref = SimpleNamespace(journal_entry_id="journal-1")
+    journal = SimpleNamespace(status=JournalEntryStatus.DRAFT, id="journal-1")
+    invoice = SimpleNamespace(id="invoice-1")
+    draft = SimpleNamespace(id="draft-1", created_by="draft-creator")
+    session = FakeSession(
+        scalar_values=[draft_ref, journal, invoice, draft],
+        scalar_rows=[],
+    )
+    service = SupplierInvoiceJournalDraftService(session)
+    service.audit_repository.append = AsyncMock()
+
+    event = await service.request_void(
+        "org-1",
+        "requester",
+        "invoice-1",
+        "draft-1",
+        "  Correct the accounting date  ",
+    )
+
+    assert event.event_type == "VOID_REQUESTED"
+    assert event.sequence_number == 1
+    assert event.reason == "Correct the accounting date"
+    assert event.actor_id == "requester"
+    session.flush.assert_awaited_once()
+    session.commit.assert_awaited_once()
+    assert service.audit_repository.append.await_args.args[0].action == (
+        "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_REQUESTED"
+    )
+
+
+@pytest.mark.asyncio
+async def test_decide_void_appends_approval_as_a_distinct_actor() -> None:
+    draft_ref = SimpleNamespace(journal_entry_id="journal-1")
+    journal = SimpleNamespace(status=JournalEntryStatus.DRAFT, id="journal-1")
+    invoice = SimpleNamespace(id="invoice-1")
+    draft = SimpleNamespace(id="draft-1", created_by="draft-creator")
+    request_event = SimpleNamespace(
+        sequence_number=1,
+        request_id="request-1",
+        event_type="VOID_REQUESTED",
+        actor_id="requester",
+    )
+    session = FakeSession(
+        scalar_values=[draft_ref, journal, invoice, draft],
+        scalar_rows=[request_event],
+    )
+    service = SupplierInvoiceJournalDraftService(session)
+    service.audit_repository.append = AsyncMock()
+
+    event = await service.decide_void(
+        "org-1",
+        "manager",
+        "invoice-1",
+        "draft-1",
+        True,
+        "  Approved after independent review  ",
+    )
+
+    assert event.event_type == "VOID_APPROVED"
+    assert event.sequence_number == 2
+    assert event.request_id == "request-1"
+    assert event.reason == "Approved after independent review"
+    assert event.actor_id == "manager"
+    session.flush.assert_awaited_once()
+    session.commit.assert_awaited_once()
+    assert service.audit_repository.append.await_args.args[0].action == (
+        "SUPPLIER_INVOICE_JOURNAL_DRAFT_VOID_APPROVED"
+    )
+
+
+@pytest.mark.asyncio
+async def test_draft_creator_cannot_request_or_decide_own_void() -> None:
+    draft_ref = SimpleNamespace(journal_entry_id="journal-1")
+    journal = SimpleNamespace(status=JournalEntryStatus.DRAFT, id="journal-1")
+    invoice = SimpleNamespace(id="invoice-1")
+    draft = SimpleNamespace(id="draft-1", created_by="draft-creator")
+
+    request_session = FakeSession(
+        scalar_values=[draft_ref, journal, invoice, draft],
+        scalar_rows=[],
+    )
+    request_service = SupplierInvoiceJournalDraftService(request_session)
+    with pytest.raises(HTTPException) as request_error:
+        await request_service.request_void(
+            "org-1", "draft-creator", "invoice-1", "draft-1", "Correction required"
+        )
+    assert request_error.value.status_code == 403
+    request_session.commit.assert_not_awaited()
+
+    request_event = SimpleNamespace(
+        sequence_number=1,
+        request_id="request-1",
+        event_type="VOID_REQUESTED",
+        actor_id="requester",
+    )
+    decision_session = FakeSession(
+        scalar_values=[draft_ref, journal, invoice, draft],
+        scalar_rows=[request_event],
+    )
+    decision_service = SupplierInvoiceJournalDraftService(decision_session)
+    with pytest.raises(HTTPException) as decision_error:
+        await decision_service.decide_void(
+            "org-1", "draft-creator", "invoice-1", "draft-1", True, "Cannot self-approve"
+        )
+    assert decision_error.value.status_code == 403
+    decision_session.commit.assert_not_awaited()
