@@ -130,6 +130,7 @@ def upgrade() -> None:
         AS $$
         DECLARE
             v_event supplier_payment_bank_reconciliation_events%ROWTYPE;
+            v_proposal_event supplier_payment_bank_reconciliation_events%ROWTYPE;
             v_latest_event supplier_payment_bank_reconciliation_events%ROWTYPE;
             v_transaction bank_transactions%ROWTYPE;
             v_payment supplier_payments%ROWTYPE;
@@ -177,6 +178,18 @@ def upgrade() -> None:
              FOR UPDATE;
             IF NOT FOUND OR v_event.event_type <> 'CONFIRMED' THEN
                 RAISE EXCEPTION 'Supplier ledger link requires a confirmed reconciliation event'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            SELECT * INTO v_proposal_event
+              FROM supplier_payment_bank_reconciliation_events
+             WHERE organization_id = NEW.organization_id
+               AND bank_transaction_id = v_transaction.id
+               AND id = v_event.previous_event_id
+             FOR SHARE;
+            IF NOT FOUND OR v_proposal_event.event_type <> 'PROPOSED'
+               OR v_proposal_event.evidence_json IS NULL THEN
+                RAISE EXCEPTION 'Confirmed supplier reconciliation has no proposal evidence'
                     USING ERRCODE = '23514';
             END IF;
 
@@ -347,6 +360,24 @@ def upgrade() -> None:
                OR NEW.evidence_json::jsonb #>> '{bank,source_content_hash}' IS DISTINCT FROM v_import.content_hash
                OR NEW.evidence_json::jsonb #>> '{bank,source_line_number}' IS DISTINCT FROM v_line.line_number::text
                OR NEW.evidence_json::jsonb #>> '{bank,source_row_hash}' IS DISTINCT FROM v_line.row_hash
+               OR v_proposal_event.evidence_json::jsonb #>> '{payment,payment_id}' IS DISTINCT FROM v_payment.id
+               OR v_proposal_event.evidence_json::jsonb #>> '{payment,supplier_id}' IS DISTINCT FROM v_payment.supplier_id
+               OR v_proposal_event.evidence_json::jsonb #>> '{payment,supplier_code_snapshot}' IS DISTINCT FROM v_payment.supplier_code_snapshot
+               OR v_proposal_event.evidence_json::jsonb #>> '{payment,supplier_name_snapshot}' IS DISTINCT FROM v_payment.supplier_name_snapshot
+               OR v_proposal_event.evidence_json::jsonb #>> '{payment,payment_reference}' IS DISTINCT FROM v_payment.payment_reference
+               OR v_proposal_event.evidence_json::jsonb #>> '{payment,payment_date}' IS DISTINCT FROM v_payment.payment_date::text
+               OR (v_proposal_event.evidence_json::jsonb #>> '{payment,amount}')::numeric IS DISTINCT FROM v_payment.amount
+               OR v_proposal_event.evidence_json::jsonb #>> '{payment,currency_code}' IS DISTINCT FROM v_payment.currency_code
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,bank_transaction_id}' IS DISTINCT FROM v_transaction.id
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,treasury_bank_account_id}' IS DISTINCT FROM v_transaction.treasury_bank_account_id
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,transaction_date}' IS DISTINCT FROM v_transaction.transaction_date::text
+               OR (v_proposal_event.evidence_json::jsonb #>> '{bank,amount}')::numeric IS DISTINCT FROM v_transaction.amount
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,currency_code}' IS DISTINCT FROM v_bank_account.currency_code
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,source_import_id}' IS DISTINCT FROM v_import.id
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,source_format_version}' IS DISTINCT FROM v_import.format_version
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,source_content_hash}' IS DISTINCT FROM v_import.content_hash
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,source_line_number}' IS DISTINCT FROM v_line.line_number::text
+               OR v_proposal_event.evidence_json::jsonb #>> '{bank,source_row_hash}' IS DISTINCT FROM v_line.row_hash
                OR NEW.evidence_json::jsonb #>> '{journal_entry,id}' IS DISTINCT FROM v_entry.id
                OR NEW.evidence_json::jsonb #>> '{journal_entry,entry_date}' IS DISTINCT FROM v_entry.entry_date::text
                OR NEW.evidence_json::jsonb #>> '{journal_entry,status}' IS DISTINCT FROM v_entry.status::text
