@@ -269,7 +269,7 @@ async def test_supplier_invoice_accounting_coding_is_tenant_scoped_and_immutable
                 fixture["coding_id"],
             )
 
-            with pytest.raises(asyncpg.PostgresError, match="details are immutable"):
+            with pytest.raises(asyncpg.PostgresError, match="Only a DRAFT coding"):
                 async with conn.transaction():
                     await conn.execute(
                         """
