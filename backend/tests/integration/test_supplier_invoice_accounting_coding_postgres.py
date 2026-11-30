@@ -1,0 +1,323 @@
+import os
+import uuid
+
+import asyncpg
+import pytest
+
+
+async def _connection() -> asyncpg.Connection:
+    return await asyncpg.connect(
+        host=os.getenv("POSTGRES_SERVER", "localhost"),
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        user=os.getenv("POSTGRES_USER", "fip_user"),
+        password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+
+
+async def _insert_user(conn: asyncpg.Connection, organization_id: str, role: str, label: str) -> str:
+    user_id = str(uuid.uuid4())
+    await conn.execute(
+        """
+        INSERT INTO users (id, email, full_name, hashed_password, is_active, is_superuser, created_at, updated_at)
+        VALUES ($1, $2, $3, 'test-only-hash', true, false, now(), now())
+        """,
+        user_id,
+        f"{label}-{user_id}@example.invalid",
+        label,
+    )
+    await conn.execute(
+        """
+        INSERT INTO organization_memberships (
+            id, user_id, organization_id, role, is_active, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, true, now(), now())
+        """,
+        str(uuid.uuid4()),
+        user_id,
+        organization_id,
+        role,
+    )
+    return user_id
+
+
+async def _insert_coding_fixture(conn: asyncpg.Connection) -> dict[str, str]:
+    organization_id = str(uuid.uuid4())
+    await conn.execute(
+        """
+        INSERT INTO organizations (
+            id, name, is_active, functional_currency_code, created_at, updated_at
+        )
+        VALUES ($1, $2, true, 'XAF', now(), now())
+        """,
+        organization_id,
+        f"ap-coding-test-{organization_id}",
+    )
+    invoice_creator = await _insert_user(conn, organization_id, "ACCOUNTANT", "invoice-creator")
+    invoice_approver = await _insert_user(conn, organization_id, "MANAGER", "invoice-approver")
+    coding_creator = await _insert_user(conn, organization_id, "ACCOUNTANT", "coding-creator")
+    coding_reviewer = await _insert_user(conn, organization_id, "MANAGER", "coding-reviewer")
+
+    supplier_id = str(uuid.uuid4())
+    await conn.execute(
+        """
+        INSERT INTO suppliers (
+            id, organization_id, code, legal_name, is_active,
+            created_by, updated_by, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, 'Test-only supplier fixture', true, $4, $4, now(), now())
+        """,
+        supplier_id,
+        organization_id,
+        f"SUP-{supplier_id[:8].upper()}",
+        invoice_creator,
+    )
+
+    invoice_id = str(uuid.uuid4())
+    await conn.execute(
+        """
+        INSERT INTO supplier_invoices (
+            id, organization_id, supplier_id, invoice_number, invoice_date, due_date,
+            currency_code, subtotal, tax_amount, total_amount, description, status,
+            created_by, updated_by, approved_by, approved_at, created_at, updated_at
+        )
+        VALUES (
+            $1, $2, $3, $4, DATE '2026-11-01', DATE '2026-11-30',
+            'XAF', 100.00, 18.00, 118.00, 'test-only invoice fixture', 'APPROVED',
+            $5, $5, $6, now(), now(), now()
+        )
+        """,
+        invoice_id,
+        organization_id,
+        supplier_id,
+        f"INV-{invoice_id[:8]}",
+        invoice_creator,
+        invoice_approver,
+    )
+
+    payable_account_id = str(uuid.uuid4())
+    debit_account_id = str(uuid.uuid4())
+    tax_account_id = str(uuid.uuid4())
+    for account_id, code, account_type in (
+        (payable_account_id, "AP-TEST", "LIABILITY"),
+        (debit_account_id, "EXP-TEST", "EXPENSE"),
+        (tax_account_id, "TAX-TEST", "ASSET"),
+    ):
+        await conn.execute(
+            """
+            INSERT INTO accounts (
+                id, organization_id, code, name, is_active, account_type,
+                level, path, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $3, true, $4, 1, '/', now(), now())
+            """,
+            account_id,
+            organization_id,
+            code,
+            account_type,
+        )
+
+    coding_id = str(uuid.uuid4())
+    await conn.execute(
+        """
+        INSERT INTO supplier_invoice_accounting_codings (
+            id, created_at, updated_at, organization_id, invoice_id, version,
+            currency_code_snapshot, subtotal_snapshot, tax_amount_snapshot,
+            total_amount_snapshot, payable_account_id, tax_component_account_id,
+            status, idempotency_key, request_hash, created_by
+        )
+        VALUES (
+            $1, now(), now(), $2, $3, 1, 'XAF', 100.00, 18.00, 118.00,
+            $4, $5, 'DRAFT', $6, repeat('a', 64), $7
+        )
+        """,
+        coding_id,
+        organization_id,
+        invoice_id,
+        payable_account_id,
+        tax_account_id,
+        f"coding-{coding_id}",
+        coding_creator,
+    )
+    await conn.execute(
+        """
+        INSERT INTO supplier_invoice_accounting_coding_lines (
+            id, created_at, updated_at, organization_id, coding_id,
+            line_number, account_id, amount, description
+        )
+        VALUES ($1, now(), now(), $2, $3, 1, $4, 100.00, 'manual subtotal allocation')
+        """,
+        str(uuid.uuid4()),
+        organization_id,
+        coding_id,
+        debit_account_id,
+    )
+    return {
+        "organization_id": organization_id,
+        "invoice_id": invoice_id,
+        "coding_id": coding_id,
+        "invoice_creator": invoice_creator,
+        "invoice_approver": invoice_approver,
+        "coding_creator": coding_creator,
+        "coding_reviewer": coding_reviewer,
+        "payable_account_id": payable_account_id,
+        "debit_account_id": debit_account_id,
+        "tax_account_id": tax_account_id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_accounting_coding_schema_and_guards_are_deployed() -> None:
+    conn = await _connection()
+    try:
+        header = await conn.fetchrow(
+            """
+            SELECT c.oid
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = current_schema()
+              AND c.relname = 'supplier_invoice_accounting_codings'
+              AND c.relkind IN ('r', 'p')
+            """
+        )
+        lines = await conn.fetchrow(
+            """
+            SELECT c.oid
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = current_schema()
+              AND c.relname = 'supplier_invoice_accounting_coding_lines'
+              AND c.relkind IN ('r', 'p')
+            """
+        )
+        assert header is not None
+        assert lines is not None
+
+        header_constraints = {
+            row["conname"]: row["contype"]
+            for row in await conn.fetch(
+                "SELECT conname, contype::text AS contype FROM pg_constraint WHERE conrelid = $1",
+                header["oid"],
+            )
+        }
+        assert header_constraints["uq_supplier_invoice_accounting_codings_invoice_version"] == "u"
+        assert header_constraints["uq_supplier_invoice_accounting_codings_idempotency"] == "u"
+        assert header_constraints["fk_supplier_invoice_accounting_codings_org_invoice"] == "f"
+        assert header_constraints["fk_supplier_invoice_accounting_codings_org_payable_account"] == "f"
+
+        index = await conn.fetchrow(
+            """
+            SELECT indexdef
+            FROM pg_indexes
+            WHERE schemaname = current_schema()
+              AND indexname = 'uq_supplier_invoice_accounting_codings_active'
+            """
+        )
+        assert index is not None
+        assert "where (status = ANY" in index["indexdef"].lower() or "status in" in index["indexdef"].lower()
+
+        trigger_rows = await conn.fetch(
+            """
+            SELECT t.tgname, pg_get_triggerdef(t.oid) AS trigger_definition
+            FROM pg_trigger t
+            JOIN pg_class c ON c.oid = t.tgrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = current_schema()
+              AND c.relname IN (
+                  'supplier_invoice_accounting_codings',
+                  'supplier_invoice_accounting_coding_lines'
+              )
+              AND NOT t.tgisinternal
+            """
+        )
+        trigger_names = {row["tgname"] for row in trigger_rows}
+        assert {
+            "trg_ap_coding_header_guard",
+            "trg_ap_coding_line_guard",
+            "trg_ap_coding_header_balance",
+            "trg_ap_coding_line_balance",
+        }.issubset(trigger_names)
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_accounting_coding_is_tenant_scoped_and_immutable_after_approval() -> None:
+    conn = await _connection()
+    try:
+        async with conn.transaction():
+            fixture = await _insert_coding_fixture(conn)
+            await conn.execute(
+                """
+                UPDATE supplier_invoice_accounting_codings
+                   SET status = 'APPROVED', decided_by = $1, decided_at = now()
+                 WHERE organization_id = $2 AND id = $3
+                """,
+                fixture["coding_reviewer"],
+                fixture["organization_id"],
+                fixture["coding_id"],
+            )
+
+            with pytest.raises(asyncpg.PostgresError, match="details are immutable"):
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE supplier_invoice_accounting_codings
+                           SET payable_account_id = $1
+                         WHERE organization_id = $2 AND id = $3
+                        """,
+                        fixture["debit_account_id"],
+                        fixture["organization_id"],
+                        fixture["coding_id"],
+                    )
+
+            with pytest.raises(asyncpg.PostgresError, match="DRAFT"):
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE supplier_invoice_accounting_coding_lines
+                           SET amount = 99.00
+                         WHERE organization_id = $1 AND coding_id = $2
+                        """,
+                        fixture["organization_id"],
+                        fixture["coding_id"],
+                    )
+
+            with pytest.raises(asyncpg.PostgresError):
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        INSERT INTO supplier_invoice_accounting_coding_lines (
+                            id, created_at, updated_at, organization_id, coding_id,
+                            line_number, account_id, amount, description
+                        )
+                        VALUES ($1, now(), now(), $2, $3, 2, $4, 1.00, 'late line')
+                        """,
+                        str(uuid.uuid4()),
+                        fixture["organization_id"],
+                        fixture["coding_id"],
+                        fixture["debit_account_id"],
+                    )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_supplier_invoice_accounting_coding_rejects_incomplete_subtotal_allocation() -> None:
+    conn = await _connection()
+    try:
+        async with conn.transaction():
+            fixture = await _insert_coding_fixture(conn)
+            await conn.execute(
+                """
+                UPDATE supplier_invoice_accounting_coding_lines
+                   SET amount = 99.00
+                 WHERE organization_id = $1 AND coding_id = $2
+                """,
+                fixture["organization_id"],
+                fixture["coding_id"],
+            )
+            with pytest.raises(asyncpg.PostgresError, match="must equal the invoice subtotal"):
+                await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    finally:
+        await conn.close()
