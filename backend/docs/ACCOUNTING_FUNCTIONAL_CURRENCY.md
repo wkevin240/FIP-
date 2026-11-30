@@ -28,3 +28,5 @@ The setting does not create an account mapping, journal, ledger posting, exchang
 Supplier invoices whose currency differs from the configured functional currency must not be converted implicitly. Foreign-currency posting remains blocked until FIP has a versioned, approved exchange-rate source and a documented revaluation/realization policy.
 
 This increment is infrastructure only. It does not yet create a journal entry from a supplier invoice and does not encode OHADA or Cameroon tax rules.
+
+General journal creation is not yet blocked when this setting is NULL. This slice only prevents the functional currency from being assigned after journal history already exists. If an organization creates its first journal before configuring the setting, it remains unconfigured and cannot use this endpoint to assign a currency later. Future supplier-invoice-to-journal automation must fail closed for such an organization until a separately reviewed historical-currency migration is available.
