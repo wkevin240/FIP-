@@ -91,9 +91,9 @@ class SupplierInvoiceAccountingCodingResponse(BaseModel):
     payable_account_id: str
     tax_component_account_id: str | None = None
     status: str
-    idempotency_key: str
-    request_hash: str
     created_by: str
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
     decided_by: str | None = None
     decided_at: datetime | None = None
     decision_reason: str | None = None
