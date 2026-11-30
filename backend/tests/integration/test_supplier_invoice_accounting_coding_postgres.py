@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -180,6 +181,7 @@ async def _insert_coding_fixture(conn: asyncpg.Connection) -> dict[str, str]:
     return {
         "organization_id": organization_id,
         "invoice_id": invoice_id,
+        "supplier_id": supplier_id,
         "coding_id": coding_id,
         "invoice_creator": invoice_creator,
         "invoice_approver": invoice_approver,
@@ -453,3 +455,187 @@ async def test_supplier_invoice_coding_rejects_cross_tenant_debit_account() -> N
                     )
     finally:
         await conn.close()
+
+async def _wait_for_lock_wait(observer: asyncpg.Connection, waiting_pid: int) -> bool:
+    deadline = asyncio.get_running_loop().time() + 5
+    while asyncio.get_running_loop().time() < deadline:
+        row = await observer.fetchrow(
+            """
+            SELECT wait_event_type, pg_blocking_pids(pid) AS blocking_pids
+              FROM pg_stat_activity
+             WHERE pid = $1
+            """,
+            waiting_pid,
+        )
+        if row is not None and row["wait_event_type"] == "Lock" and row["blocking_pids"]:
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def _cleanup_coding_fixture(conn: asyncpg.Connection, fixture: dict[str, str]) -> None:
+    """Remove committed concurrency fixtures from the disposable integration database."""
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        # The integration role is the disposable PostgreSQL test superuser. Disabling
+        # triggers here is limited to cleanup so append-only production guards remain
+        # exercised by the test itself.
+        await conn.execute("SET LOCAL session_replication_role = 'replica'")
+        organization_id = fixture["organization_id"]
+        await conn.execute(
+            "DELETE FROM supplier_invoice_accounting_coding_lines WHERE organization_id = $1",
+            organization_id,
+        )
+        await conn.execute(
+            "DELETE FROM supplier_invoice_accounting_codings WHERE organization_id = $1",
+            organization_id,
+        )
+        await conn.execute("DELETE FROM supplier_invoices WHERE organization_id = $1", organization_id)
+        await conn.execute("DELETE FROM suppliers WHERE organization_id = $1", organization_id)
+        await conn.execute("DELETE FROM accounts WHERE organization_id = $1", organization_id)
+        await conn.execute(
+            "DELETE FROM organization_memberships WHERE organization_id = $1",
+            organization_id,
+        )
+        await conn.execute(
+            "DELETE FROM users WHERE id = ANY($1::text[])",
+            [
+                fixture["invoice_creator"],
+                fixture["invoice_approver"],
+                fixture["coding_creator"],
+                fixture["coding_reviewer"],
+            ],
+        )
+        await conn.execute("DELETE FROM organizations WHERE id = $1", organization_id)
+        await transaction.commit()
+    except BaseException:
+        await transaction.rollback()
+        raise
+
+
+@pytest.mark.parametrize(
+    ("target_name", "table_name", "fixture_key"),
+    [
+        ("supplier", "suppliers", "supplier_id"),
+        ("payable account", "accounts", "payable_account_id"),
+        ("tax-component account", "accounts", "tax_account_id"),
+        ("debit-allocation account", "accounts", "debit_account_id"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_coding_decision_serializes_with_supplier_and_account_deactivation(
+    target_name: str,
+    table_name: str,
+    fixture_key: str,
+) -> None:
+    setup = await _connection()
+    try:
+        fixture_transaction = setup.transaction()
+        await fixture_transaction.start()
+        fixture = await _insert_coding_fixture(setup)
+        await fixture_transaction.commit()
+    finally:
+        await setup.close()
+
+    locker = await _connection()
+    decider = await _connection()
+    observer = await _connection()
+    lock_transaction = locker.transaction()
+    decision_transaction = decider.transaction()
+    decision_task: asyncio.Task | None = None
+    lock_started = False
+    decision_started = False
+    try:
+        await lock_transaction.start()
+        lock_started = True
+        target_id = fixture[fixture_key]
+        locked = await locker.fetchrow(
+            f"SELECT id FROM {table_name} WHERE organization_id = $1 AND id = $2 FOR UPDATE",
+            fixture["organization_id"],
+            target_id,
+        )
+        assert locked is not None
+        await locker.execute(
+            f"UPDATE {table_name} SET is_active = FALSE WHERE organization_id = $1 AND id = $2",
+            fixture["organization_id"],
+            target_id,
+        )
+
+        await decision_transaction.start()
+        decision_started = True
+        waiting_pid = await decider.fetchval("SELECT pg_backend_pid()")
+        decision_task = asyncio.create_task(
+            decider.execute(
+                """
+                UPDATE supplier_invoice_accounting_codings
+                   SET status = 'APPROVED', decided_by = $1, decided_at = now()
+                 WHERE organization_id = $2 AND id = $3
+                """,
+                fixture["coding_reviewer"],
+                fixture["organization_id"],
+                fixture["coding_id"],
+            )
+        )
+
+        blocked = await _wait_for_lock_wait(observer, waiting_pid)
+        if not blocked:
+            await lock_transaction.rollback()
+            lock_started = False
+            try:
+                await decision_task
+            except asyncpg.PostgresError:
+                pass
+            await decision_transaction.rollback()
+            decision_started = False
+            pytest.fail(
+                f"Coding approval did not wait for concurrent {target_name} deactivation"
+            )
+
+        # Once the deactivation commits, the waiting database guard must observe
+        # the inactive row and reject the approval rather than approve stale evidence.
+        await lock_transaction.commit()
+        lock_started = False
+        with pytest.raises(asyncpg.PostgresError) as decision_error:
+            await decision_task
+        assert decision_error.value.sqlstate == "23514"
+        assert "active" in str(decision_error.value).lower()
+        await decision_transaction.rollback()
+        decision_started = False
+
+        persisted_status = await observer.fetchval(
+            """
+            SELECT status
+              FROM supplier_invoice_accounting_codings
+             WHERE organization_id = $1 AND id = $2
+            """,
+            fixture["organization_id"],
+            fixture["coding_id"],
+        )
+        assert persisted_status == "DRAFT"
+        persisted_active = await observer.fetchval(
+            f"SELECT is_active FROM {table_name} WHERE organization_id = $1 AND id = $2",
+            fixture["organization_id"],
+            target_id,
+        )
+        assert persisted_active is False
+    finally:
+        if decision_task is not None and not decision_task.done():
+            decision_task.cancel()
+            try:
+                await decision_task
+            except BaseException:
+                pass
+        if decision_started:
+            await decision_transaction.rollback()
+        if lock_started:
+            await lock_transaction.rollback()
+        await locker.close()
+        await decider.close()
+        await observer.close()
+        cleanup = await _connection()
+        try:
+            await _cleanup_coding_fixture(cleanup, fixture)
+        finally:
+            await cleanup.close()
+
