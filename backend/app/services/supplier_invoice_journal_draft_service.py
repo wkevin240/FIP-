@@ -216,6 +216,16 @@ class SupplierInvoiceJournalDraftService:
             raise HTTPException(status_code=422, detail="Journal entry date must fall within the selected fiscal period")
 
         coding_lines = sorted(coding.lines, key=lambda line: line.line_number)
+        if any(line.account_id == coding.payable_account_id for line in coding_lines):
+            raise HTTPException(
+                status_code=409,
+                detail="Approved subtotal allocations cannot use the supplier-payable account",
+            )
+        if tax_amount > 0 and coding.tax_component_account_id == coding.payable_account_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Tax-component and supplier-payable accounts must be different",
+            )
         allocated_subtotal = sum((Decimal(line.amount) for line in coding_lines), Decimal("0.00"))
         if allocated_subtotal != subtotal:
             raise HTTPException(status_code=409, detail="Approved debit allocations no longer equal the invoice subtotal")

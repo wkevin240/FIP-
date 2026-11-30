@@ -249,6 +249,20 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'A tax-component account is not allowed when the coded tax amount is zero'
                     USING ERRCODE = '23514';
             END IF;
+            IF v_coding.tax_component_account_id = v_coding.payable_account_id THEN
+                RAISE EXCEPTION 'Tax-component and supplier-payable accounts must be different'
+                    USING ERRCODE = '23514';
+            END IF;
+            IF EXISTS (
+                SELECT 1
+                  FROM supplier_invoice_accounting_coding_lines
+                 WHERE organization_id = NEW.organization_id
+                   AND coding_id = NEW.coding_id
+                   AND account_id = v_coding.payable_account_id
+            ) THEN
+                RAISE EXCEPTION 'Subtotal allocations cannot use the supplier-payable account'
+                    USING ERRCODE = '23514';
+            END IF;
 
             SELECT count(*), coalesce(max(line_number), 0), coalesce(sum(amount), 0)
               INTO v_coding_line_count, v_last_line, v_line_total

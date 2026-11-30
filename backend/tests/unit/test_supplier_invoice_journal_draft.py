@@ -265,3 +265,26 @@ async def test_idempotency_is_rechecked_after_waiting_for_invoice_lock() -> None
 
     assert result is existing
     session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_journal_draft_rejects_payable_account_reused_as_a_debit_allocation() -> None:
+    invoice = _invoice()
+    coding = _coding()
+    coding.lines[0].account_id = coding.payable_account_id
+    session = FakeSession(
+        scalar_values=[None, invoice, coding, SimpleNamespace(functional_currency_code="XAF")],
+    )
+    service = SupplierInvoiceJournalDraftService(session)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.create_draft(
+            "org-1",
+            "journal-creator",
+            "invoice-1",
+            "request-1",
+            _request(),
+        )
+
+    assert exc_info.value.status_code == 409
+    session.commit.assert_not_awaited()
