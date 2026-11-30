@@ -150,6 +150,7 @@ def upgrade() -> None:
             v_membership_active boolean;
             v_payment_already_active boolean;
             v_customer_match_active boolean;
+            v_reference_matches boolean;
         BEGIN
             SELECT * INTO v_transaction
               FROM bank_transactions
@@ -264,6 +265,40 @@ def upgrade() -> None:
             IF NEW.event_type = 'PROPOSED' THEN
                 IF v_has_last AND v_last.event_type NOT IN ('REJECTED', 'REVERSED') THEN
                     RAISE EXCEPTION 'Only a rejected or reversed supplier reconciliation can be proposed again'
+                        USING ERRCODE = '23514';
+                END IF;
+
+                v_reference_matches :=
+                    v_transaction.reference = v_payment.payment_reference
+                    OR v_transaction.external_id = v_payment.payment_reference;
+                IF (NEW.matching_basis = 'REFERENCE_AMOUNT_DATE' AND NOT v_reference_matches)
+                   OR (NEW.matching_basis = 'AMOUNT_DATE' AND v_reference_matches) THEN
+                    RAISE EXCEPTION 'Supplier reconciliation matching basis does not match the bank reference evidence'
+                        USING ERRCODE = '23514';
+                END IF;
+
+                IF NEW.evidence_json::jsonb #>> '{payment,payment_id}' IS DISTINCT FROM v_payment.id
+                   OR NEW.evidence_json::jsonb #>> '{payment,supplier_id}' IS DISTINCT FROM v_payment.supplier_id
+                   OR NEW.evidence_json::jsonb #>> '{payment,supplier_code_snapshot}' IS DISTINCT FROM v_payment.supplier_code_snapshot
+                   OR NEW.evidence_json::jsonb #>> '{payment,supplier_name_snapshot}' IS DISTINCT FROM v_payment.supplier_name_snapshot
+                   OR NEW.evidence_json::jsonb #>> '{payment,payment_reference}' IS DISTINCT FROM v_payment.payment_reference
+                   OR NEW.evidence_json::jsonb #>> '{payment,payment_date}' IS DISTINCT FROM v_payment.payment_date::text
+                   OR (NEW.evidence_json::jsonb #>> '{payment,amount}')::numeric IS DISTINCT FROM v_payment.amount
+                   OR NEW.evidence_json::jsonb #>> '{payment,currency_code}' IS DISTINCT FROM v_payment.currency_code
+                   OR NEW.evidence_json::jsonb #>> '{bank,bank_transaction_id}' IS DISTINCT FROM v_transaction.id
+                   OR NEW.evidence_json::jsonb #>> '{bank,treasury_bank_account_id}' IS DISTINCT FROM v_transaction.treasury_bank_account_id
+                   OR NEW.evidence_json::jsonb #>> '{bank,transaction_date}' IS DISTINCT FROM v_transaction.transaction_date::text
+                   OR (NEW.evidence_json::jsonb #>> '{bank,amount}')::numeric IS DISTINCT FROM v_transaction.amount
+                   OR NEW.evidence_json::jsonb #>> '{bank,currency_code}' IS DISTINCT FROM v_bank_account.currency_code
+                   OR NEW.evidence_json::jsonb #>> '{bank,external_id}' IS DISTINCT FROM v_transaction.external_id
+                   OR NEW.evidence_json::jsonb #>> '{bank,reference}' IS DISTINCT FROM v_transaction.reference
+                   OR NEW.evidence_json::jsonb #>> '{bank,source_import_id}' IS DISTINCT FROM v_import.id
+                   OR NEW.evidence_json::jsonb #>> '{bank,source_format_version}' IS DISTINCT FROM v_import.format_version
+                   OR NEW.evidence_json::jsonb #>> '{bank,source_content_hash}' IS DISTINCT FROM v_import.content_hash
+                   OR NEW.evidence_json::jsonb #>> '{bank,source_line_number}' IS DISTINCT FROM v_line.line_number::text
+                   OR NEW.evidence_json::jsonb #>> '{bank,source_row_hash}' IS DISTINCT FROM v_line.row_hash
+                   OR NEW.evidence_json::jsonb #>> '{match_basis}' IS DISTINCT FROM NEW.matching_basis THEN
+                    RAISE EXCEPTION 'Supplier reconciliation evidence snapshot does not match immutable source records'
                         USING ERRCODE = '23514';
                 END IF;
 
