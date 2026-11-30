@@ -123,6 +123,23 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
     replay = await payments.record_payment(organization.id, creator.id, payment_data, "payment-create-key")
     assert replay["id"] == payment["id"]
     assert payment["status"] == "UNAPPLIED"
+    assert payment["supplier_code"] == "SUP-PAY"
+    assert payment["supplier_name"] == "Payment test supplier"
+    assert payment["supplier_identity_source"] == "PAYMENT_SNAPSHOT"
+
+    # A later supplier-master edit must not rewrite the identity captured
+    # on the immutable payment record.
+    supplier.code = "SUP-PAY-RENAMED"
+    supplier.legal_name = "Renamed payment supplier"
+    await db_session.commit()
+    payment = await payments.get(organization.id, payment["id"])
+    assert payment["supplier_code"] == "SUP-PAY"
+    assert payment["supplier_name"] == "Payment test supplier"
+    assert payment["supplier_identity_source"] == "PAYMENT_SNAPSHOT"
+    snapshot_worklist = await payments.list_payments(organization.id)
+    assert snapshot_worklist["items"][0]["supplier_code"] == "SUP-PAY"
+    assert snapshot_worklist["items"][0]["supplier_name"] == "Payment test supplier"
+    assert snapshot_worklist["items"][0]["supplier_identity_source"] == "PAYMENT_SNAPSHOT"
 
     with pytest.raises(HTTPException) as reused_key:
         await payments.record_payment(
@@ -437,6 +454,10 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
         )
     ).all()
     service = SupplierPaymentService(db_session)
+    legacy_detail = await service.get(organization.id, payments[0].id)
+    assert legacy_detail["supplier_code"] == supplier.code
+    assert legacy_detail["supplier_name"] == supplier.legal_name
+    assert legacy_detail["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
     first_page = await service.list_payments(organization.id, limit=2)
 
     assert [item["id"] for item in first_page["items"]] == [
@@ -450,6 +471,8 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert first_page["items"][1]["allocated_amount"] == Decimal("20.00")
     assert first_page["items"][1]["unapplied_amount"] == Decimal("40.00")
     assert first_page["items"][0]["supplier_name"] == supplier.legal_name
+    assert first_page["items"][0]["supplier_code"] == supplier.code
+    assert first_page["items"][0]["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
     assert first_page["next_cursor"] is not None
 
     second_page = await service.list_payments(

@@ -63,6 +63,7 @@ async def test_supplier_payment_tables_constraints_and_triggers_are_deployed():
             "ck_supplier_payment_amount_positive",
             "ck_supplier_payment_method",
             "ck_supplier_payment_currency_code_canonical",
+            "ck_supplier_payment_identity_snapshot_pair",
             "uq_supplier_payment_allocation_pair",
             "uq_supplier_payment_allocation_org_idempotency",
             "fk_supplier_payment_allocation_invoice_same_organization",
@@ -80,6 +81,7 @@ async def test_supplier_payment_tables_constraints_and_triggers_are_deployed():
             "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgname=ANY($1::text[])",
             [
                 "trg_supplier_payment_active_supplier",
+                "trg_supplier_payment_identity_snapshot",
                 "trg_supplier_payment_allocation_invariants",
                 "trg_supplier_payment_reversal_separation",
                 "trg_supplier_payment_reversal_idempotency_required",
@@ -89,7 +91,7 @@ async def test_supplier_payment_tables_constraints_and_triggers_are_deployed():
                 "trg_supplier_invoice_payment_invariants",
             ],
         )
-        assert len(rows) == 8
+        assert len(rows) == 9
     finally:
         await conn.close()
 
@@ -725,6 +727,106 @@ async def test_supplier_payment_worklist_keyset_and_filters_on_postgresql():
             await blocker.execute("SET session_replication_role = origin")
             await blocker.close()
 
+
+@pytest.mark.asyncio
+async def test_supplier_payment_identity_snapshot_is_database_derived_and_immutable():
+    conn = await _connection(admin=True)
+    transaction = conn.transaction()
+    await transaction.start()
+    suffix = uuid4().hex
+    organization_id = f"payment-identity-org-{suffix}"
+    actor_id = f"payment-identity-actor-{suffix}"
+    supplier_id = f"payment-identity-supplier-{suffix}"
+    payment_id = f"payment-identity-payment-{suffix}"
+    try:
+        await conn.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id,
+            f"Payment identity snapshot {suffix}",
+        )
+        await conn.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE)
+            """,
+            actor_id,
+            f"payment-identity-{suffix}@example.test",
+        )
+        await conn.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, $4, TRUE, $5, $5)
+            """,
+            supplier_id,
+            organization_id,
+            f"SUP-{suffix[:12].upper()}",
+            "Supplier name at payment time",
+            actor_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO supplier_payments (
+                id, organization_id, supplier_id, payment_reference, payment_date,
+                currency_code, amount, payment_method, idempotency_key, created_by,
+                supplier_code_snapshot, supplier_name_snapshot
+            ) VALUES ($1, $2, $3, $4, DATE '2026-11-29', 'XAF', 75.00,
+                      'BANK_TRANSFER', $5, $6, 'FORGED-SUPPLIER', 'Forged identity')
+            """,
+            payment_id,
+            organization_id,
+            supplier_id,
+            f"IDENTITY-{suffix[:16].upper()}",
+            f"identity-key-{suffix}",
+            actor_id,
+        )
+        original = await conn.fetchrow(
+            """
+            SELECT supplier_code_snapshot, supplier_name_snapshot
+            FROM supplier_payments
+            WHERE organization_id = $1 AND id = $2
+            """,
+            organization_id,
+            payment_id,
+        )
+        assert original["supplier_code_snapshot"] == f"SUP-{suffix[:12].upper()}"
+        assert original["supplier_name_snapshot"] == "Supplier name at payment time"
+
+        await conn.execute(
+            """
+            UPDATE suppliers
+            SET code = $1, legal_name = 'Supplier master changed later'
+            WHERE organization_id = $2 AND id = $3
+            """,
+            f"RENAMED-{suffix[:10].upper()}",
+            organization_id,
+            supplier_id,
+        )
+        retained = await conn.fetchrow(
+            """
+            SELECT supplier_code_snapshot, supplier_name_snapshot
+            FROM supplier_payments
+            WHERE organization_id = $1 AND id = $2
+            """,
+            organization_id,
+            payment_id,
+        )
+        assert retained["supplier_code_snapshot"] == original["supplier_code_snapshot"]
+        assert retained["supplier_name_snapshot"] == original["supplier_name_snapshot"]
+
+        await _expect_rejected(
+            conn,
+            """
+            UPDATE supplier_payments
+            SET supplier_code_snapshot = 'TAMPERED'
+            WHERE organization_id = $1 AND id = $2
+            """,
+            organization_id,
+            payment_id,
+        )
+    finally:
+        await transaction.rollback()
+        await conn.close()
 
 
 @pytest.mark.asyncio

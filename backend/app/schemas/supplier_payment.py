@@ -2,6 +2,7 @@ import re
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -88,6 +89,9 @@ class SupplierPaymentResponse(BaseModel):
     id: str
     organization_id: str
     supplier_id: str
+    supplier_code: str
+    supplier_name: str
+    supplier_identity_source: Literal["PAYMENT_SNAPSHOT", "CURRENT_SUPPLIER_MASTER"]
     payment_reference: str
     payment_date: date
     currency_code: str
@@ -132,6 +136,7 @@ class SupplierPaymentWorklistItem(BaseModel):
     supplier_id: str
     supplier_code: str
     supplier_name: str
+    supplier_identity_source: Literal["PAYMENT_SNAPSHOT", "CURRENT_SUPPLIER_MASTER"]
     payment_reference: str
     payment_date: date
     currency_code: str

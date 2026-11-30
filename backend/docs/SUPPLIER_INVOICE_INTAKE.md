@@ -72,6 +72,11 @@ bank has settled the payment and it does not create a journal entry.
   service sessions after both initial idempotency reads have observed no row,
   then verifies one persisted payment and one `SUPPLIER_PAYMENT_RECORDED`
   audit event.
+- New supplier payments snapshot the supplier code and legal name while the
+  supplier row is locked. PostgreSQL derives these fields in a BEFORE INSERT
+  trigger rather than trusting caller-supplied identity values; the payment
+  append-only guard prevents later edits. Historical payments keep both
+  snapshot columns NULL and are not backfilled with guessed values.
 - Payments, allocations and reversals are append-only. Corrections are made by
   reversing a payment and recording a new one; existing allocation rows are
   retained as history.
@@ -127,9 +132,12 @@ client cannot alter the pagination position, tenant binding or filters. The
 token is integrity-protected, not encrypted, and is not an authorization
 credential. Unsigned version-1 cursors are rejected after this change; clients
 must restart pagination from the first page when upgrading. Production must
-use a strong, private `SECRET_KEY`. The response contains the supplier
-code/name and the same effective allocation semantics as the single-payment
-read model:
+use a strong, private `SECRET_KEY`. The detail and worklist responses expose the supplier code/name captured at
+payment time when a snapshot exists. `supplier_identity_source` is
+`PAYMENT_SNAPSHOT` for new rows and `CURRENT_SUPPLIER_MASTER` for historical
+rows whose snapshot is NULL; this fallback is explicitly not represented as a
+historical fact. No historical snapshot is fabricated. The responses retain the
+same effective allocation semantics:
 
 - `UNAPPLIED`: no allocations;
 - `PARTIALLY_ALLOCATED`: allocations are positive but below the payment amount;
