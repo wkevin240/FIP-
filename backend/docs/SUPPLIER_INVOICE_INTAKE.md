@@ -341,3 +341,51 @@ business substance.
 Before any future supplier-invoice-to-journal automation, the organization must have a configured functional currency. See [Organization functional currency](ACCOUNTING_FUNCTIONAL_CURRENCY.md) for the one-time setup policy, authorization, PostgreSQL guards and migration behavior.
 
 This setting does not post invoices or infer account mappings, tax treatment or exchange rates. Existing organizations with journal history remain unconfigured rather than receiving a guessed historical currency.
+
+
+
+## Supplier invoice accounting coding proposal
+
+The accounting-coding workflow records explicit account selections for an already
+approved supplier invoice. It is a manual coding decision, not an automatic
+OHADA account mapping and not a journal posting.
+
+### API
+
+- `POST /api/v1/supplier-invoices/{invoice_id}/accounting-coding` creates a
+  versioned DRAFT coding and requires an `Idempotency-Key` header.
+- `GET /api/v1/supplier-invoices/{invoice_id}/accounting-coding` returns the
+  latest coding version.
+- `POST /api/v1/supplier-invoices/{invoice_id}/accounting-coding/{coding_id}/approve`
+  approves a DRAFT coding.
+- `POST /api/v1/supplier-invoices/{invoice_id}/accounting-coding/{coding_id}/reject`
+  rejects a DRAFT coding and requires a reason.
+
+### Financial boundary
+
+- Coding is available only for APPROVED invoices whose currency exactly equals
+  the organization's configured functional currency. No FX conversion is
+  attempted.
+- The accountant explicitly selects the supplier-payable liability account,
+  the debit allocations for the invoice subtotal, and—when the invoice has a
+  non-zero tax component—the account to which that component is assigned.
+- The subtotal allocations must equal the stored invoice subtotal exactly.
+  The manually selected tax-component account must be an active ASSET or
+  EXPENSE account. FIP does not decide whether the tax is deductible, recoverable
+  or non-deductible, and does not calculate or validate a tax amount.
+- No SYSCOHADA/OHADA account number is inferred. Account IDs must already exist
+  in the same organization and be active.
+- Coding creation is limited to the accountant permission. A manager or
+  administrator makes the separate approval/rejection decision. The reviewer
+  must differ from the invoice creator, invoice approver and coding creator.
+- A rejected coding remains in history and a new version may be proposed.
+  An active DRAFT or APPROVED version prevents another active proposal.
+- PostgreSQL enforces tenant-scoped account/invoice references, active-account
+  types, subtotal equality at transaction commit, maker-checker metadata,
+  immutable decisions and immutable lines after decision. Audit events are
+  appended in the same transaction as creation and decision.
+
+**This workflow does not create a JournalEntry, LedgerPosting or payable
+balance.** An APPROVED coding means only that the account allocation was
+reviewed. The subsequent supplier-invoice-to-journal posting workflow remains
+a separate, unimplemented step and must reuse the existing JournalEntryService.
