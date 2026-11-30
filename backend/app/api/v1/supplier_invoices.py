@@ -14,8 +14,13 @@ from app.schemas.supplier_invoice_accounting_coding import (
     SupplierInvoiceAccountingCodingDecision,
     SupplierInvoiceAccountingCodingResponse,
 )
+from app.schemas.supplier_invoice_journal_draft import (
+    SupplierInvoiceJournalDraftCreate,
+    SupplierInvoiceJournalDraftResponse,
+)
 from app.services.supplier_invoice_service import SupplierInvoiceService
 from app.services.supplier_invoice_accounting_coding_service import SupplierInvoiceAccountingCodingService
+from app.services.supplier_invoice_journal_draft_service import SupplierInvoiceJournalDraftService
 
 router = APIRouter()
 
@@ -28,6 +33,12 @@ def get_supplier_invoice_accounting_coding_service(
     db: AsyncSession = Depends(get_db),
 ) -> SupplierInvoiceAccountingCodingService:
     return SupplierInvoiceAccountingCodingService(db)
+
+
+def get_supplier_invoice_journal_draft_service(
+    db: AsyncSession = Depends(get_db),
+) -> SupplierInvoiceJournalDraftService:
+    return SupplierInvoiceJournalDraftService(db)
 
 
 @router.post("/", response_model=SupplierInvoiceResponse, status_code=status.HTTP_201_CREATED)
@@ -145,6 +156,41 @@ async def reject_supplier_invoice_accounting_coding(
         approve=False,
         reason=data.reason,
     )
+
+
+@router.post(
+    "/{invoice_id}/accounting-journal-draft",
+    response_model=SupplierInvoiceJournalDraftResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_supplier_invoice_journal_draft(
+    invoice_id: str,
+    data: SupplierInvoiceJournalDraftCreate,
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=128)
+    ],
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:create")),
+    service: SupplierInvoiceJournalDraftService = Depends(get_supplier_invoice_journal_draft_service),
+):
+    return await service.create_draft(
+        tenant.organization_id,
+        tenant.user_id,
+        invoice_id,
+        idempotency_key,
+        data,
+    )
+
+
+@router.get(
+    "/{invoice_id}/accounting-journal-draft",
+    response_model=SupplierInvoiceJournalDraftResponse,
+)
+async def read_supplier_invoice_journal_draft(
+    invoice_id: str,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:read")),
+    service: SupplierInvoiceJournalDraftService = Depends(get_supplier_invoice_journal_draft_service),
+):
+    return await service.get_latest(tenant.organization_id, invoice_id)
 
 
 @router.get("/{invoice_id}", response_model=SupplierInvoiceResponse)
