@@ -74,7 +74,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Supplier invoice manual accounting-coding proposal with explicit tenant accounts and maker-checker (branch-only; no journal is created or posted)
 - [x] Supplier invoice -> balanced DRAFT journal -> POSTED ledger path through the shared posting service, with append-only maker-checker void and controlled replacement; PostgreSQL tests cover posting after rejection and blocking pending/approved voids (branch-level; no real-record validation)
 - [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
-- [ ] Period-end control checklist
+- [ ] Period-end control checklist (AP-aware read-only v1 implemented on the branch; full AR/Treasury/tax and approval coverage remains open)
 - [x] Role separation for implemented invoice, payment, receipt and reconciliation transitions
 
 The AP and Treasury migration histories are joined by 20261130_0039. This is a schema-history convergence point; it does not itself create a supplier-payment bank match or a supplier-payment journal entry.
@@ -142,7 +142,7 @@ CI, migrations, authorization, audit, recovery and deployment checks must be ver
 
 ## Current focus
 
-The AP/Treasury integration line is represented by PR #155, with supplier-invoice accounting work stacked through PR #162. PR #162 adds authenticated HTTP coverage for source-linked journal-draft creation, maker-checker void handling, tenant isolation and the shared posting endpoint; its fixtures remain synthetic and transaction-rolled-back. PRs #147–#154 supply the AP/Treasury convergence, supplier-payment reconciliation and ledger-provenance controls; #156 adds immutable functional-currency configuration; #157–#158 add approved manual invoice coding and serialize its decisions against account/supplier deactivation; #159 creates a source-locked DRAFT journal; #160 adds append-only maker-checker void and replacement; and #161 exercises the real JournalEntryService posting path, including LedgerPosting persistence, void-state blocking and posting-audit idempotency. These are branch-level contracts until the dependency chain is reviewed and merged.
+The AP/Treasury integration line is represented by PR #155, with supplier-invoice accounting work stacked through PR #163. PR #163 adds authenticated HTTP coverage for the full invoice-to-ledger lifecycle; its master data and open period remain synthetic, rollback-scoped PostgreSQL fixtures. PRs #147–#154 supply the AP/Treasury convergence, supplier-payment reconciliation and ledger-provenance controls; #156 adds immutable functional-currency configuration; #157–#158 add approved manual invoice coding and serialize its decisions against account/supplier deactivation; #159 creates a source-locked DRAFT journal; #160 adds append-only maker-checker void and replacement; and #161 exercises the real JournalEntryService posting path, including LedgerPosting persistence, void-state blocking and posting-audit idempotency. These are branch-level contracts until the dependency chain is reviewed and merged.
 
 Current head-associated FIP CI results for the supplier-invoice stack are: PR #156 run #1444 SUCCESS, #157 run #1498 SUCCESS, #158 run #1501 SUCCESS, #159 run #1518 SUCCESS, #160 run #1541 SUCCESS and PR #161 run #1557 SUCCESS on head c0d3c81eda6209c9b63bd4ecc349783cf2a7ac23. PR #161's first run #1549 exposed a test-only MissingGreenlet after a savepoint rollback; the test now captures scalar identifiers before that negative path, and corrected runs #1553 and #1555 passed. PR #155 integration FIP CI run #1418 is SUCCESS, but its separate Claude Code Review run #24 failed without producing a review; independent review is therefore still outstanding. These PRs remain open and in Draft; no result means merged, deployed or reconciled against real business records. The full stack must be reviewed and integrated against the current main before release.
 
@@ -208,15 +208,10 @@ calculate VAT, determine deductibility, infer OHADA account mappings or perform
 FX conversion.
 
 
-The next API-level proof is tracked in PR #163. Its PostgreSQL integration
-scenario creates and approves the supplier invoice through authenticated HTTP,
-creates and independently approves the explicit accounting coding through
-HTTP, generates the source-linked journal draft, posts it through the shared
-journal endpoint, and checks the persisted source link, LedgerPosting rows and
-AuditLog chain. Master data and the open period remain rollback-scoped test
-fixtures. This narrows the gap between the earlier PR #162 test (which seeded
-the approved invoice/coding fixtures directly) and a complete invoice-to-ledger
-API workflow. It still does not verify real-company account classification,
-tax treatment, bank settlement or production deployment. PR #163 is a branch
-candidate until its CI and dependency chain have been reviewed; do not treat
-this test as evidence that the stacked AP/Treasury changes are merged.
+PR #163 now provides the full invoice-to-ledger HTTP proof: invoice creation and approval, manual coding and independent approval, source-linked journal draft creation and shared ledger posting. Its master data and open period remain rollback-scoped PostgreSQL fixtures. This proves workflow mechanics, not real-company account classification, tax treatment, bank settlement or production deployment.
+
+### Period-end close checklist — AP-aware first increment
+
+PR #164 adds a read-only `GET /api/v1/accounting/fiscal-periods/{period_id}/close-checklist` endpoint on top of the AP/Treasury integration branch. It reports the existing hard ledger blockers separately from AP review exceptions: draft supplier invoices, approved invoices without a source-linked POSTED journal, and approved invoices whose linked POSTED journal is outside the selected period. The existing close gate is intentionally unchanged; AP exceptions set `review_required` but are not hard blockers pending an approved cut-off/accrual policy.
+
+The checklist is calculated on demand and is not a persisted sign-off. AR, supplier-payment reconciliation, unmatched bank movements, payroll, tax, fixed assets, inventory, FX revaluation and independent close approval remain outside v1. The full period-end control checklist is therefore still incomplete. No OHADA/SYSCOHADA or tax rule is inferred.

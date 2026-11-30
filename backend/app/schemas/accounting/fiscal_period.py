@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -47,3 +47,25 @@ class FiscalPeriodCloseReadinessResponse(BaseModel):
     ready_to_close: bool
     reconciliation: dict[str, object]
     balance_control: dict[str, object]
+
+
+class FiscalPeriodCloseChecklistCheck(BaseModel):
+    code: str
+    scope: Literal["GENERAL_LEDGER", "ACCOUNTS_PAYABLE"]
+    severity: Literal["BLOCKER", "REVIEW"]
+    count: int = Field(ge=0)
+    passed: bool
+    blocks_close: bool
+    message: str
+    details: dict[str, object] = Field(default_factory=dict)
+
+
+class FiscalPeriodCloseChecklistResponse(BaseModel):
+    period_id: str
+    organization_id: str
+    status: FiscalPeriodStatus
+    start_date: date
+    end_date: date
+    ledger_gate_passed: bool
+    review_required: bool
+    checks: list[FiscalPeriodCloseChecklistCheck]

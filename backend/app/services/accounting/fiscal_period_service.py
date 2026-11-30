@@ -1,5 +1,5 @@
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.audit_context import AuditContext
@@ -9,6 +9,8 @@ from app.domain.accounting.ledger.trial_balance_control import trial_balance_con
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
+from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
+from app.models.supplier_invoice_journal_draft import SupplierInvoiceJournalDraft
 from app.repositories.accounting.fiscal_period_repository import FiscalPeriodRepository
 from app.repositories.accounting.fiscal_year_repository import FiscalYearRepository
 from app.repositories.audit.audit_log_repository import AuditLogRepository
@@ -113,6 +115,169 @@ class FiscalPeriodService:
             "ready_to_close": ready_to_close,
             "reconciliation": reconciliation,
             "balance_control": balance_control,
+        }
+
+    async def close_checklist(self, organization_id: str, period_id: str) -> dict[str, object]:
+        """Return technical close blockers and AP review exceptions without mutating state."""
+        readiness = await self.close_readiness(organization_id, period_id)
+        period = await self.get_by_id(organization_id, period_id)
+
+        draft_supplier_invoices = int(
+            await self.session.scalar(
+                select(func.count(SupplierInvoice.id)).where(
+                    SupplierInvoice.organization_id == organization_id,
+                    SupplierInvoice.invoice_date >= period.start_date,
+                    SupplierInvoice.invoice_date <= period.end_date,
+                    SupplierInvoice.status == SupplierInvoiceStatus.DRAFT,
+                )
+            )
+            or 0
+        )
+
+        posted_journal_exists = (
+            select(SupplierInvoiceJournalDraft.id)
+            .join(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == SupplierInvoiceJournalDraft.organization_id,
+                    JournalEntry.id == SupplierInvoiceJournalDraft.journal_entry_id,
+                ),
+            )
+            .where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.invoice_id == SupplierInvoice.id,
+                JournalEntry.status == JournalEntryStatus.POSTED,
+            )
+            .exists()
+        )
+        posted_journal_in_period_exists = (
+            select(SupplierInvoiceJournalDraft.id)
+            .join(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == SupplierInvoiceJournalDraft.organization_id,
+                    JournalEntry.id == SupplierInvoiceJournalDraft.journal_entry_id,
+                ),
+            )
+            .where(
+                SupplierInvoiceJournalDraft.organization_id == organization_id,
+                SupplierInvoiceJournalDraft.invoice_id == SupplierInvoice.id,
+                JournalEntry.status == JournalEntryStatus.POSTED,
+                JournalEntry.fiscal_period_id == period.id,
+                JournalEntry.entry_date >= period.start_date,
+                JournalEntry.entry_date <= period.end_date,
+            )
+            .exists()
+        )
+
+        approved_supplier_invoices_without_posted_journal = int(
+            await self.session.scalar(
+                select(func.count(SupplierInvoice.id)).where(
+                    SupplierInvoice.organization_id == organization_id,
+                    SupplierInvoice.invoice_date >= period.start_date,
+                    SupplierInvoice.invoice_date <= period.end_date,
+                    SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
+                    ~posted_journal_exists,
+                )
+            )
+            or 0
+        )
+        approved_supplier_invoices_posted_outside_period = int(
+            await self.session.scalar(
+                select(func.count(SupplierInvoice.id)).where(
+                    SupplierInvoice.organization_id == organization_id,
+                    SupplierInvoice.invoice_date >= period.start_date,
+                    SupplierInvoice.invoice_date <= period.end_date,
+                    SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
+                    posted_journal_exists,
+                    ~posted_journal_in_period_exists,
+                )
+            )
+            or 0
+        )
+
+        reconciliation = readiness["reconciliation"]
+        reconciliation_exception_count = sum(
+            int(reconciliation.get(key, 0) or 0)
+            for key in ("missing_postings", "orphan_postings", "mismatched_postings")
+        )
+        if not readiness["ledger_reconciled"] and reconciliation_exception_count == 0:
+            reconciliation_exception_count = 1
+
+        checks = [
+            {
+                "code": "UNPOSTED_JOURNAL_ENTRIES",
+                "scope": "GENERAL_LEDGER",
+                "severity": "BLOCKER",
+                "count": readiness["draft_journal_entries"],
+                "passed": readiness["draft_journal_entries"] == 0,
+                "blocks_close": True,
+                "message": "No draft journal entries may remain in the selected period.",
+                "details": {},
+            },
+            {
+                "code": "LEDGER_POSTING_RECONCILIATION",
+                "scope": "GENERAL_LEDGER",
+                "severity": "BLOCKER",
+                "count": reconciliation_exception_count,
+                "passed": readiness["ledger_reconciled"],
+                "blocks_close": True,
+                "message": "Every posted journal line must have exactly one matching ledger posting.",
+                "details": reconciliation,
+            },
+            {
+                "code": "TRIAL_BALANCE",
+                "scope": "GENERAL_LEDGER",
+                "severity": "BLOCKER",
+                "count": 0 if readiness["ledger_balanced"] else 1,
+                "passed": readiness["ledger_balanced"],
+                "blocks_close": True,
+                "message": "The selected period trial balance must be balanced.",
+                "details": readiness["balance_control"],
+            },
+            {
+                "code": "DRAFT_SUPPLIER_INVOICES",
+                "scope": "ACCOUNTS_PAYABLE",
+                "severity": "REVIEW",
+                "count": draft_supplier_invoices,
+                "passed": draft_supplier_invoices == 0,
+                "blocks_close": False,
+                "message": "Supplier invoices dated in this period are still awaiting approval.",
+                "details": {},
+            },
+            {
+                "code": "APPROVED_SUPPLIER_INVOICES_WITHOUT_POSTED_JOURNAL",
+                "scope": "ACCOUNTS_PAYABLE",
+                "severity": "REVIEW",
+                "count": approved_supplier_invoices_without_posted_journal,
+                "passed": approved_supplier_invoices_without_posted_journal == 0,
+                "blocks_close": False,
+                "message": "Approved supplier invoices dated in this period have no source-linked POSTED journal.",
+                "details": {},
+            },
+            {
+                "code": "APPROVED_SUPPLIER_INVOICES_POSTED_OUTSIDE_PERIOD",
+                "scope": "ACCOUNTS_PAYABLE",
+                "severity": "REVIEW",
+                "count": approved_supplier_invoices_posted_outside_period,
+                "passed": approved_supplier_invoices_posted_outside_period == 0,
+                "blocks_close": False,
+                "message": "Approved supplier invoices dated in this period are linked only to POSTED journals in another period or outside the period dates.",
+                "details": {},
+            },
+        ]
+
+        return {
+            "period_id": period.id,
+            "organization_id": organization_id,
+            "status": period.status,
+            "start_date": period.start_date,
+            "end_date": period.end_date,
+            "ledger_gate_passed": bool(readiness["ready_to_close"]),
+            "review_required": any(
+                check["severity"] == "REVIEW" and not check["passed"] for check in checks
+            ),
+            "checks": checks,
         }
 
     async def close_period(self, organization_id: str, period_id: str, actor_id: str) -> FiscalPeriod:
