@@ -72,8 +72,4 @@ class SupplierInvoiceJournalDraftVoidEvent(Base):
     request_id = Column(String(36), nullable=False)
     event_type = Column(String(16), nullable=False)
     reason = Column(String(1000), nullable=False)
-    actor_id = Column(String, ForeignKey(
-        "users.id",
-        name="fk_ap_invoice_journal_draft_void_event_actor_single",
-        ondelete="RESTRICT",
-    ), nullable=False)
+    actor_id = Column(String, nullable=False)
