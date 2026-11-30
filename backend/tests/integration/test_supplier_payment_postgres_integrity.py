@@ -1468,16 +1468,24 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
         # movement and its immutable source line have been inserted.
         await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
         ambiguous_preview = await service.preview(
-            organization_id, payment_ids["exact"], limit=1
+            organization_id, payment_ids["exact"], limit=20
         )
         assert ambiguous_preview.status == "AMBIGUOUS"
         assert ambiguous_preview.candidate_count == 2
-        assert ambiguous_preview.candidates_truncated is True
-        assert len(ambiguous_preview.candidates) == 1
+        assert ambiguous_preview.candidates_truncated is False
         assert {
             candidate.bank_transaction_id for candidate in ambiguous_preview.candidates
         } == {exact_transaction_id, second_exact_transaction_id}
         assert "MULTIPLE_BANK_DEBIT_CANDIDATES" in ambiguous_preview.blockers
+
+        truncated_preview = await service.preview(
+            organization_id, payment_ids["exact"], limit=1
+        )
+        assert truncated_preview.status == "AMBIGUOUS"
+        assert truncated_preview.candidate_count == 2
+        assert truncated_preview.candidates_truncated is True
+        assert len(truncated_preview.candidates) == 1
+        assert "BANK_DEBIT_CANDIDATES_TRUNCATED" in truncated_preview.blockers
 
         conflict_preview = await service.preview(organization_id, payment_ids["conflict"])
         assert conflict_preview.status == "REFERENCE_CONFLICT"
