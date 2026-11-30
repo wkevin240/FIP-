@@ -1529,3 +1529,318 @@ async def test_supplier_payment_bank_preview_is_tenant_currency_and_direction_sc
             {"organization_id": organization_id},
         )
         assert audit_after == audit_before
+
+
+@pytest.mark.asyncio
+async def test_supplier_payment_bank_reconciliation_event_guards_are_deployed():
+    conn = await _connection()
+    try:
+        expected_constraints = {
+            "uq_supplier_payment_bank_rec_events_org_id",
+            "uq_supplier_payment_bank_rec_events_org_transaction_id",
+            "uq_supplier_payment_bank_rec_events_org_transaction_sequence",
+            "uq_supplier_payment_bank_rec_events_idempotency",
+            "ck_supplier_payment_bank_rec_events_sequence_positive",
+            "ck_supplier_payment_bank_rec_events_type",
+            "ck_supplier_payment_bank_rec_events_idempotency_not_blank",
+            "ck_supplier_payment_bank_rec_events_proposal_evidence",
+            "ck_supplier_payment_bank_rec_events_reason",
+        }
+        rows = await conn.fetch(
+            "SELECT conname, convalidated FROM pg_constraint WHERE conname=ANY($1::text[])",
+            list(expected_constraints),
+        )
+        assert {row["conname"] for row in rows if row["convalidated"]} == expected_constraints
+
+        expected_triggers = {
+            "trg_supplier_payment_bank_reconciliation_event_guard",
+            "trg_supplier_payment_bank_reconciliation_events_append_only",
+            "trg_supplier_payment_reversal_reconciliation_guard",
+        }
+        rows = await conn.fetch(
+            "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgname=ANY($1::text[])",
+            list(expected_triggers),
+        )
+        assert {row["tgname"] for row in rows} == expected_triggers
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_supplier_payment_bank_reconciliation_lifecycle_is_idempotent_and_maker_checker():
+    from fastapi import HTTPException
+
+    from app.schemas.supplier_payment import SupplierPaymentReverse
+    from app.services.supplier_payment_bank_matching_service import (
+        SupplierPaymentBankMatchingService,
+    )
+    from app.services.supplier_payment_reconciliation_service import (
+        SupplierPaymentReconciliationService,
+    )
+
+    async with _supplier_bank_preview_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        organization_id = f"ap-reconciliation-org-{suffix}"
+        actor_id = f"ap-reconciliation-accountant-{suffix}"
+        manager_id = f"ap-reconciliation-manager-{suffix}"
+        supplier_id = f"ap-reconciliation-supplier-{suffix}"
+        payment_id = f"ap-reconciliation-payment-{suffix}"
+        second_payment_id = f"ap-reconciliation-second-payment-{suffix}"
+        ledger_account_id = f"ap-reconciliation-ledger-{suffix}"
+        bank_account_id = f"ap-reconciliation-bank-{suffix}"
+        import_id = f"ap-reconciliation-import-{suffix}"
+        transaction_id = f"ap-reconciliation-transaction-{suffix}"
+        external_id = f"AP-EXT-{suffix[:12]}"
+        payment_reference = f"AP-PAY-{suffix[:12].upper()}"
+        payment_date = date(2026, 11, 20)
+        source_content = b"retained original bank statement bytes for AP reconciliation"
+        content_hash = hashlib.sha256(source_content).hexdigest()
+        row_hash = hashlib.sha256(b"canonical imported AP bank row").hexdigest()
+
+        await session.execute(
+            text(
+                "INSERT INTO organizations (id, name, is_active) VALUES (:id, :name, TRUE)"
+            ),
+            {"id": organization_id, "name": organization_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO users (
+                    id, email, full_name, hashed_password, is_active, is_superuser
+                ) VALUES
+                    (:actor_id, :actor_email, 'AP reconciliation accountant', 'integration-only', TRUE, FALSE),
+                    (:manager_id, :manager_email, 'AP reconciliation manager', 'integration-only', TRUE, FALSE)
+                """
+            ),
+            {
+                "actor_id": actor_id,
+                "actor_email": f"{actor_id}@example.invalid",
+                "manager_id": manager_id,
+                "manager_email": f"{manager_id}@example.invalid",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO organization_memberships (
+                    id, user_id, organization_id, role, is_active
+                ) VALUES
+                    (:actor_membership, :actor_id, :organization_id, 'ACCOUNTANT', TRUE),
+                    (:manager_membership, :manager_id, :organization_id, 'MANAGER', TRUE)
+                """
+            ),
+            {
+                "actor_membership": f"ap-reconciliation-membership-a-{suffix}",
+                "actor_id": actor_id,
+                "organization_id": organization_id,
+                "manager_membership": f"ap-reconciliation-membership-m-{suffix}",
+                "manager_id": manager_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO suppliers (
+                    id, organization_id, code, legal_name, is_active, created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, :code, 'AP reconciliation supplier',
+                    TRUE, :actor_id, :actor_id
+                )
+                """
+            ),
+            {
+                "id": supplier_id,
+                "organization_id": organization_id,
+                "code": f"R{suffix[:12].upper()}",
+                "actor_id": actor_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active, account_type, level, path
+                ) VALUES (
+                    :id, :organization_id, :code, 'AP reconciliation bank ledger',
+                    TRUE, 'ASSET', 1, '/BANK/AP-RECONCILIATION/'
+                )
+                """
+            ),
+            {
+                "id": ledger_account_id,
+                "organization_id": organization_id,
+                "code": f"BR{suffix[:10].upper()}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO treasury_bank_accounts (
+                    id, organization_id, ledger_account_id, bank_name, account_name,
+                    currency_code, is_active, created_by
+                ) VALUES (
+                    :id, :organization_id, :ledger_account_id, 'Integration bank',
+                    'AP reconciliation account', 'XAF', TRUE, :actor_id
+                )
+                """
+            ),
+            {
+                "id": bank_account_id,
+                "organization_id": organization_id,
+                "ledger_account_id": ledger_account_id,
+                "actor_id": actor_id,
+            },
+        )
+        for target_payment_id, reference, key in (
+            (payment_id, payment_reference, f"payment-key-{suffix}"),
+            (second_payment_id, f"{payment_reference}-OTHER", f"payment-key-2-{suffix}"),
+        ):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO supplier_payments (
+                        id, organization_id, supplier_id, payment_reference,
+                        payment_date, currency_code, amount, payment_method,
+                        idempotency_key, created_by
+                    ) VALUES (
+                        :id, :organization_id, :supplier_id, :reference,
+                        :payment_date, 'XAF', 100, 'BANK_TRANSFER', :idempotency_key, :actor_id
+                    )
+                    """
+                ),
+                {
+                    "id": target_payment_id,
+                    "organization_id": organization_id,
+                    "supplier_id": supplier_id,
+                    "reference": reference,
+                    "payment_date": payment_date,
+                    "idempotency_key": key,
+                    "actor_id": actor_id,
+                },
+            )
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_statement_imports (
+                    id, organization_id, treasury_bank_account_id, imported_by_user_id,
+                    idempotency_key, content_hash, source_filename, source_content,
+                    source_size_bytes, format_version, row_count, imported_count,
+                    duplicate_count, status
+                ) VALUES (
+                    :id, :organization_id, :bank_account_id, :actor_id,
+                    :idempotency_key, :content_hash, 'ap-reconciliation.csv', :source_content,
+                    :source_size_bytes, 'CSV_V1', 1, 1, 0, 'COMPLETED'
+                )
+                """
+            ),
+            {
+                "id": import_id,
+                "organization_id": organization_id,
+                "bank_account_id": bank_account_id,
+                "actor_id": actor_id,
+                "idempotency_key": f"import-key-{suffix}",
+                "content_hash": content_hash,
+                "source_content": source_content,
+                "source_size_bytes": len(source_content),
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_transactions (
+                    id, organization_id, treasury_bank_account_id, source_import_id,
+                    transaction_date, value_date, amount, description, reference,
+                    external_id, row_hash
+                ) VALUES (
+                    :id, :organization_id, :bank_account_id, :import_id,
+                    :transaction_date, NULL, -100, 'AP reconciliation debit',
+                    :reference, :external_id, :row_hash
+                )
+                """
+            ),
+            {
+                "id": transaction_id,
+                "organization_id": organization_id,
+                "bank_account_id": bank_account_id,
+                "import_id": import_id,
+                "transaction_date": payment_date,
+                "reference": payment_reference,
+                "external_id": external_id,
+                "row_hash": row_hash,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_statement_import_lines (
+                    id, organization_id, statement_import_id, line_number,
+                    external_id, bank_transaction_id, row_hash, status
+                ) VALUES (
+                    :id, :organization_id, :import_id, 2,
+                    :external_id, :transaction_id, :row_hash, 'IMPORTED'
+                )
+                """
+            ),
+            {
+                "id": f"ap-reconciliation-line-{suffix}",
+                "organization_id": organization_id,
+                "import_id": import_id,
+                "external_id": external_id,
+                "transaction_id": transaction_id,
+                "row_hash": row_hash,
+            },
+        )
+
+        preview_service = SupplierPaymentBankMatchingService(session)
+        reconciliation_service = SupplierPaymentReconciliationService(session)
+        initial_preview = await preview_service.preview(organization_id, payment_id)
+        assert initial_preview.status == "CANDIDATE_FOUND"
+        assert initial_preview.candidates[0].source_line_available is True
+
+        proposal = await reconciliation_service.propose(
+            organization_id,
+            actor_id,
+            payment_id,
+            transaction_id,
+            f"proposal-1-{suffix}",
+        )
+        assert proposal["event_type"] == "PROPOSED"
+        assert proposal["event_sequence"] == 1
+
+        proposal_retry = await reconciliation_service.propose(
+            organization_id,
+            actor_id,
+            payment_id,
+            transaction_id,
+            f"proposal-1-{suffix}",
+        )
+        assert proposal_retry["id"] == proposal["id"]
+
+        pending_preview = await preview_service.preview(organization_id, payment_id)
+        assert pending_preview.status == "RECONCILIATION_PENDING"
+        assert pending_preview.candidates[0].reconciliation_event_id == proposal["id"]
+
+        with pytest.raises(HTTPException) as same_actor_confirmation:
+            await reconciliation_service.confirm(
+                organization_id,
+                actor_id,
+                payment_id,
+                transaction_id,
+                proposal["id"],
+                f"same-actor-confirm-{suffix}",
+            )
+        assert same_actor_confirmation.value.status_code == 403
+
+        second_payment_conflict = await reconciliation_service.propose(
+            organization_id,
+            actor_id,
+            second_payment_id,
+            transaction_id,
+            f"second-payment-proposal-{suffix}",
+        )
+        assert second_payment_conflict is None
