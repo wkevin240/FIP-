@@ -129,11 +129,6 @@ class SupplierInvoiceAccountingCoding(Base):
     decided_at = Column(DateTime(timezone=True), nullable=True)
     decision_reason = Column(Text, nullable=True)
 
-    invoice = relationship("SupplierInvoice")
-    payable_account = relationship("Account", foreign_keys=[payable_account_id])
-    tax_component_account = relationship("Account", foreign_keys=[tax_component_account_id])
-    creator = relationship("User", foreign_keys=[created_by])
-    decider = relationship("User", foreign_keys=[decided_by])
     lines = relationship(
         "SupplierInvoiceAccountingCodingLine",
         back_populates="coding",
@@ -179,4 +174,3 @@ class SupplierInvoiceAccountingCodingLine(Base):
     description = Column(String(255), nullable=True)
 
     coding = relationship("SupplierInvoiceAccountingCoding", back_populates="lines")
-    account = relationship("Account")
