@@ -2969,7 +2969,7 @@ async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requir
     from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
     from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
 
-    async with postgres_session() as session:
+    async with _supplier_bank_preview_session() as session:
         if session is None:
             pytest.skip("PostgreSQL integration environment is not configured")
 
@@ -3151,7 +3151,7 @@ async def test_supplier_payment_ledger_link_rejects_draft_wrong_direction_and_am
 
     from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
 
-    async with postgres_session() as session:
+    async with _supplier_bank_preview_session() as session:
         if session is None:
             pytest.skip("PostgreSQL integration environment is not configured")
 
