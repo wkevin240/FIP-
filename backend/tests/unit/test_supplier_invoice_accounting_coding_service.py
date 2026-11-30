@@ -121,11 +121,14 @@ async def test_create_coding_rejects_creator_or_approver_reusing_own_invoice() -
     session.commit.assert_not_awaited()
 
 
+@pytest.mark.parametrize("functional_currency", [None, "EUR"])
 @pytest.mark.asyncio
-async def test_create_coding_fails_closed_when_functional_currency_is_missing_or_different() -> None:
+async def test_create_coding_fails_closed_when_functional_currency_is_missing_or_different(
+    functional_currency: str | None,
+) -> None:
     invoice = _invoice()
     supplier = SimpleNamespace(is_active=True)
-    organization = SimpleNamespace(functional_currency_code=None)
+    organization = SimpleNamespace(functional_currency_code=functional_currency)
     session = FakeSession(scalar_values=[invoice, supplier, organization])
     service = SupplierInvoiceAccountingCodingService(session)
 
@@ -251,4 +254,66 @@ async def test_rejection_requires_a_nonblank_reason() -> None:
         )
 
     assert exc_info.value.status_code == 422
+    session.commit.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_exact_idempotent_coding_retry_returns_existing_record_without_new_audit() -> None:
+    invoice = _invoice()
+    supplier = SimpleNamespace(is_active=True)
+    organization = SimpleNamespace(functional_currency_code="XAF")
+    data = _data()
+    request_hash = SupplierInvoiceAccountingCodingService._request_hash("invoice-1", data)
+    existing = SimpleNamespace(
+        invoice_id="invoice-1",
+        request_hash=request_hash,
+        status="DRAFT",
+        lines=[],
+    )
+    session = FakeSession(
+        scalar_values=[invoice, supplier, organization, existing],
+    )
+    service = SupplierInvoiceAccountingCodingService(session)
+    service.audit_repository.append = AsyncMock()
+
+    result = await service.create_coding(
+        "org-1",
+        "coding-creator",
+        "invoice-1",
+        "idempotency-1",
+        data,
+    )
+
+    assert result is existing
+    session.commit.assert_not_awaited()
+    service.audit_repository.append.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_reuse_with_different_payload_is_a_conflict() -> None:
+    invoice = _invoice()
+    supplier = SimpleNamespace(is_active=True)
+    organization = SimpleNamespace(functional_currency_code="XAF")
+    existing = SimpleNamespace(
+        invoice_id="invoice-1",
+        request_hash="b" * 64,
+        status="DRAFT",
+        lines=[],
+    )
+    session = FakeSession(
+        scalar_values=[invoice, supplier, organization, existing],
+    )
+    service = SupplierInvoiceAccountingCodingService(session)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.create_coding(
+            "org-1",
+            "coding-creator",
+            "invoice-1",
+            "idempotency-1",
+            _data(),
+        )
+
+    assert exc_info.value.status_code == 409
     session.commit.assert_not_awaited()
