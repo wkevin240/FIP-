@@ -31,6 +31,8 @@ async def _seed_posted_invoice(
     period: FiscalPeriod,
     creator: User,
     approver: User,
+    coding_creator: User,
+    coding_reviewer: User,
     journal_creator: User,
     journal_poster: User,
     debit_account: Account,
@@ -52,8 +54,8 @@ async def _seed_posted_invoice(
             status="APPROVED",
             idempotency_key=f"coding-{coding_id}",
             request_hash="a" * 64,
-            created_by=creator.id,
-            decided_by=approver.id,
+            created_by=coding_creator.id,
+            decided_by=coding_reviewer.id,
             decided_at=datetime(invoice.invoice_date.year, invoice.invoice_date.month, invoice.invoice_date.day, 10, 0, tzinfo=timezone.utc),
         )
     )
@@ -146,6 +148,16 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         email="close-checklist-approver@example.invalid",
         hashed_password="test-only-hash",
     )
+    coding_creator = User(
+        id="close-checklist-coding-creator",
+        email="close-checklist-coding-creator@example.invalid",
+        hashed_password="test-only-hash",
+    )
+    coding_reviewer = User(
+        id="close-checklist-coding-reviewer",
+        email="close-checklist-coding-reviewer@example.invalid",
+        hashed_password="test-only-hash",
+    )
     journal_creator = User(
         id="close-checklist-journal-creator",
         email="close-checklist-journal-creator@example.invalid",
@@ -202,7 +214,7 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         account_type="PAYABLE_BUCKET",
     )
     db_session.add_all(
-        [organization, creator, approver, journal_creator, journal_poster, supplier, year, january, february, debit_account, payable_account]
+        [organization, creator, approver, coding_creator, coding_reviewer, journal_creator, journal_poster, supplier, year, january, february, debit_account, payable_account]
     )
     await db_session.flush()
 
@@ -318,6 +330,8 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         period=january,
         creator=creator,
         approver=approver,
+        coding_creator=coding_creator,
+        coding_reviewer=coding_reviewer,
         journal_creator=journal_creator,
         journal_poster=journal_poster,
         debit_account=debit_account,
