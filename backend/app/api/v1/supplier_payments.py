@@ -174,11 +174,12 @@ async def propose_supplier_payment_bank_reconciliation(
 
 
 @router.post(
-    "/{payment_id}/reconciliation/proposals/{proposal_id}/confirm",
+    "/{payment_id}/reconciliation/transactions/{bank_transaction_id}/proposals/{proposal_id}/confirm",
     response_model=SupplierPaymentBankReconciliationEventResponse,
 )
 async def confirm_supplier_payment_bank_reconciliation(
     payment_id: str,
+    bank_transaction_id: str,
     proposal_id: str,
     payload: SupplierPaymentBankReconciliationConfirmCreate,
     tenant: CurrentTenant = Depends(
@@ -192,18 +193,19 @@ async def confirm_supplier_payment_bank_reconciliation(
         tenant.organization_id,
         tenant.user_id,
         payment_id,
-        await service.bank_transaction_id_for_event(tenant.organization_id, payment_id, proposal_id),
+        bank_transaction_id,
         proposal_id,
         payload.idempotency_key,
     )
 
 
 @router.post(
-    "/{payment_id}/reconciliation/proposals/{proposal_id}/reject",
+    "/{payment_id}/reconciliation/transactions/{bank_transaction_id}/proposals/{proposal_id}/reject",
     response_model=SupplierPaymentBankReconciliationEventResponse,
 )
 async def reject_supplier_payment_bank_reconciliation(
     payment_id: str,
+    bank_transaction_id: str,
     proposal_id: str,
     payload: SupplierPaymentBankReconciliationReasonCreate,
     tenant: CurrentTenant = Depends(
@@ -217,7 +219,7 @@ async def reject_supplier_payment_bank_reconciliation(
         tenant.organization_id,
         tenant.user_id,
         payment_id,
-        _bank_transaction_id_for_event(service, proposal_id),
+        bank_transaction_id,
         proposal_id,
         payload.idempotency_key,
         payload.reason,
@@ -225,11 +227,12 @@ async def reject_supplier_payment_bank_reconciliation(
 
 
 @router.post(
-    "/{payment_id}/reconciliation/confirmations/{confirmation_event_id}/reversal",
+    "/{payment_id}/reconciliation/transactions/{bank_transaction_id}/confirmations/{confirmation_event_id}/reversal",
     response_model=SupplierPaymentBankReconciliationEventResponse,
 )
 async def reverse_supplier_payment_bank_reconciliation(
     payment_id: str,
+    bank_transaction_id: str,
     confirmation_event_id: str,
     payload: SupplierPaymentBankReconciliationReasonCreate,
     tenant: CurrentTenant = Depends(
@@ -243,7 +246,7 @@ async def reverse_supplier_payment_bank_reconciliation(
         tenant.organization_id,
         tenant.user_id,
         payment_id,
-        await service.bank_transaction_id_for_event(tenant.organization_id, payment_id, confirmation_event_id),
+        bank_transaction_id,
         confirmation_event_id,
         payload.idempotency_key,
         payload.reason,
