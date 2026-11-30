@@ -126,3 +126,38 @@ The PostgreSQL contract tests verify pending/approved posting blocks,
 maker-checker rejection, immutable event history, and a replacement link after
 approval. These tests exercise database guards; they do not claim that a
 journal was posted or that a real supplier invoice was corrected.
+
+
+## Posting through the general-ledger service
+
+The source-linked journal remains a normal JournalEntry in DRAFT until a
+separately authorized user invokes the existing journal-posting operation.
+FIP does not post it as part of invoice approval, coding approval, draft
+generation, or void rejection.
+
+The posting path uses the shared JournalEntryService.post implementation:
+
+- The journal creator cannot post their own draft.
+- The selected fiscal period must still be open and contain the entry date.
+- The journal lines must still balance.
+- The database source-link guard rechecks that every linked account remains
+  active and belongs to the invoice organization.
+- A pending or approved void request blocks the DRAFT to POSTED transition
+  in PostgreSQL. A rejected void request leaves the draft eligible for posting.
+- The journal status change, one LedgerPosting per journal line, and the
+  JOURNAL_ENTRY_POSTED audit event are committed in one transaction.
+- A retry against an already-posted journal with its ledger rows present
+  returns the existing posting result without adding duplicate ledger rows or
+  duplicate posting audit events.
+
+The PostgreSQL integration contract calls the production
+SupplierInvoiceJournalDraftService and JournalEntryService. It verifies the
+rejected-void path through persisted ledger rows and the audit hash chain,
+and verifies that pending/approved void states are rejected by the posting
+service with no ledger rows left behind. The fixtures are held inside an outer
+rollback transaction; they are not production or seed data.
+
+This contract proves the application/database lifecycle against PostgreSQL.
+It does not validate the economic substance of a real invoice, the selected
+account classification, tax deductibility, VAT recoverability, or any
+OHADA/SYSCOHADA treatment.
