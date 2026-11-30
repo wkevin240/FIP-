@@ -167,8 +167,17 @@ The preview reports `CANDIDATE_FOUND`, `AMBIGUOUS`,
 `REFERENCE_CONFLICT`, `EVIDENCE_INCOMPLETE`, `NO_CANDIDATE` or
 `NOT_APPLICABLE`. A cash, cheque, mobile-money or other non-bank-transfer
 payment is `NOT_APPLICABLE`; a reversed payment is also `NOT_APPLICABLE`.
-Missing original statement bytes are surfaced as an evidence blocker. The
-endpoint is read-only: it appends no reconciliation event or audit event,
+
+Each candidate now carries both statement-level and source-row provenance:
+`source_import_id`, format version, whole-file SHA-256, original-file byte
+availability, source line number, source-row SHA-256 and line status. The line is
+joined to the bank transaction through its original import, tenant, transaction
+ID and external ID. A candidate is `EVIDENCE_INCOMPLETE` unless the original
+statement bytes are retained and the matching source line exists with status
+`IMPORTED`. A file hash alone is not treated as proof of which row produced the
+movement. This read model does not load the deferred original file bytes.
+
+The endpoint is read-only: it appends no reconciliation event or audit event,
 creates no allocation, initiates no transfer and does not claim bank settlement
 or general-ledger posting. Every candidate requires human review. The preview
 does not yet reserve a bank movement; duplicate prevention belongs to the
