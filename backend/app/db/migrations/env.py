@@ -33,6 +33,8 @@ from app.models import (
     Role,
     Supplier,
     SupplierInvoice,
+    SupplierInvoiceAccountingCoding,
+    SupplierInvoiceAccountingCodingLine,
     SupplierPayment,
     SupplierPaymentAllocation,
     SupplierPaymentReversal,

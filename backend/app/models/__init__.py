@@ -13,6 +13,10 @@ from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice
+from app.models.supplier_invoice_accounting_coding import (
+    SupplierInvoiceAccountingCoding,
+    SupplierInvoiceAccountingCodingLine,
+)
 from app.models.supplier_payment import (
     SupplierPayment,
     SupplierPaymentAllocation,
@@ -52,6 +56,8 @@ __all__ = [
     "CustomerReceiptAllocationReversal",
     "Supplier",
     "SupplierInvoice",
+    "SupplierInvoiceAccountingCoding",
+    "SupplierInvoiceAccountingCodingLine",
     "SupplierPayment",
     "SupplierPaymentAllocation",
     "SupplierPaymentReversal",
