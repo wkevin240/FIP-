@@ -12,21 +12,23 @@ FIP is being developed as a Financial Operating System, not as a collection of C
 
 ## Target architecture
 
-    Experience / API
-           |
-    Application workflows
-           |
-    Financial domains
-      Accounting | AR/AP | Inventory | Assets | Treasury | Banking | Tax | Finance
-           |
-    Controls + Audit + Workflow
-           |
-    Shared deterministic Calculation Kernel
-           |
-    Financial source of truth
-      Journal -> POSTED Ledger -> verified facts
-           |
-    PostgreSQL / integrations / documents
+```text
+Experience / API
+       |
+Application workflows
+       |
+Financial domains
+  Accounting | AR/AP | Inventory | Assets | Treasury | Banking | Tax | Finance
+       |
+Controls + Audit + Workflow
+       |
+Shared deterministic Calculation Kernel
+       |
+Financial source of truth
+  Journal -> POSTED Ledger -> verified facts
+       |
+PostgreSQL / integrations / documents
+```
 
 The kernel is shared infrastructure for deterministic financial calculations. Domain engines own their business semantics. AI remains above verified financial facts and cannot bypass authorization or accounting controls.
 
@@ -55,15 +57,22 @@ The kernel is shared infrastructure for deterministic financial calculations. Do
 Priority is executable business capability, not empty module scaffolding.
 
 - [x] Customer master data foundation
-- [ ] Customer receivables lifecycle
-- [x] Customer invoice draft / issue boundary, receipt allocation, invoice balance read model and append-only allocation reversal (ledger posting and credit notes remain separate)
-- [ ] Supplier master data and payables lifecycle
-- [ ] Invoice -> accounting entry boundary
-- [ ] Payment -> allocation -> ledger boundary
-- [ ] Bank transaction import boundary
-- [ ] Bank reconciliation matching and exception workflow
+- [x] Customer invoice draft / issue boundary
+- [x] Customer receipt capture, allocation and append-only allocation reversal
+- [x] Supplier master data foundation
+- [x] Supplier invoice intake, approval segregation and UTC approval provenance
+- [x] Approved supplier invoice exposure aging (not a settled balance)
+- [x] Supplier payment capture, invoice allocation, idempotent reversal and supplier-identity snapshot
+- [x] Bank statement import with retained source evidence and balance-continuity validation
+- [x] Customer receipt matching with maker-checker reconciliation events
+- [x] Confirmed customer receipt reconciliation linked to an existing POSTED journal entry
+- [ ] Supplier payment -> Treasury bank-debit reconciliation
+- [ ] Supplier invoice -> accounting entry boundary
+- [ ] Supplier payment -> allocation -> general-ledger boundary
 - [ ] Period-end control checklist
-- [ ] Role separation for create / approve / post / reverse / close
+- [x] Role separation for implemented invoice, payment, receipt and reconciliation transitions
+
+The AP and Treasury migration histories are joined by 20261130_0039. This is a schema-history convergence point; it does not itself create a supplier-payment bank match or a supplier-payment journal entry.
 
 Each slice must reuse the existing ledger, tenant, audit and calculation boundaries rather than introduce parallel financial state.
 
@@ -128,4 +137,8 @@ CI, migrations, authorization, audit, recovery and deployment checks must be ver
 
 ## Current focus
 
-The current receivables branch adds a controlled, append-only correction path for receipt allocations while preserving the accounting core. The next work should connect receipts to verified bank and ledger evidence rather than treating an allocation as proof of cash settlement. Avoid adding generic abstractions that do not unlock a concrete December delivery capability.
+The integration branch contains both the supplier invoice/payment lifecycle and the customer receipt/Treasury lifecycle. Revision 20261130_0039 joins the two Alembic heads so the combined schema has one upgrade path. CI must prove the full migration, AP and Treasury PostgreSQL contracts, and Alembic metadata parity before this integration is considered mergeable.
+
+This convergence does not yet reconcile SupplierPayment with BankTransaction. A recorded AP payment is not proof of transfer execution or bank settlement. Treasury's current maker-checker and posted-ledger link apply to customer receipt reconciliations only. The next vertical slice is an append-only supplier-payment-to-bank-debit reconciliation with tenant, currency, amount, source-evidence, idempotency and maker-checker controls. It must link only to existing, verified financial records and must not create a journal entry automatically.
+
+No OHADA or tax rule is inferred by this integration. Regulatory rules remain blocked until authoritative sources and effective dates are verified.

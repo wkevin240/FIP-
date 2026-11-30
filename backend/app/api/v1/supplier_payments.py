@@ -1,0 +1,123 @@
+from datetime import date
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dependencies import CurrentTenant, require_permission
+from app.db.session import get_db
+from app.models.supplier_payment import SupplierPaymentMethod
+from app.schemas.supplier_payment import (
+    SupplierPaymentAllocationCreate,
+    SupplierPaymentAllocationResponse,
+    SupplierPaymentCreate,
+    SupplierPaymentReconciliationResponse,
+    SupplierPaymentResponse,
+    SupplierPaymentReverse,
+    SupplierPaymentWorklistResponse,
+    SupplierPaymentWorklistStatus,
+)
+from app.services.supplier_payment_service import SupplierPaymentService
+
+router = APIRouter()
+
+
+async def get_supplier_payment_service(
+    session: AsyncSession = Depends(get_db),
+) -> SupplierPaymentService:
+    return SupplierPaymentService(session)
+
+
+@router.post("/", response_model=SupplierPaymentResponse, status_code=status.HTTP_201_CREATED)
+async def record_supplier_payment(
+    payment_in: SupplierPaymentCreate,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
+    tenant: CurrentTenant = Depends(require_permission("supplier_payment:create")),
+    service: SupplierPaymentService = Depends(get_supplier_payment_service),
+):
+    return await service.record_payment(
+        tenant.organization_id, tenant.user_id, payment_in, idempotency_key
+    )
+
+
+@router.get("/", response_model=SupplierPaymentWorklistResponse)
+async def list_supplier_payments(
+    supplier_id: str | None = Query(default=None, min_length=1, max_length=128),
+    status_filter: SupplierPaymentWorklistStatus | None = Query(default=None, alias="status"),
+    payment_method: SupplierPaymentMethod | None = Query(default=None),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=512),
+    tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
+    service: SupplierPaymentService = Depends(get_supplier_payment_service),
+):
+    return await service.list_payments(
+        tenant.organization_id,
+        supplier_id=supplier_id,
+        status_filter=status_filter,
+        payment_method=payment_method,
+        start_date=start_date,
+        end_date=end_date,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.get("/{payment_id}", response_model=SupplierPaymentResponse)
+async def read_supplier_payment(
+    payment_id: str,
+    tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
+    service: SupplierPaymentService = Depends(get_supplier_payment_service),
+):
+    return await service.get(tenant.organization_id, payment_id)
+
+
+@router.post(
+    "/{payment_id}/allocations",
+    response_model=SupplierPaymentAllocationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def allocate_supplier_payment(
+    payment_id: str,
+    allocation_in: SupplierPaymentAllocationCreate,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
+    tenant: CurrentTenant = Depends(require_permission("supplier_payment:allocate")),
+    service: SupplierPaymentService = Depends(get_supplier_payment_service),
+):
+    return await service.allocate(
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        allocation_in,
+        idempotency_key,
+    )
+
+
+@router.get(
+    "/{payment_id}/reconciliation",
+    response_model=SupplierPaymentReconciliationResponse,
+)
+async def read_supplier_payment_reconciliation(
+    payment_id: str,
+    tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
+    service: SupplierPaymentService = Depends(get_supplier_payment_service),
+):
+    return await service.get(tenant.organization_id, payment_id)
+
+
+@router.post("/{payment_id}/reverse", response_model=SupplierPaymentResponse)
+async def reverse_supplier_payment(
+    payment_id: str,
+    reversal_in: SupplierPaymentReverse,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
+    tenant: CurrentTenant = Depends(require_permission("supplier_payment:reverse")),
+    service: SupplierPaymentService = Depends(get_supplier_payment_service),
+):
+    return await service.reverse(
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        reversal_in,
+        idempotency_key,
+    )

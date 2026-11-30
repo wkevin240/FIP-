@@ -13,6 +13,9 @@ from app.api.v1.audit import router as audit_router
 from app.api.v1.customers import router as customers_router
 from app.api.v1.invoicing.customer_invoices import router as customer_invoices_router
 from app.api.v1.invoicing.customer_receipts import router as customer_receipts_router
+from app.api.v1.suppliers import router as suppliers_router
+from app.api.v1.supplier_invoices import router as supplier_invoices_router
+from app.api.v1.supplier_payments import router as supplier_payments_router
 from app.api.v1.treasury.bank_accounts import router as treasury_bank_accounts_router
 from app.api.v1.treasury.bank_statement_imports import router as bank_statement_imports_router
 from app.api.v1.treasury.customer_receipt_matching import router as customer_receipt_matching_router
@@ -32,6 +35,9 @@ api_router.include_router(audit_router, prefix="/accounting/audit", tags=["Accou
 api_router.include_router(customers_router, prefix="/customers", tags=["Customers"])
 api_router.include_router(customer_invoices_router, prefix="/customer-invoices", tags=["Customer Invoices"])
 api_router.include_router(customer_receipts_router, prefix="/customer-receipts", tags=["Customer Receipts"])
+api_router.include_router(suppliers_router, prefix="/suppliers", tags=["Suppliers"])
+api_router.include_router(supplier_invoices_router, prefix="/supplier-invoices", tags=["Supplier Invoices"])
+api_router.include_router(supplier_payments_router, prefix="/supplier-payments", tags=["Supplier Payments"])
 api_router.include_router(
     treasury_bank_accounts_router,
     prefix="/treasury/bank-accounts",
@@ -47,7 +53,6 @@ api_router.include_router(
     prefix="/treasury/bank-statements",
     tags=["Treasury - Customer Receipt Matching"],
 )
-
 api_router.include_router(
     customer_receipt_reconciliation_router,
     prefix="/treasury/bank-statements",
