@@ -11,6 +11,10 @@ from app.schemas.supplier_payment import (
     SupplierPaymentAllocationCreate,
     SupplierPaymentAllocationResponse,
     SupplierPaymentCreate,
+    SupplierPaymentBankReconciliationProposalCreate,
+    SupplierPaymentBankReconciliationConfirmCreate,
+    SupplierPaymentBankReconciliationReasonCreate,
+    SupplierPaymentBankReconciliationEventResponse,
     SupplierPaymentReconciliationResponse,
     SupplierPaymentResponse,
     SupplierPaymentReverse,
@@ -21,6 +25,9 @@ from app.services.supplier_payment_bank_matching_service import (
     SupplierPaymentBankMatchingService,
 )
 from app.services.supplier_payment_service import SupplierPaymentService
+from app.services.supplier_payment_reconciliation_service import (
+    SupplierPaymentReconciliationService,
+)
 
 router = APIRouter()
 
@@ -35,6 +42,12 @@ async def get_supplier_payment_bank_matching_service(
     session: AsyncSession = Depends(get_db),
 ) -> SupplierPaymentBankMatchingService:
     return SupplierPaymentBankMatchingService(session)
+
+
+async def get_supplier_payment_reconciliation_service(
+    session: AsyncSession = Depends(get_db),
+) -> SupplierPaymentReconciliationService:
+    return SupplierPaymentReconciliationService(session)
 
 
 @router.post("/", response_model=SupplierPaymentResponse, status_code=status.HTTP_201_CREATED)
@@ -133,3 +146,121 @@ async def reverse_supplier_payment(
         reversal_in,
         idempotency_key,
     )
+
+
+
+@router.post(
+    "/{payment_id}/reconciliation/proposals",
+    response_model=SupplierPaymentBankReconciliationEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def propose_supplier_payment_bank_reconciliation(
+    payment_id: str,
+    payload: SupplierPaymentBankReconciliationProposalCreate,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:propose")
+    ),
+    service: SupplierPaymentReconciliationService = Depends(
+        get_supplier_payment_reconciliation_service
+    ),
+):
+    return await service.propose(
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        payload.bank_transaction_id,
+        payload.idempotency_key,
+    )
+
+
+@router.post(
+    "/{payment_id}/reconciliation/proposals/{proposal_id}/confirm",
+    response_model=SupplierPaymentBankReconciliationEventResponse,
+)
+async def confirm_supplier_payment_bank_reconciliation(
+    payment_id: str,
+    proposal_id: str,
+    payload: SupplierPaymentBankReconciliationConfirmCreate,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:decide")
+    ),
+    service: SupplierPaymentReconciliationService = Depends(
+        get_supplier_payment_reconciliation_service
+    ),
+):
+    return await service.confirm(
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        await service.bank_transaction_id_for_event(tenant.organization_id, payment_id, proposal_id),
+        proposal_id,
+        payload.idempotency_key,
+    )
+
+
+@router.post(
+    "/{payment_id}/reconciliation/proposals/{proposal_id}/reject",
+    response_model=SupplierPaymentBankReconciliationEventResponse,
+)
+async def reject_supplier_payment_bank_reconciliation(
+    payment_id: str,
+    proposal_id: str,
+    payload: SupplierPaymentBankReconciliationReasonCreate,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:decide")
+    ),
+    service: SupplierPaymentReconciliationService = Depends(
+        get_supplier_payment_reconciliation_service
+    ),
+):
+    return await service.reject(
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        _bank_transaction_id_for_event(service, proposal_id),
+        proposal_id,
+        payload.idempotency_key,
+        payload.reason,
+    )
+
+
+@router.post(
+    "/{payment_id}/reconciliation/confirmations/{confirmation_event_id}/reversal",
+    response_model=SupplierPaymentBankReconciliationEventResponse,
+)
+async def reverse_supplier_payment_bank_reconciliation(
+    payment_id: str,
+    confirmation_event_id: str,
+    payload: SupplierPaymentBankReconciliationReasonCreate,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:reverse")
+    ),
+    service: SupplierPaymentReconciliationService = Depends(
+        get_supplier_payment_reconciliation_service
+    ),
+):
+    return await service.reverse(
+        tenant.organization_id,
+        tenant.user_id,
+        payment_id,
+        await service.bank_transaction_id_for_event(tenant.organization_id, payment_id, confirmation_event_id),
+        confirmation_event_id,
+        payload.idempotency_key,
+        payload.reason,
+    )
+
+
+@router.get(
+    "/{payment_id}/reconciliation/events",
+    response_model=list[SupplierPaymentBankReconciliationEventResponse],
+)
+async def read_supplier_payment_bank_reconciliation_history(
+    payment_id: str,
+    tenant: CurrentTenant = Depends(
+        require_permission("supplier_payment_reconciliation:read")
+    ),
+    service: SupplierPaymentReconciliationService = Depends(
+        get_supplier_payment_reconciliation_service
+    ),
+):
+    return await service.history(tenant.organization_id, payment_id)

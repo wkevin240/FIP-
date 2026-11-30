@@ -27,6 +27,7 @@ class PermissionService:
             "supplier_invoice:create", "supplier_invoice:read", "supplier_invoice:update",
             "supplier_invoice:approve", "supplier_invoice:cancel",
             "supplier_payment:create", "supplier_payment:read", "supplier_payment:allocate",
+            "supplier_payment_reconciliation:read", "supplier_payment_reconciliation:propose",
         }),
         MembershipRole.MANAGER.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
@@ -37,6 +38,8 @@ class PermissionService:
             "treasury_receipt_matching:reverse", "treasury_bank_account:read", "bank_statement:read",
             "supplier:read", "supplier_invoice:read", "supplier_invoice:approve",
             "supplier_invoice:cancel", "supplier_payment:read", "supplier_payment:reverse",
+            "supplier_payment_reconciliation:read", "supplier_payment_reconciliation:decide",
+            "supplier_payment_reconciliation:reverse",
         }),
         MembershipRole.USER.value: frozenset(),
         MembershipRole.AUDITOR.value: frozenset({
@@ -46,6 +49,7 @@ class PermissionService:
             "customer:read", "customer_invoice:read", "customer_receipt:read",
             "treasury_receipt_matching:read", "treasury_bank_account:read", "bank_statement:read",
             "supplier:read", "supplier_invoice:read", "supplier_payment:read",
+            "supplier_payment_reconciliation:read",
         }),
     }
 

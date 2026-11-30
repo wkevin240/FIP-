@@ -18,6 +18,7 @@ from app.core.config import settings
 from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
 from app.models.supplier_payment import SupplierPayment, SupplierPaymentAllocation, SupplierPaymentReversal
+from app.models.supplier_payment_bank_reconciliation_event import SupplierPaymentBankReconciliationEvent
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.supplier_repository import SupplierRepository
 from app.schemas.supplier_payment import (
@@ -770,6 +771,39 @@ class SupplierPaymentService:
                     detail="Idempotency-Key was already used with a different supplier payment reversal",
                 )
             return await self._payment_response(organization_id, payment_id)
+
+        latest_reconciliation_events = (
+            select(
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id.label("bank_transaction_id"),
+                func.max(SupplierPaymentBankReconciliationEvent.event_sequence).label("event_sequence"),
+            )
+            .where(SupplierPaymentBankReconciliationEvent.organization_id == organization_id)
+            .group_by(SupplierPaymentBankReconciliationEvent.bank_transaction_id)
+            .subquery()
+        )
+        active_reconciliation = await self.session.scalar(
+            select(SupplierPaymentBankReconciliationEvent.id)
+            .join(
+                latest_reconciliation_events,
+                and_(
+                    latest_reconciliation_events.c.bank_transaction_id
+                    == SupplierPaymentBankReconciliationEvent.bank_transaction_id,
+                    latest_reconciliation_events.c.event_sequence
+                    == SupplierPaymentBankReconciliationEvent.event_sequence,
+                ),
+            )
+            .where(
+                SupplierPaymentBankReconciliationEvent.organization_id == organization_id,
+                SupplierPaymentBankReconciliationEvent.supplier_payment_id == payment_id,
+                SupplierPaymentBankReconciliationEvent.event_type.in_(("PROPOSED", "CONFIRMED")),
+            )
+            .limit(1)
+        )
+        if active_reconciliation is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Reverse the active supplier bank reconciliation before reversing the payment",
+            )
 
         existing_for_payment = await self.session.scalar(
             select(SupplierPaymentReversal).where(

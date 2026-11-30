@@ -1,13 +1,16 @@
 from decimal import Decimal
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.supplier_payment import (
     SupplierPayment,
     SupplierPaymentMethod,
     SupplierPaymentReversal,
+)
+from app.models.supplier_payment_bank_reconciliation_event import (
+    SupplierPaymentBankReconciliationEvent,
 )
 from app.models.treasury.bank_account import TreasuryBankAccount
 from app.models.treasury.bank_statement_import import (
@@ -24,9 +27,7 @@ CENT = Decimal("0.01")
 
 
 class SupplierPaymentBankMatchingService:
-    """Read-only preview of tenant-scoped supplier payments against imported bank
-    debits. It never persists a match or changes financial state.
-    """
+    """Read-only preview of tenant-scoped supplier payments against imported bank debits."""
 
     MAX_CANDIDATES = 100
     MATCHING_POLICY = (
@@ -42,6 +43,7 @@ class SupplierPaymentBankMatchingService:
         payment_id: str,
         *,
         limit: int = 20,
+        allow_active_reconciliation_event_id: str | None = None,
     ) -> SupplierPaymentReconciliationResponse:
         if not 1 <= limit <= self.MAX_CANDIDATES:
             raise HTTPException(
@@ -101,6 +103,17 @@ class SupplierPaymentBankMatchingService:
                 blockers=blockers,
             )
 
+        latest_event_id = (
+            select(SupplierPaymentBankReconciliationEvent.id)
+            .where(
+                SupplierPaymentBankReconciliationEvent.organization_id == organization_id,
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id == BankTransaction.id,
+            )
+            .order_by(desc(SupplierPaymentBankReconciliationEvent.event_sequence))
+            .limit(1)
+            .correlate(BankTransaction)
+            .scalar_subquery()
+        )
         candidate_total = func.count().over().label("candidate_total")
         statement = (
             select(
@@ -113,6 +126,8 @@ class SupplierPaymentBankMatchingService:
                 BankStatementImportLine.line_number.label("source_line_number"),
                 BankStatementImportLine.row_hash.label("source_row_hash"),
                 BankStatementImportLine.status.label("source_line_status"),
+                SupplierPaymentBankReconciliationEvent.id.label("reconciliation_event_id"),
+                SupplierPaymentBankReconciliationEvent.event_type.label("reconciliation_event_type"),
                 candidate_total,
             )
             .join(
@@ -137,6 +152,10 @@ class SupplierPaymentBankMatchingService:
                     BankStatementImportLine.bank_transaction_id == BankTransaction.id,
                     BankStatementImportLine.external_id == BankTransaction.external_id,
                 ),
+            )
+            .outerjoin(
+                SupplierPaymentBankReconciliationEvent,
+                SupplierPaymentBankReconciliationEvent.id == latest_event_id,
             )
             .where(
                 BankTransaction.organization_id == organization_id,
@@ -174,6 +193,8 @@ class SupplierPaymentBankMatchingService:
                 source_line_number,
                 source_row_hash,
                 source_line_status,
+                reconciliation_event_id,
+                reconciliation_event_type,
                 _,
             ) = row
             bank_amount = Decimal(transaction.amount).quantize(CENT)
@@ -191,11 +212,25 @@ class SupplierPaymentBankMatchingService:
                 source_line_number is not None
                 and source_row_hash is not None
                 and source_line_status == "IMPORTED"
+                and source_row_hash == transaction.row_hash
             )
             if not source_available:
                 blockers.append("ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE")
             if not source_line_available:
                 blockers.append("ORIGINAL_BANK_STATEMENT_LINE_UNAVAILABLE")
+
+            reconciliation_status = {
+                "PROPOSED": "PROPOSAL_PENDING",
+                "CONFIRMED": "CONFIRMED",
+                "REJECTED": "REJECTED",
+                "REVERSED": "REVERSED",
+            }.get(reconciliation_event_type, "AVAILABLE")
+            active_reconciliation = (
+                reconciliation_event_type in {"PROPOSED", "CONFIRMED"}
+                and reconciliation_event_id != allow_active_reconciliation_event_id
+            )
+            if active_reconciliation:
+                blockers.append("BANK_MOVEMENT_ALREADY_RECONCILED")
 
             if reference_match and amount_match and date_match and currency_match:
                 match_basis = "REFERENCE_AMOUNT_DATE"
@@ -219,13 +254,13 @@ class SupplierPaymentBankMatchingService:
                     source_row_hash=source_row_hash,
                     source_line_status=source_line_status,
                     source_line_available=source_line_available,
+                    reconciliation_event_id=reconciliation_event_id,
+                    reconciliation_status=reconciliation_status,
                     transaction_date=transaction.transaction_date,
                     bank_amount=bank_amount,
                     payment_amount=payment_amount,
                     amount_difference=(absolute_bank_amount - payment_amount).quantize(CENT),
-                    date_difference_days=(
-                        transaction.transaction_date - payment.payment_date
-                    ).days,
+                    date_difference_days=(transaction.transaction_date - payment.payment_date).days,
                     currency_code=bank_account.currency_code,
                     external_id=transaction.external_id,
                     reference=transaction.reference,
@@ -257,6 +292,13 @@ class SupplierPaymentBankMatchingService:
                 blockers.append("BANK_DEBIT_CURRENCY_MISMATCH")
             if blockers:
                 result_status = "REFERENCE_CONFLICT"
+            elif candidate.blockers and "BANK_MOVEMENT_ALREADY_RECONCILED" in candidate.blockers:
+                blockers.extend(candidate.blockers)
+                result_status = (
+                    "RECONCILIATION_PENDING"
+                    if candidate.reconciliation_status == "PROPOSAL_PENDING"
+                    else "ALREADY_RECONCILED"
+                )
             elif not candidate.source_available or not candidate.source_line_available:
                 result_status = "EVIDENCE_INCOMPLETE"
                 blockers.extend(candidate.blockers)
@@ -270,6 +312,7 @@ class SupplierPaymentBankMatchingService:
                 "candidates_truncated": truncated,
                 "candidates": candidates,
                 "blockers": blockers,
+                "requires_human_confirmation": result_status != "ALREADY_RECONCILED",
             },
             status=result_status,
         )
