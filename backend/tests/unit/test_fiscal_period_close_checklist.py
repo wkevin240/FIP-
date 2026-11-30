@@ -249,8 +249,49 @@ async def test_close_checklist_reports_ap_review_items_without_changing_ledger_g
         date(2026, 2, 2),
         SupplierInvoiceStatus.APPROVED,
     )
+    other_organization = Organization(id="org-period-close-checklist-other", name="Other tenant fixture")
+    other_creator = User(
+        id="close-checklist-other-creator",
+        email="close-checklist-other-creator@example.invalid",
+        hashed_password="test-only-hash",
+    )
+    other_supplier = Supplier(
+        id="close-checklist-other-supplier",
+        organization_id=other_organization.id,
+        code="OTHER-CHECKLIST-SUPPLIER",
+        legal_name="Other tenant supplier fixture",
+        created_by=other_creator.id,
+        updated_by=other_creator.id,
+    )
+    other_tenant_invoice = SupplierInvoice(
+        id="close-checklist-other-invoice",
+        organization_id=other_organization.id,
+        supplier_id=other_supplier.id,
+        invoice_number="OTHER-CHK-DRAFT",
+        invoice_date=date(2026, 1, 20),
+        due_date=date(2026, 1, 25),
+        currency_code="XAF",
+        subtotal=Decimal("50.00"),
+        tax_amount=Decimal("0.00"),
+        total_amount=Decimal("50.00"),
+        description="Other tenant invoice fixture",
+        status=SupplierInvoiceStatus.DRAFT,
+        created_by=other_creator.id,
+        updated_by=other_creator.id,
+    )
     db_session.add_all(
-        [draft_invoice, approved_without_journal, posted_inside, posted_outside, cancelled_invoice, outside_invoice]
+        [
+            draft_invoice,
+            approved_without_journal,
+            posted_inside,
+            posted_outside,
+            cancelled_invoice,
+            outside_invoice,
+            other_organization,
+            other_creator,
+            other_supplier,
+            other_tenant_invoice,
+        ]
     )
     await db_session.flush()
 
