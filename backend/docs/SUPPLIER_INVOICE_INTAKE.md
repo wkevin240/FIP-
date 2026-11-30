@@ -366,22 +366,25 @@ OHADA account mapping and not a journal posting.
 - Coding is available only for APPROVED invoices whose currency exactly equals
   the organization's configured functional currency. No FX conversion is
   attempted.
-- The accountant explicitly selects the supplier-payable liability account,
+- The accountant explicitly selects the account used for the supplier payable,
   the debit allocations for the invoice subtotal, and—when the invoice has a
   non-zero tax component—the account to which that component is assigned.
 - The subtotal allocations must equal the stored invoice subtotal exactly.
-  The manually selected tax-component account must be an active ASSET or
-  EXPENSE account. FIP does not decide whether the tax is deductible, recoverable
-  or non-deductible, and does not calculate or validate a tax amount.
+  The selected accounts must be active and tenant-owned. FIP does not yet validate
+  account nature: the current `account_type` field is unconstrained free text, so
+  the reviewer must verify that the selected payable, subtotal and tax-component
+  accounts are appropriate. FIP does not decide whether the tax is deductible,
+  recoverable or non-deductible, and does not calculate or validate a tax amount.
 - No SYSCOHADA/OHADA account number is inferred. Account IDs must already exist
-  in the same organization and be active.
+  in the same organization and be active. Account-type taxonomy is not inferred
+  or normalized by this workflow.
 - Coding creation is limited to the accountant permission. A manager or
   administrator makes the separate approval/rejection decision. The reviewer
   must differ from the invoice creator, invoice approver and coding creator.
 - A rejected coding remains in history and a new version may be proposed.
   An active DRAFT or APPROVED version prevents another active proposal.
 - PostgreSQL enforces tenant-scoped account/invoice references, active-account
-  types, subtotal equality at transaction commit, maker-checker metadata,
+  status, subtotal equality at transaction commit, maker-checker metadata,
   immutable decisions and immutable lines after decision. Audit events are
   appended in the same transaction as creation and decision.
 
