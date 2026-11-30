@@ -1,7 +1,10 @@
 from datetime import date
 from decimal import Decimal
 
+from unittest.mock import AsyncMock
+
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.models.supplier_payment import SupplierPaymentMethod
@@ -113,3 +116,81 @@ def test_supplier_payment_bank_preview_can_report_missing_source_line_without_fa
     assert candidate.source_line_number is None
     assert candidate.source_row_hash is None
     assert candidate.source_line_status is None
+
+
+
+def test_supplier_payment_bank_preview_exposes_active_reconciliation_state():
+    candidate = _candidate(
+        reconciliation_event_id="reconciliation-event-1",
+        reconciliation_status="PROPOSAL_PENDING",
+        blockers=["BANK_MOVEMENT_ALREADY_RECONCILED"],
+    )
+    assert candidate.reconciliation_event_id == "reconciliation-event-1"
+    assert candidate.reconciliation_status == "PROPOSAL_PENDING"
+    assert "BANK_MOVEMENT_ALREADY_RECONCILED" in candidate.blockers
+
+
+def test_supplier_payment_reconciliation_proposal_request_normalizes_identifiers():
+    from app.schemas.supplier_payment import SupplierPaymentBankReconciliationProposalCreate
+
+    payload = SupplierPaymentBankReconciliationProposalCreate(
+        bank_transaction_id=" bank-transaction-1 ",
+        idempotency_key=" proposal-key-1 ",
+    )
+    assert payload.bank_transaction_id == "bank-transaction-1"
+    assert payload.idempotency_key == "proposal-key-1"
+
+
+def test_supplier_payment_reconciliation_reason_request_rejects_blank_reason():
+    from pydantic import ValidationError
+    from app.schemas.supplier_payment import SupplierPaymentBankReconciliationReasonCreate
+
+    with pytest.raises(ValidationError):
+        SupplierPaymentBankReconciliationReasonCreate(
+            idempotency_key="decision-key",
+            reason="   ",
+        )
+
+
+
+@pytest.mark.parametrize("event_type,previous_type", [("REJECTED", "PROPOSED"), ("REVERSED", "CONFIRMED")])
+@pytest.mark.parametrize("reason", [None, "   "])
+@pytest.mark.asyncio
+async def test_supplier_payment_reconciliation_service_rejects_blank_decision_reason_before_database_access(
+    event_type,
+    previous_type,
+    reason,
+):
+    from app.services.supplier_payment_reconciliation_service import (
+        SupplierPaymentReconciliationService,
+    )
+
+    session = AsyncMock()
+    service = SupplierPaymentReconciliationService(session)
+    service._transaction_for_update = AsyncMock()
+
+    with pytest.raises(HTTPException) as exc_info:
+        if event_type == "REJECTED":
+            await service.reject(
+                organization_id="organization-1",
+                actor_id="manager-1",
+                payment_id="payment-1",
+                bank_transaction_id="bank-transaction-1",
+                proposal_id="previous-event-1",
+                idempotency_key="decision-key-1",
+                reason=reason,
+            )
+        else:
+            await service.reverse(
+                organization_id="organization-1",
+                actor_id="manager-1",
+                payment_id="payment-1",
+                bank_transaction_id="bank-transaction-1",
+                confirmation_event_id="previous-event-1",
+                idempotency_key="decision-key-1",
+                reason=reason,
+            )
+
+    assert exc_info.value.status_code == 422
+    service._transaction_for_update.assert_not_awaited()
+    session.scalar.assert_not_awaited()

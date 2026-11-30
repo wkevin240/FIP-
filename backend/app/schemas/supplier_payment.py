@@ -154,6 +154,10 @@ class SupplierPaymentBankMatchCandidate(BaseModel):
     currency_match: bool
     match_basis: Literal["REFERENCE_AMOUNT_DATE", "AMOUNT_DATE", "REFERENCE_ONLY"]
     blockers: list[str]
+    reconciliation_event_id: str | None = None
+    reconciliation_status: Literal[
+        "AVAILABLE", "PROPOSAL_PENDING", "CONFIRMED", "REJECTED", "REVERSED"
+    ] = "AVAILABLE"
 
     model_config = ConfigDict(extra="forbid")
 
@@ -175,12 +179,14 @@ class SupplierPaymentReconciliationResponse(BaseModel):
         "AMBIGUOUS",
         "REFERENCE_CONFLICT",
         "EVIDENCE_INCOMPLETE",
+        "RECONCILIATION_PENDING",
+        "ALREADY_RECONCILED",
     ]
     candidate_count: int = Field(ge=0)
     candidates_truncated: bool
     candidates: list[SupplierPaymentBankMatchCandidate]
     blockers: list[str]
-    requires_human_confirmation: Literal[True] = True
+    requires_human_confirmation: bool = True
     automatic_match_created: Literal[False] = False
     matching_policy: str = (
         "EXACT_NEGATIVE_BANK_AMOUNT_AND_OPERATION_DATE_IN_ACCOUNT_CURRENCY_OR_EXACT_PAYMENT_REFERENCE"
@@ -219,5 +225,67 @@ class SupplierPaymentWorklistItem(BaseModel):
 class SupplierPaymentWorklistResponse(BaseModel):
     items: list[SupplierPaymentWorklistItem]
     next_cursor: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+
+class SupplierPaymentBankReconciliationProposalCreate(BaseModel):
+    bank_transaction_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("bank_transaction_id", "idempotency_key")
+    @classmethod
+    def trim_required_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Value must not be blank")
+        return value
+
+
+class SupplierPaymentBankReconciliationConfirmCreate(BaseModel):
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def trim_idempotency_key(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Idempotency-Key must not be blank")
+        return value
+
+
+class SupplierPaymentBankReconciliationReasonCreate(
+    SupplierPaymentBankReconciliationConfirmCreate
+):
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def trim_reason(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Reason must not be blank")
+        return value
+
+
+class SupplierPaymentBankReconciliationEventResponse(BaseModel):
+    id: str
+    organization_id: str
+    bank_transaction_id: str
+    supplier_payment_id: str
+    event_sequence: int
+    event_type: Literal["PROPOSED", "CONFIRMED", "REJECTED", "REVERSED"]
+    previous_event_id: str | None
+    actor_id: str
+    idempotency_key: str
+    occurred_at: datetime
+    reason: str | None
+    matching_basis: Literal["REFERENCE_AMOUNT_DATE", "AMOUNT_DATE"] | None
+    evidence: dict | None
 
     model_config = ConfigDict(extra="forbid")

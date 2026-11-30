@@ -109,12 +109,11 @@ bank has settled the payment and it does not create a journal entry.
 
 ### Explicit scope boundary
 
-This increment records and allocates supplier payments only. It does not post
+This increment records and allocates supplier payments and supports a separately
+controlled supplier-payment-to-bank-debit reconciliation. It does not post
 supplier invoices or payments to the general ledger, initiate a bank transfer,
-claim bank settlement, or automatically match a payment to an imported bank
-debit. Those steps require a separately reviewed accounting-posting and
-Treasury provenance workflow. No tax rate, tax treatment, OHADA account mapping
-or exchange rate is inferred here.
+or claim that a recorded payment caused the bank debit. No tax rate, tax
+treatment, OHADA account mapping or exchange rate is inferred here.
 
 
 ### Supplier payment worklist
@@ -177,11 +176,48 @@ statement bytes are retained and the matching source line exists with status
 `IMPORTED`. A file hash alone is not treated as proof of which row produced the
 movement. This read model does not load the deferred original file bytes.
 
-The endpoint is read-only: it appends no reconciliation event or audit event,
-creates no allocation, initiates no transfer and does not claim bank settlement
-or general-ledger posting. Every candidate requires human review. The preview
-does not yet reserve a bank movement; duplicate prevention belongs to the
-separate append-only AP reconciliation workflow, which remains unimplemented.
+The preview endpoint is read-only and does not create a reconciliation
+event, allocation, transfer or journal entry. It now also reports the latest
+supplier-payment reconciliation state for each candidate. An unresolved
+proposal returns `RECONCILIATION_PENDING`; a confirmed event returns
+`ALREADY_RECONCILED`; a rejected or reversed event leaves the debit available
+for a new review cycle. A preview is not a reservation and never claims bank
+settlement.
+
+### Supplier payment bank-reconciliation lifecycle
+
+The append-only
+`supplier_payment_bank_reconciliation_events` stream now supports proposal,
+confirmation, rejection and reversal. Proposal requires one unambiguous
+candidate with exact negative amount, operation date and account currency,
+retained original statement bytes whose SHA-256 matches the import record, and
+an `IMPORTED` source line whose row hash matches the bank transaction. The
+evidence snapshot stores the payment identity snapshot and the source import /
+line identifiers and hashes.
+
+The bank-transaction row is the serialization root. The database trigger also
+locks the supplier-payment row, validates tenant membership and source
+provenance, enforces event sequence / predecessor links, and prevents an
+active bank debit from being proposed for a second supplier payment or an
+active payment from being reconciled to a second debit. Proposals may be
+re-submitted only after the preceding cycle was rejected or reversed.
+
+Only the accountant-side `supplier_payment_reconciliation:propose` permission
+can create proposals. Managers hold the separate `decide` and `reverse`
+permissions; the proposal actor cannot confirm or reject their own proposal,
+and the confirmer cannot reverse that same confirmation. Auditors have
+read-only history access. Every transition appends one hash-chained AuditLog
+record in the same database transaction.
+
+A supplier payment cannot be reversed while its latest reconciliation event
+is `PROPOSED` or `CONFIRMED`. The reconciliation must first be rejected or
+reversed. Conversely, a reconciliation reversal is append-only and does not
+alter the original bank transaction, payment or allocation records.
+
+The workflow does not create or link a general-ledger journal entry. Ledger
+linking remains a separate step and must reference an existing verified
+`POSTED` entry; this reconciliation is not proof that a transfer was initiated
+or settled by the bank.
 
 The keyset worklist contract is also exercised against PostgreSQL, not only
 the SQLite-backed service workflow: the integration test inserts temporary
