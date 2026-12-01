@@ -124,6 +124,23 @@ async def test_journal_entry_line_account_stays_within_journal_organization() ->
                 assert row is not None
                 assert row["account_id"] == "journal-line-account"
 
+                with pytest.raises(asyncpg.PostgresError) as account_move_error:
+                    async with connection.transaction():
+                        await connection.execute(
+                            """
+                            UPDATE accounts
+                            SET organization_id = 'journal-line-other'
+                            WHERE id = 'journal-line-account'
+                            """
+                        )
+                assert account_move_error.value.sqlstate == "23514"
+
+                account = await connection.fetchrow(
+                    "SELECT organization_id FROM accounts WHERE id = 'journal-line-account'"
+                )
+                assert account is not None
+                assert account["organization_id"] == "journal-line-org"
+
                 raise _RollbackFixture
         except _RollbackFixture:
             pass
