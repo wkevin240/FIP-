@@ -171,7 +171,14 @@ async def test_close_readiness_reports_unbalanced_ledger_before_signoff(db_sessi
     year = FiscalYear(id="fy-2", organization_id="org-2", name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
     period = FiscalPeriod(id="p-2", organization_id="org-2", fiscal_year_id="fy-2", name="January", start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
     posting = LedgerPosting(id="lp-1", organization_id="org-2", fiscal_period_id="p-2", journal_entry_id="e-2", journal_entry_line_id="l-1", account_id="a-1", posting_date=date(2026, 1, 10), line_number=1, debit=Decimal("100.00"), credit=Decimal("0.00"))
-    db_session.add_all([year, period, posting])
+    account = Account(
+        id="a-1",
+        organization_id="org-2",
+        code="TEST-UNBALANCED",
+        name="Unbalanced test account",
+        account_type="TEST",
+    )
+    db_session.add_all([year, period, account, posting])
     await db_session.commit()
 
     service = FiscalPeriodService(db_session)
