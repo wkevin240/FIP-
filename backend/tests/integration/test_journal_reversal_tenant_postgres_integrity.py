@@ -106,10 +106,59 @@ async def test_journal_reversal_cannot_cross_organization_boundary() -> None:
 
                 await connection.execute(
                     """
-                    INSERT INTO journal_entries
-                        (id, organization_id, fiscal_period_id, entry_date, description, status, idempotency_key, idempotency_hash, reversal_of_id, created_by, created_at, updated_at)
+                    INSERT INTO users
+                        (id, email, hashed_password, is_active, is_superuser, created_at, updated_at)
                     VALUES
-                        ('reversal-same-tenant', 'reversal-org-a', 'reversal-period-a', '2026-01-10', 'integration-only', 'DRAFT', 'reversal-same-tenant-key', repeat('c', 64), 'reversal-original', 'journal-reversal-tenant-test-creator-b', NOW(), NOW())
+                        ('reversal-requester-a', 'reversal-requester-a@example.invalid', 'integration-only', TRUE, FALSE, NOW(), NOW()),
+                        ('reversal-manager-a', 'reversal-manager-a@example.invalid', 'integration-only', TRUE, FALSE, NOW(), NOW())
+                    """
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO organization_memberships
+                        (user_id, organization_id, role, is_active, created_at, updated_at)
+                    VALUES
+                        ('reversal-requester-a', 'reversal-org-a', 'ACCOUNTANT', TRUE, NOW(), NOW()),
+                        ('reversal-manager-a', 'reversal-org-a', 'MANAGER', TRUE, NOW(), NOW())
+                    """
+                )
+                request_id = "00000000-0000-4000-8000-000000000048"
+                await connection.execute(
+                    """
+                    INSERT INTO journal_entry_reversal_events
+                        (id, created_at, updated_at, organization_id, journal_entry_id,
+                         sequence_number, request_id, event_type, reason, actor_id)
+                    VALUES
+                        ('reversal-event-requested', NOW(), NOW(), 'reversal-org-a',
+                         'reversal-original', 1, $1, 'REVERSAL_REQUESTED',
+                         'Integration-only source correction request', 'reversal-requester-a')
+                    """,
+                    request_id,
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO journal_entry_reversal_events
+                        (id, created_at, updated_at, organization_id, journal_entry_id,
+                         sequence_number, request_id, event_type, reason, actor_id)
+                    VALUES
+                        ('reversal-event-approved', NOW(), NOW(), 'reversal-org-a',
+                         'reversal-original', 2, $1, 'REVERSAL_APPROVED',
+                         'Integration-only independent approval', 'reversal-manager-a')
+                    """,
+                    request_id,
+                )
+
+                await connection.execute(
+                    """
+                    INSERT INTO journal_entries
+                        (id, organization_id, fiscal_period_id, entry_date, description, status,
+                         idempotency_key, idempotency_hash, reversal_of_id, created_by,
+                         created_at, updated_at)
+                    VALUES
+                        ('reversal-same-tenant', 'reversal-org-a', 'reversal-period-a',
+                         '2026-01-10', 'integration-only approved reversal', 'DRAFT',
+                         'reversal-same-tenant-key', repeat('c', 64), 'reversal-original',
+                         'reversal-manager-a', NOW(), NOW())
                     """
                 )
                 await connection.execute(
@@ -117,8 +166,8 @@ async def test_journal_reversal_cannot_cross_organization_boundary() -> None:
                     INSERT INTO journal_entry_lines
                         (id, journal_entry_id, line_number, account_id, debit, credit, created_at, updated_at)
                     VALUES
-                        ('reversal-same-debit', 'reversal-same-tenant', 1, 'reversal-account-a', 100.00, 0.00, NOW(), NOW()),
-                        ('reversal-same-credit', 'reversal-same-tenant', 2, 'reversal-account-a', 0.00, 100.00, NOW(), NOW())
+                        ('reversal-same-debit', 'reversal-same-tenant', 1, 'reversal-account-a', 0.00, 100.00, NOW(), NOW()),
+                        ('reversal-same-credit', 'reversal-same-tenant', 2, 'reversal-account-a', 100.00, 0.00, NOW(), NOW())
                     """
                 )
                 await connection.execute(
@@ -126,14 +175,25 @@ async def test_journal_reversal_cannot_cross_organization_boundary() -> None:
                     UPDATE journal_entries
                     SET status = 'POSTED',
                         posted_at = TIMESTAMPTZ '2026-01-10 12:05:00+00',
-                        posted_by = 'journal-reversal-tenant-test-actor'
+                        posted_by = 'reversal-manager-a'
                     WHERE id = 'reversal-same-tenant'
                     """
                 )
-                status = await connection.fetchval(
+                await connection.execute(
+                    """
+                    UPDATE journal_entries
+                    SET status = 'REVERSED'
+                    WHERE id = 'reversal-original'
+                    """
+                )
+                reversal_status = await connection.fetchval(
                     "SELECT status::text FROM journal_entries WHERE id = 'reversal-same-tenant'"
                 )
-                assert status == "POSTED"
+                original_status = await connection.fetchval(
+                    "SELECT status::text FROM journal_entries WHERE id = 'reversal-original'"
+                )
+                assert reversal_status == "POSTED"
+                assert original_status == "REVERSED"
 
                 raise _RollbackFixture
         except _RollbackFixture:
