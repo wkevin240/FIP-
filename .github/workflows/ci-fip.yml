@@ -478,8 +478,20 @@ jobs:
                  OR NOT has_table_privilege(
                          'fip_user', 'public.fiscal_period_close_runs', 'INSERT'
                      )
+                 OR NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_run_events', 'SELECT'
+                     )
+                 OR NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_run_events', 'INSERT'
+                     )
                  OR has_table_privilege(
                          v_runtime_role, 'public.fiscal_period_close_runs', 'SELECT'
+                     )
+                 OR has_table_privilege(
+                         v_runtime_role, 'public.fiscal_period_close_runs', 'INSERT'
+                     )
+                 OR has_table_privilege(
+                         v_runtime_role, 'public.fiscal_period_close_run_events', 'SELECT'
                      )
                  OR has_table_privilege(
                          v_runtime_role, 'public.fiscal_period_close_run_events', 'INSERT'
