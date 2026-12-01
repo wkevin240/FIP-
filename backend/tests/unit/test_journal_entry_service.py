@@ -423,11 +423,11 @@ async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session)
         description="Controlled correction",
     )
     first_request = await service.request_reversal(
-        organization_id, first.id, "reversal-requester", "Correct first source"
+        organization_id, first_id, "reversal-requester", "Correct first source"
     )
     first_decision = await service.decide_reversal(
         organization_id,
-        first.id,
+        first_id,
         first_request.request_id,
         "reversal-manager",
         JournalEntryReversalDecision(
@@ -436,15 +436,15 @@ async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session)
             reversal=shared_reversal,
         ),
     )
-    assert first_decision["reversal"].reversal_of_id == first.id
+    assert first_decision["reversal"].reversal_of_id == first_id
 
     second_request = await service.request_reversal(
-        organization_id, second.id, "reversal-requester", "Correct second source"
+        organization_id, second_id, "reversal-requester", "Correct second source"
     )
     with pytest.raises(HTTPException) as exc_info:
         await service.decide_reversal(
             organization_id,
-            second.id,
+            second_id,
             second_request.request_id,
             "reversal-manager",
             JournalEntryReversalDecision(
@@ -458,20 +458,20 @@ async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session)
     persisted_second = await db_session.scalar(
         select(JournalEntry).where(
             JournalEntry.organization_id == organization_id,
-            JournalEntry.id == second.id,
+            JournalEntry.id == second_id,
         )
     )
     assert persisted_second.status == JournalEntryStatus.POSTED
     assert await db_session.scalar(
         select(func.count(JournalEntry.id)).where(
             JournalEntry.organization_id == organization_id,
-            JournalEntry.reversal_of_id == first.id,
+            JournalEntry.reversal_of_id == first_id,
         )
     ) == 1
     assert await db_session.scalar(
         select(func.count(JournalEntry.id)).where(
             JournalEntry.organization_id == organization_id,
-            JournalEntry.reversal_of_id == second.id,
+            JournalEntry.reversal_of_id == second_id,
         )
     ) == 0
     assert await db_session.scalar(
