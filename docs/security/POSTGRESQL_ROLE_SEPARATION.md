@@ -160,6 +160,7 @@ read-only inventory with the same runtime credentials that the API will use:
 ```bash
 python -m app.db.runtime_role_preflight --format text
 python -m app.db.runtime_role_preflight --format json
+python -m app.db.runtime_role_preflight --format json --strict
 ```
 
 The command starts a read-only transaction, applies a 15-second statement
@@ -176,22 +177,54 @@ only `public`. It reports:
 - relation, routine, type and extension ownership;
 - effective TRUNCATE/TRIGGER rights on relations and UPDATE rights on sequences;
 - dangerous default ACL grants to the runtime role or PUBLIC;
-- executable SECURITY DEFINER routines for manual review; and
+- effective default EXECUTE grants for future functions/procedures, including PostgreSQL's
+  built-in PUBLIC EXECUTE default when no global function default ACL exists;
+- executable SECURITY DEFINER routines plus trigger/event-trigger functions reachable through runtime DML, with unsafe function-level search paths classified as critical; and
 - the SELECT/INSERT-only contract for both close-run evidence tables.
 
 Exit codes:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | No critical findings; warnings may still require DBA review |
-| `1` | One or more critical privilege or ownership findings |
+| `0` | No critical findings; in strict mode, no warnings either |
+| `1` | One or more critical findings, or (with `--strict`) one or more warnings |
 | `2` | The inventory could not be collected (connection/configuration/query error) |
 
+The default mode preserves the discovery workflow: warnings are printed but do
+not fail the command. Use `--strict` in a release/deployment gate. Strict mode
+does not whitelist warning codes or suppress findings; every warning blocks
+until its underlying database condition is resolved and the preflight is rerun.
+The current CI database has a documented future-function EXECUTE warning for
+`fip_migrator`; therefore a strict run is expected to return 1 until a DBA
+reviews and remediates that default ACL. Do not convert that warning into an
+automatic approval merely to make the gate green.
+
 A `PASS_WITH_WARNINGS` result is not an automatic approval. In particular,
-every executable SECURITY DEFINER routine must be reviewed for its owner,
-body and fixed search path. Resolve critical findings through a DBA-reviewed
-provisioning change, then rerun the preflight. The command intentionally does
-not generate or apply corrective SQL.
+review every future-function EXECUTE grant and every executable
+SECURITY DEFINER routine. If `pg_catalog` is explicitly listed, it must
+appear first; PostgreSQL searches it before the configured path when omitted.
+The path must put `pg_temp` explicitly last; `public`, `$user`, and other
+`pg_*` schemas are rejected. Custom schemas in the path still require review of all CREATE grants
+and the function body. For a migration owner such as `fip_migrator`, a DBA may
+choose to revoke the built-in default grant for future functions:
+
+```sql
+ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator
+    REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+```
+
+This is a provisioning recommendation, not an automatic change made by the
+preflight. Resolve critical findings through a DBA-reviewed provisioning
+change, then rerun the audit. The command intentionally does not generate or
+apply corrective SQL.
+
+A future-function EXECUTE finding describes the default applied to objects
+created later; it does not by itself assert that an existing routine is
+currently exposed. Existing executable SECURITY DEFINER routines are assessed
+separately from their actual ACL and function-level configuration. SECURITY
+DEFINER trigger functions are also inspected when attached to a table on which
+the runtime role has INSERT, UPDATE or DELETE; enabled event-trigger functions
+are inspected even though they are not directly callable by the runtime role.
 
 The preflight is a current-database inventory, not a complete infrastructure
 security assessment. It does not inspect server-level configuration, secrets,
@@ -206,3 +239,27 @@ compromised migration credential can still alter database objects and data.
 The runtime guard does not protect against a malicious database superuser. It
 is not a substitute for secret isolation, network controls, backups, monitoring,
 independent deployment approvals or privileged-access management.
+
+
+## PostgreSQL references
+
+The default-function ACL calculation follows PostgreSQL 15's documented
+semantics: a global default ACL replaces the built-in default, while a
+per-schema default ACL adds to the global or built-in default. The built-in
+default grants EXECUTE on newly created functions and procedures to PUBLIC.
+
+- [ALTER DEFAULT PRIVILEGES](https://www.postgresql.org/docs/15/sql-alterdefaultprivileges.html)
+- [pg_default_acl catalog](https://www.postgresql.org/docs/15/catalog-pg-default-acl.html)
+- [Writing SECURITY DEFINER functions safely](https://www.postgresql.org/docs/15/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY)
+
+The search-path policy follows the PostgreSQL 15 guidance to exclude schemas
+writable by untrusted users and explicitly place `pg_temp` last. PostgreSQL
+implicitly searches `pg_catalog` before the configured path when it is not
+listed; if it is listed explicitly, this preflight requires it to be first.
+
+
+The trigger inventory is conservative but not a full call-graph analysis: it
+covers enabled event triggers and table triggers attached to relations on
+which the runtime role has direct DML privileges. It does not prove that every
+indirect DDL/DML path reachable through other SECURITY DEFINER routines has
+been enumerated.

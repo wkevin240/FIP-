@@ -65,6 +65,9 @@ def _inventory() -> dict:
         "types": [],
         "extensions": [],
         "default_privileges": [],
+        "default_function_privileges": [],
+        "trigger_routines": [],
+        "event_trigger_routines": [],
         "protected_tables": [
             {
                 "table_name": "fiscal_period_close_runs",
@@ -176,7 +179,7 @@ def test_executable_security_definer_routine_is_reported_for_manual_review() -> 
             "member_of_owner": False,
             "security_definer": True,
             "executable_by_runtime": True,
-            "proconfig": ["search_path=pg_catalog, public"],
+            "proconfig": ["search_path=pg_catalog, pg_temp"],
             "return_type": "integer",
         }
     )
@@ -221,3 +224,238 @@ def test_preflight_fails_when_role_identity_or_required_close_run_table_is_wrong
     assert report["status"] == "FAIL"
     assert "ROLE_SWITCHING" in codes
     assert "CLOSE_RUN_TABLE_MISSING" in codes
+
+
+
+def test_preflight_warns_about_implicit_or_explicit_future_function_execute_grants() -> None:
+    inventory = _inventory()
+    inventory["default_function_privileges"] = [
+        {
+            "schema_name": "public",
+            "owner_role": "fip_migrator",
+            "grantee": "PUBLIC",
+            "privilege_type": "EXECUTE",
+            "is_grantable": False,
+            "has_global_default_acl": False,
+            "has_schema_default_acl": False,
+            "member_of_owner": False,
+        },
+        {
+            "schema_name": "reporting",
+            "owner_role": "reporting_owner",
+            "grantee": "fip_function_callers",
+            "privilege_type": "EXECUTE",
+            "is_grantable": False,
+            "has_global_default_acl": True,
+            "has_schema_default_acl": True,
+            "member_of_owner": False,
+        },
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "PASS_WITH_WARNINGS"
+    assert report["summary"]["default_function_execute_grants"] == 2
+    assert report["summary"]["warnings"] == 2
+    assert {finding["code"] for finding in report["findings"]} == {
+        "DEFAULT_FUNCTION_EXECUTE"
+    }
+
+
+def test_preflight_fails_when_runtime_can_assume_future_function_owner() -> None:
+    inventory = _inventory()
+    inventory["default_function_privileges"] = [
+        {
+            "schema_name": "public",
+            "owner_role": "fip_migrator",
+            "grantee": "PUBLIC",
+            "privilege_type": "EXECUTE",
+            "is_grantable": False,
+            "has_global_default_acl": False,
+            "has_schema_default_acl": False,
+            "member_of_owner": True,
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "DEFAULT_FUNCTION_OWNER_ACCESS" in {
+        finding["code"] for finding in report["findings"]
+    }
+
+
+def test_security_definer_rejects_public_and_requires_pg_catalog_first_and_temp_last() -> None:
+    inventory = _inventory()
+    inventory["routines"] = [
+        {
+            "schema_name": "public",
+            "routine_name": "unsafe_helper",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": True,
+            "proconfig": ["search_path=pg_catalog, public, pg_temp"],
+            "return_type": "integer",
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SECURITY_DEFINER_UNSAFE_SEARCH_PATH"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_security_definer_custom_schema_is_reviewed_and_must_not_be_runtime_writable() -> None:
+    inventory = _inventory()
+    inventory["schemas"].append(
+        {
+            "schema_name": "fip_private",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "can_use": True,
+            "can_create": False,
+        }
+    )
+    inventory["routines"] = [
+        {
+            "schema_name": "public",
+            "routine_name": "private_helper",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": True,
+            "proconfig": ["search_path=pg_catalog, fip_private, pg_temp"],
+            "return_type": "integer",
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+    assert report["status"] == "PASS_WITH_WARNINGS"
+    assert "SECURITY_DEFINER_CUSTOM_SCHEMA_REVIEW" in {
+        finding["code"] for finding in report["findings"]
+    }
+
+    inventory["schemas"][-1]["can_create"] = True
+    report = build_runtime_preflight_report(inventory)
+    assert report["status"] == "FAIL"
+    assert "SECURITY_DEFINER_WRITABLE_SEARCH_PATH" in {
+        finding["code"] for finding in report["findings"]
+    }
+
+
+def test_search_path_parser_handles_quoted_schema_names_with_commas() -> None:
+    from app.db.runtime_role_preflight import _parse_search_path_setting
+
+    assert _parse_search_path_setting(
+        ['search_path=pg_catalog, "reporting, archive", pg_temp']
+    ) == ["pg_catalog", "reporting, archive", "pg_temp"]
+    assert _parse_search_path_setting(["search_path=pg_catalog, pg_temp,"]) is None
+
+
+def test_security_definer_allows_trusted_schema_before_temp_without_explicit_catalog() -> None:
+    inventory = _inventory()
+    inventory["schemas"].append(
+        {
+            "schema_name": "fip_private",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "can_use": True,
+            "can_create": False,
+        }
+    )
+    inventory["routines"] = [
+        {
+            "schema_name": "public",
+            "routine_name": "private_helper",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": True,
+            "proconfig": ["search_path=fip_private, pg_temp"],
+            "return_type": "integer",
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "PASS_WITH_WARNINGS"
+    assert "SECURITY_DEFINER_CUSTOM_SCHEMA_REVIEW" in {
+        finding["code"] for finding in report["findings"]
+    }
+
+
+def test_preflight_checks_security_definer_trigger_functions_without_direct_execute() -> None:
+    inventory = _inventory()
+    inventory["routines"] = [
+        {
+            "routine_oid": 4242,
+            "schema_name": "public",
+            "routine_name": "unsafe_row_trigger",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": False,
+            "proconfig": ["search_path=public, pg_temp"],
+            "return_type": "trigger",
+        }
+    ]
+    inventory["trigger_routines"] = [
+        {
+            "routine_oid": 4242,
+            "table_schema": "public",
+            "table_name": "journal_entries",
+            "trigger_name": "journal_guard",
+            "is_internal": False,
+            "can_insert": True,
+            "can_update": True,
+            "can_delete": False,
+            "can_truncate": False,
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SECURITY_DEFINER_UNSAFE_SEARCH_PATH"
+    )
+    assert "invoked by DML triggers" in finding["detail"]
+
+
+def test_preflight_checks_enabled_security_definer_event_triggers() -> None:
+    inventory = _inventory()
+    inventory["routines"] = [
+        {
+            "routine_oid": 9898,
+            "schema_name": "public",
+            "routine_name": "unsafe_ddl_event",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": False,
+            "proconfig": None,
+            "return_type": "event_trigger",
+        }
+    ]
+    inventory["event_trigger_routines"] = [
+        {
+            "routine_oid": 9898,
+            "event_trigger_name": "audit_ddl",
+            "enabled_mode": "O",
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SECURITY_DEFINER_UNPINNED_SEARCH_PATH"
+    )
+    assert "enabled event triggers" in finding["detail"]

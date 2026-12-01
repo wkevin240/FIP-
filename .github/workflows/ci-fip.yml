@@ -301,6 +301,52 @@ jobs:
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         run: python -m app.db.runtime_role_preflight --format json
+      - name: Verify strict PostgreSQL preflight exit semantics
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: |
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          command = [
+              sys.executable,
+              "-m",
+              "app.db.runtime_role_preflight",
+              "--format",
+              "json",
+              "--strict",
+          ]
+          result = subprocess.run(command, capture_output=True, text=True, check=False)
+          if result.returncode == 2:
+              sys.stderr.write(result.stderr)
+              raise SystemExit(2)
+          try:
+              report = json.loads(result.stdout)
+          except json.JSONDecodeError as exc:
+              sys.stderr.write(result.stderr)
+              sys.stderr.write(result.stdout)
+              raise SystemExit(f"Preflight did not emit valid JSON: {exc}") from exc
+
+          summary = report.get("summary", {})
+          expected = 1 if summary.get("critical", 0) or summary.get("warnings", 0) else 0
+          if result.returncode != expected:
+              raise SystemExit(
+                  f"Strict exit mismatch: status={report.get('status')}, "
+                  f"critical={summary.get('critical')}, warnings={summary.get('warnings')}, "
+                  f"actual={result.returncode}, expected={expected}"
+              )
+          print(
+              f"Strict preflight exit contract verified: status={report.get('status')}, "
+              f"critical={summary.get('critical')}, warnings={summary.get('warnings')}, "
+              f"exit={result.returncode}"
+          )
+          PY
       - name: Verify customer receipt bank matching PostgreSQL contract
         env:
           POSTGRES_SERVER: localhost
