@@ -315,7 +315,7 @@ class LedgerService:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> dict[str, object]:
-        """Detect drift between POSTED journal lines and immutable ledger postings."""
+        """Detect drift across POSTED and REVERSED journals and retained ledger postings."""
         period = await self._validate_period(organization_id, fiscal_period_id)
         self._validate_dates(start_date, end_date)
         self._validate_dates_within_period(period, start_date, end_date)
