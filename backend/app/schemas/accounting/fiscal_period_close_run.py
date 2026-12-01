@@ -38,6 +38,7 @@ class FiscalPeriodCloseRunResponse(BaseModel):
     request_id: str
     checklist_version: str
     snapshot_sha256: str
+    source_revision: int | None = None
     snapshot: FiscalPeriodCloseChecklistResponse
     created_by_user_id: str
     created_at: datetime
