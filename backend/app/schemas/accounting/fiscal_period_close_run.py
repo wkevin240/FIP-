@@ -22,7 +22,7 @@ class FiscalPeriodCloseRunEventResponse(BaseModel):
     id: str
     sequence_number: int
     request_id: str
-    event_type: Literal["CREATED", "APPROVED", "REJECTED", "STALE"]
+    event_type: Literal["CREATED", "APPROVED", "REJECTED", "STALE", "CLOSED"]
     reason: str
     actor_id: str
     acknowledge_review_items: bool
@@ -41,7 +41,7 @@ class FiscalPeriodCloseRunResponse(BaseModel):
     snapshot: FiscalPeriodCloseChecklistResponse
     created_by_user_id: str
     created_at: datetime
-    status: Literal["PENDING", "APPROVED", "REJECTED", "STALE"]
+    status: Literal["PENDING", "APPROVED", "REJECTED", "STALE", "CLOSED"]
     is_current: bool
     current_snapshot_sha256: str | None = None
     events: list[FiscalPeriodCloseRunEventResponse] = Field(default_factory=list)

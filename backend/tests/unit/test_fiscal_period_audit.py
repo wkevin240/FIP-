@@ -16,7 +16,7 @@ from app.services.accounting.fiscal_period_service import FiscalPeriodService
 
 
 @pytest.mark.asyncio
-async def test_close_period_persists_audit_in_same_transaction(db_session):
+async def test_close_period_requires_approved_run_before_close_audit(db_session):
     organization_id = "org-period-audit"
     db_session.add(Organization(id=organization_id, name=organization_id))
     period = FiscalPeriod(
@@ -113,22 +113,23 @@ async def test_close_period_persists_audit_in_same_transaction(db_session):
     )
     await db_session.commit()
 
-    closed = await FiscalPeriodService(db_session).close_period(organization_id, period.id, "closer-1")
+    with pytest.raises(HTTPException) as exc_info:
+        await FiscalPeriodService(db_session).close_period(
+            organization_id, period.id, "closer-1"
+        )
 
-    assert closed.status == FiscalPeriodStatus.CLOSED
+    assert exc_info.value.status_code == 409
+    assert "approved close run" in exc_info.value.detail.lower()
     audit = await db_session.scalar(
-        select(AuditLog).where(
+        select(AuditLog.id).where(
             AuditLog.organization_id == organization_id,
             AuditLog.action == "FISCAL_PERIOD_CLOSED",
             AuditLog.entity_type == "fiscal_period",
             AuditLog.entity_id == period.id,
         )
     )
-    assert audit is not None
-    assert audit.actor_id == "closer-1"
-    assert audit.sequence_no == 1
-    assert audit.previous_hash is None
-    assert audit.record_hash
+    assert audit is None
+    assert period.status == FiscalPeriodStatus.OPEN
 
 
 @pytest.mark.asyncio

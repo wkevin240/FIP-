@@ -3243,6 +3243,21 @@ async def test_customer_reconciliation_events_and_ledger_links_obey_closed_perio
             role="ACCOUNTANT",
         )
 
+        from app.schemas.accounting.fiscal_period_close_run import (
+            FiscalPeriodCloseRunCreate,
+            FiscalPeriodCloseRunDecision,
+        )
+        from app.services.accounting.fiscal_period_close_run_service import (
+            FiscalPeriodCloseRunService,
+        )
+        from app.services.accounting.fiscal_period_service import FiscalPeriodService
+
+        owner_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-period-close-owner",
+            role="OWNER",
+        )
         reconciliation_service = CustomerReceiptReconciliationService(session)
         link_service = CustomerReceiptLedgerLinkService(session)
         link = await link_service.link_posted_entry(
@@ -3255,14 +3270,32 @@ async def test_customer_reconciliation_events_and_ledger_links_obey_closed_perio
             f"ledger-link-{suffix}-period-lock",
         )
 
-        await session.execute(
-            text(
-                "UPDATE fiscal_periods SET status = 'CLOSED' "
-                "WHERE organization_id = :organization_id"
-            ),
-            {"organization_id": context["organization_id"]},
+        close_service = FiscalPeriodCloseRunService(session)
+        close_run = await close_service.create(
+            context["organization_id"],
+            f"ledger-link-period-{context['organization_id']}",
+            context["actor_id"],
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
         )
-        # Keep the CLOSED state across the service's nested transaction commits.
+        approved = await close_service.decide(
+            context["organization_id"],
+            close_run.snapshot.period_id,
+            close_run.id,
+            confirmer_id,
+            FiscalPeriodCloseRunDecision(
+                request_id=uuid4(),
+                approve=True,
+                reason="Independent sign-off for the customer reconciliation period-lock contract",
+                acknowledge_review_items=True,
+            ),
+        )
+        assert approved.status == "APPROVED"
+        await FiscalPeriodService(session).close_period(
+            context["organization_id"],
+            close_run.snapshot.period_id,
+            owner_id,
+        )
+        # Preserve the CLOSED transition across service-level rollback savepoints.
         await session.commit()
 
         # Exact retries remain read-only and are available after close.

@@ -28,6 +28,14 @@ class FiscalPeriodCloseRun(Base):
             "organization_id", "fiscal_period_id", "request_id",
             name="uq_fiscal_period_close_runs_request",
         ),
+        UniqueConstraint(
+            "organization_id", "fiscal_period_id", "sequence_number",
+            name="uq_fiscal_period_close_runs_period_sequence",
+        ),
+        CheckConstraint(
+            "sequence_number > 0",
+            name="ck_fiscal_period_close_runs_sequence_positive",
+        ),
         CheckConstraint(
             "length(request_id) = 36",
             name="ck_fiscal_period_close_runs_request_id_length",
@@ -53,6 +61,7 @@ class FiscalPeriodCloseRun(Base):
         String, ForeignKey("fiscal_periods.id", ondelete="RESTRICT"), nullable=False
     )
     request_id = Column(String(36), nullable=False)
+    sequence_number = Column(Integer, nullable=False)
     checklist_version = Column(String(64), nullable=False)
     snapshot_json = Column(Text, nullable=False)
     snapshot_sha256 = Column(String(64), nullable=False)
@@ -79,7 +88,7 @@ class FiscalPeriodCloseRunEvent(Base):
             name="ck_fiscal_period_close_run_event_sequence_positive",
         ),
         CheckConstraint(
-            "event_type IN ('CREATED', 'APPROVED', 'REJECTED', 'STALE')",
+            "event_type IN ('CREATED', 'APPROVED', 'REJECTED', 'STALE', 'CLOSED')",
             name="ck_fiscal_period_close_run_event_type",
         ),
         CheckConstraint(

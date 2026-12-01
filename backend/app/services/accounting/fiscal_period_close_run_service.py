@@ -28,8 +28,9 @@ from app.services.accounting.fiscal_period_service import FiscalPeriodService
 class FiscalPeriodCloseRunService:
     """Persist and independently approve an immutable close-checklist snapshot.
 
-    Approval is evidence about the captured checklist. It does not itself close
-    the fiscal period; close_period retains its separate ledger revalidation.
+    An approval is necessary but not sufficient: close_period locks the period,
+    re-captures the full checklist, verifies the approved digest and appends a
+    CLOSED event in the same transaction as the status transition.
     """
 
     CHECKLIST_VERSION = "period-close-checklist/v1"
@@ -65,6 +66,7 @@ class FiscalPeriodCloseRunService:
             "APPROVED": "APPROVED",
             "REJECTED": "REJECTED",
             "STALE": "STALE",
+            "CLOSED": "CLOSED",
         }[events[-1].event_type]
 
     async def create(
@@ -168,16 +170,43 @@ class FiscalPeriodCloseRunService:
                 )
             ).all()
         )
+        latest_type = events[-1].event_type if events else None
+        latest_period_run_id = await self.session.scalar(
+            select(FiscalPeriodCloseRun.id)
+            .where(
+                FiscalPeriodCloseRun.organization_id == organization_id,
+                FiscalPeriodCloseRun.fiscal_period_id == period_id,
+            )
+            .order_by(FiscalPeriodCloseRun.sequence_number.desc())
+            .limit(1)
+        )
         current_digest = None
-        if period is not None and period.status == FiscalPeriodStatus.OPEN:
+        if (
+            period is not None
+            and period.status == FiscalPeriodStatus.CLOSED
+            and latest_type == "CLOSED"
+            and latest_period_run_id == run.id
+        ):
+            # The immutable CLOSED event records that this exact snapshot was
+            # used for the successful status transition. Only the latest run
+            # remains current after a later reopen/re-close cycle.
+            current_digest = run.snapshot_sha256
+        elif period is not None and period.status == FiscalPeriodStatus.OPEN:
             try:
                 _, _, current_digest = await self._capture(organization_id, period_id)
             except HTTPException as exc:
                 if exc.status_code != 409:
                     raise
 
-        latest_type = events[-1].event_type if events else None
-        is_current = current_digest == run.snapshot_sha256 and latest_type != "STALE"
+        if period is not None and period.status == FiscalPeriodStatus.CLOSED:
+            is_current = latest_type == "CLOSED" and latest_period_run_id == run.id
+        elif period is not None and period.status == FiscalPeriodStatus.OPEN:
+            is_current = (
+                current_digest == run.snapshot_sha256
+                and latest_type not in {"STALE", "CLOSED"}
+            )
+        else:
+            is_current = False
         snapshot = FiscalPeriodCloseChecklistResponse.model_validate(
             json.loads(run.snapshot_json)
         )

@@ -96,16 +96,21 @@ async def test_create_period_rejects_closed_fiscal_year(db_session):
 
 
 @pytest.mark.asyncio
-async def test_close_period_rejects_unposted_entries(db_session):
+async def test_close_readiness_reports_unposted_entries_before_signoff(db_session):
     year = FiscalYear(id="fy-1", organization_id="org-1", name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
     period = FiscalPeriod(id="p-1", organization_id="org-1", fiscal_year_id="fy-1", name="January", start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
     entry = JournalEntry(id="e-1", organization_id="org-1", fiscal_period_id="p-1", entry_date=date(2026, 1, 10), description="Unposted", idempotency_key="key-1", idempotency_hash="hash-1", status=JournalEntryStatus.DRAFT)
     db_session.add_all([year, period, entry])
     await db_session.commit()
 
+    service = FiscalPeriodService(db_session)
+    readiness = await service.close_readiness("org-1", "p-1")
+    assert readiness["draft_journal_entries"] == 1
+
     with pytest.raises(HTTPException) as exc:
-        await FiscalPeriodService(db_session).close_period("org-1", "p-1", "closer-1")
+        await service.close_period("org-1", "p-1", "closer-1")
     assert exc.value.status_code == 409
+    assert "unposted journal entries" in exc.value.detail.lower()
     assert period.status == FiscalPeriodStatus.OPEN
 
 
@@ -131,7 +136,7 @@ async def test_close_readiness_reports_unreconciled_balanced_ledger(db_session):
 
 
 @pytest.mark.asyncio
-async def test_close_period_rejects_orphan_ledger_postings(db_session):
+async def test_close_readiness_reports_orphan_ledger_postings_before_signoff(db_session):
     year = FiscalYear(id="fy-orphan", organization_id="org-orphan", name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
     period = FiscalPeriod(id="p-orphan", organization_id="org-orphan", fiscal_year_id="fy-orphan", name="January", start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
     posting = LedgerPosting(
@@ -149,8 +154,12 @@ async def test_close_period_rejects_orphan_ledger_postings(db_session):
     db_session.add_all([year, period, posting])
     await db_session.commit()
 
+    service = FiscalPeriodService(db_session)
+    readiness = await service.close_readiness("org-orphan", "p-orphan")
+    assert readiness["ledger_reconciled"] is False
+
     with pytest.raises(HTTPException) as exc:
-        await FiscalPeriodService(db_session).close_period("org-orphan", "p-orphan", "closer-1")
+        await service.close_period("org-orphan", "p-orphan", "closer-1")
 
     assert exc.value.status_code == 409
     assert "not reconciled" in exc.value.detail.lower()
@@ -158,21 +167,64 @@ async def test_close_period_rejects_orphan_ledger_postings(db_session):
 
 
 @pytest.mark.asyncio
-async def test_close_period_requires_balanced_ledger(db_session):
+async def test_close_readiness_reports_unbalanced_ledger_before_signoff(db_session):
     year = FiscalYear(id="fy-2", organization_id="org-2", name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
     period = FiscalPeriod(id="p-2", organization_id="org-2", fiscal_year_id="fy-2", name="January", start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
-    posting = LedgerPosting(id="lp-1", organization_id="org-2", fiscal_period_id="p-2", journal_entry_id="e-2", journal_entry_line_id="l-1", account_id="a-1", posting_date=date(2026, 1, 10), line_number=1, debit=Decimal("100.00"), credit=Decimal("0.00"))
-    db_session.add_all([year, period, posting])
+    account = Account(
+        id="a-1",
+        organization_id="org-2",
+        code="TEST-UNBALANCED",
+        name="Unbalanced test account",
+        account_type="TEST",
+    )
+    entry = JournalEntry(
+        id="e-2",
+        organization_id="org-2",
+        fiscal_period_id="p-2",
+        entry_date=date(2026, 1, 10),
+        description="Unbalanced posted journal",
+        idempotency_key="unbalanced-entry-key",
+        idempotency_hash="unbalanced-entry-hash",
+        status=JournalEntryStatus.POSTED,
+        posted_at=datetime(2026, 1, 10, 12, 0, 0),
+        posted_by="unbalanced-test-poster",
+    )
+    line = JournalEntryLine(
+        id="l-1",
+        journal_entry_id=entry.id,
+        line_number=1,
+        account_id=account.id,
+        debit=Decimal("100.00"),
+        credit=Decimal("0.00"),
+    )
+    posting = LedgerPosting(
+        id="lp-1",
+        organization_id="org-2",
+        fiscal_period_id="p-2",
+        journal_entry_id=entry.id,
+        journal_entry_line_id=line.id,
+        account_id=account.id,
+        posting_date=date(2026, 1, 10),
+        line_number=1,
+        debit=Decimal("100.00"),
+        credit=Decimal("0.00"),
+    )
+    db_session.add_all([year, period, account, entry, line, posting])
     await db_session.commit()
 
+    service = FiscalPeriodService(db_session)
+    readiness = await service.close_readiness("org-2", "p-2")
+    assert readiness["ledger_balanced"] is False
+
     with pytest.raises(HTTPException) as exc:
-        await FiscalPeriodService(db_session).close_period("org-2", "p-2", "closer-1")
+        await service.close_period("org-2", "p-2", "closer-1")
     assert exc.value.status_code == 409
+    assert "not balanced" in exc.value.detail.lower()
     assert period.status == FiscalPeriodStatus.OPEN
 
 
 @pytest.mark.asyncio
-async def test_close_period_transitions_only_after_controls_pass(db_session):
+async def test_close_period_requires_approved_close_run_even_when_ledger_controls_pass(db_session):
     organization_id = "org-3"
     db_session.add(Organization(id=organization_id, name=organization_id))
     year = FiscalYear(id="fy-3", organization_id=organization_id, name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
@@ -212,8 +264,11 @@ async def test_close_period_transitions_only_after_controls_pass(db_session):
     assert readiness["pending_journal_reversal_requests"] == 0
     assert readiness["ready_to_close"] is True
 
-    closed = await FiscalPeriodService(db_session).close_period(organization_id, "p-3", "closer-1")
-    assert closed.status == FiscalPeriodStatus.CLOSED
+    with pytest.raises(HTTPException) as missing_approval:
+        await FiscalPeriodService(db_session).close_period(organization_id, "p-3", "closer-1")
+    assert missing_approval.value.status_code == 409
+    assert "approved close run" in missing_approval.value.detail.lower()
+    assert period.status == FiscalPeriodStatus.OPEN
 
 
 @pytest.mark.asyncio

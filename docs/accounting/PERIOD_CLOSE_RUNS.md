@@ -47,7 +47,7 @@ them and provide a reason. Rejection is allowed with a mandatory reason.
 ## Persistence and database controls
 
 - fiscal_period_close_runs stores the immutable snapshot and provenance.
-- fiscal_period_close_run_events stores CREATED, APPROVED, REJECTED or STALE.
+- fiscal_period_close_run_events stores CREATED, APPROVED, REJECTED, STALE or CLOSED.
 - PostgreSQL creates the initial CREATED event in the same transaction as the
   run row.
 - The database enforces active tenant membership, creator/reviewer role
@@ -58,11 +58,64 @@ them and provide a reason. Rejection is allowed with a mandatory reason.
 - AuditLog events are appended in the same transaction as run creation and
   decisions.
 
-## Important boundary
+## Mandatory final close
 
-An APPROVED close run is an approval of the captured checklist snapshot. It
-does not close the fiscal period and does not replace close_period. The existing
-close endpoint continues to re-evaluate its general-ledger hard gates.
+An APPROVED run is necessary but not sufficient to close the period. The
+POST /api/v1/accounting/fiscal-periods/{period_id}/close operation now performs
+the final transition under the fiscal-period row lock:
+
+1. Select the latest close run by its database-assigned per-period
+   sequence and require its latest event to be APPROVED. A newer PENDING,
+   REJECTED or STALE run prevents use of an older approval.
+2. Verify the stored canonical snapshot against its SHA-256 and require the
+   current checklist version.
+3. Re-capture the complete AR/AP/Treasury-aware checklist while holding the
+   period lock and compare its digest with the approved digest.
+4. Require the ledger hard gate and any REVIEW acknowledgement to remain valid.
+5. Re-run the ledger close-readiness controls.
+6. Append the immutable CLOSED close-run event, change the period status and
+   append both audit records in the same transaction.
+
+
+When no latest approved run exists, the close endpoint still evaluates the
+current hard-readiness controls to return an actionable blocker (pending
+reversal request, draft journal, unreconciled posting set or unbalanced ledger).
+Passing those diagnostics never substitutes for independent approval: if the
+period is otherwise ready, closure is still rejected until a current approved
+run exists. When an approved run does exist, snapshot integrity and freshness
+are checked first; a changed approved snapshot is terminally marked STALE
+before any final readiness refusal, so the approval cannot be reused later.
+
+Each close run receives a monotonic sequence while holding the
+fiscal-period row lock. This avoids timestamp-tie ambiguity when a period is
+reopened and closed again, and the same sequence determines which run is
+eligible for final closure.
+
+The database requires a CLOSED event for the latest close run before an
+OPEN-to-CLOSED status transition. The event trigger requires the immediately
+preceding event to be APPROVED, the same approval request identifier, an active
+OWNER/ADMIN actor and the latest run for that period. The same event
+sequence guard permits a terminal STALE event after APPROVED when the final
+freshness check detects a changed checklist, and binds its review acknowledgement
+to the approval event. Direct SQL status changes without a CLOSED event fail
+with SQLSTATE 23514. Direct insertion of a period with status CLOSED is also
+rejected; periods must be created OPEN. The application service is responsible
+for canonical snapshot/hash and freshness revalidation; the database triggers
+independently enforce the approved-event and transition sequence.
+
+A snapshot changed after approval is refused at final close. The period remains
+OPEN and a terminal STALE event is appended to the run; the operator must
+capture and independently approve a new run, even if later mutations restore
+the same checklist values. After successful closure, the run reports
+status CLOSED and is_current=true. Reopening a period does not reactivate its
+old close run; a new run and independent approval are required for the next
+closure.
+
+Only OWNER/ADMIN may execute the close operation under the existing
+fiscal_period:close permission. ACCOUNTANT prepares the snapshot and MANAGER
+performs the independent decision. The closer's CLOSED event is separate from
+the approval event.
+
 
 AR source writes now participate in the period-lock protocol. At the
 application-service level, customer-invoice create/update/issue, customer-receipt
@@ -85,13 +138,13 @@ writes that bypass application services. Exact idempotent payment-allocation
 and payment-reversal retries remain read-only and can return the persisted
 result after period close.
 
-This remains a partial close barrier. Imported bank transactions and AR/AP
-bank-reconciliation event and ledger-link writers still need the same protocol.
-Dates outside every configured fiscal period do not acquire a period lock and
-remain outside that period's checklist; they are not silently assigned to a
-period. Until Treasury writers are aligned and the final close endpoint
-rechecks an approved current run under the period lock, an approved snapshot
-is still point-in-time evidence rather than a mandatory close prerequisite.
+Configured AR, AP and Treasury source writers now participate in the
+period-first lock protocol, including invoices, receipts, payments, bank
+imports, reconciliation events and reconciliation-to-ledger links. Dates
+outside every configured fiscal period remain outside that period's checklist
+and are not silently assigned to a neighbouring period. The final close
+operation now requires the latest independently approved close run and
+revalidates its snapshot under the period lock.
 
 No OHADA/SYSCOHADA account mapping, tax treatment, cut-off rule, accrual or
 provision is inferred. Synthetic fixtures prove persistence, authorization,
@@ -117,12 +170,11 @@ Migration `20261201_0052` adds PostgreSQL BEFORE INSERT guards to
 direct SQL inserts cannot bypass the configured OPEN-period check. A movement
 date outside every configured fiscal period remains outside this protocol.
 
-This increment covers bank-statement import evidence only. Customer-receipt
-and supplier-payment reconciliation event writers, plus both reconciliation
-ledger-link writers, still require the period-first protocol. Until those
-writers are aligned and the final close endpoint rechecks an approved current
-run under the period lock, an approved snapshot is not a mandatory close
-prerequisite.
+The following Treasury reconciliation section extends the same
+period-first protocol to customer-receipt and supplier-payment event writers
+and both reconciliation ledger-link writers. Together, the import and
+reconciliation guards serialize the currently supported Treasury source
+mutations with close-run capture, approval and final closure.
 
 
 ## Treasury reconciliation event and ledger-link locking
@@ -154,6 +206,6 @@ every configured fiscal period remains outside this protocol; FIP does not
 silently assign it to a neighbouring period.
 
 This closes the AR/AP reconciliation-writer gap for the current Treasury
-source model. It does not make an approved close run a mandatory close
-prerequisite; the final close command must still revalidate a current approved
-run under the period lock.
+source model. The mandatory final-close gate described above now requires a
+current approved run under the period lock and records the CLOSED transition
+in the append-only close-run event stream.

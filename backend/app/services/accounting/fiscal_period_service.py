@@ -12,6 +12,10 @@ from app.domain.accounting.fiscal_year.rules import FiscalPeriodRules
 from app.domain.accounting.ledger.trial_balance_control import trial_balance_control
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_period import FiscalPeriod
+from app.models.accounting.fiscal_period_close_run import (
+    FiscalPeriodCloseRun,
+    FiscalPeriodCloseRunEvent,
+)
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine, JournalEntryStatus
 from app.models.accounting.journal_entry_reversal_event import JournalEntryReversalEvent
@@ -907,6 +911,35 @@ class FiscalPeriodService:
             "checks": checks,
         }
 
+    async def _require_close_readiness(
+        self, organization_id: str, period_id: str
+    ) -> dict[str, object]:
+        readiness = await self.close_readiness(organization_id, period_id)
+        if readiness["ready_to_close"]:
+            return readiness
+        if readiness["pending_journal_reversal_requests"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Fiscal period contains pending journal reversal requests",
+            )
+        if readiness["draft_journal_entries"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Fiscal period contains unposted journal entries",
+            )
+        if not readiness["ledger_reconciled"]:
+            reconciliation = readiness["reconciliation"]
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Fiscal period ledger is not reconciled: "
+                    f"missing={reconciliation['missing_postings']}, "
+                    f"orphan={reconciliation['orphan_postings']}, "
+                    f"mismatched={reconciliation['mismatched_postings']}"
+                ),
+            )
+        raise HTTPException(status_code=409, detail="Fiscal period ledger is not balanced")
+
     async def close_period(self, organization_id: str, period_id: str, actor_id: str) -> FiscalPeriod:
         period = await self.session.scalar(
             select(FiscalPeriod)
@@ -915,30 +948,167 @@ class FiscalPeriodService:
                 FiscalPeriod.id == period_id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if period is None:
             raise HTTPException(status_code=404, detail="Fiscal period not found")
+        if period.status == FiscalPeriodStatus.CLOSED:
+            latest_closed_run_id = await self.session.scalar(
+                select(FiscalPeriodCloseRun.id)
+                .where(
+                    FiscalPeriodCloseRun.organization_id == organization_id,
+                    FiscalPeriodCloseRun.fiscal_period_id == period_id,
+                )
+                .order_by(FiscalPeriodCloseRun.sequence_number.desc())
+                .limit(1)
+            )
+            if latest_closed_run_id is not None:
+                latest_event_type = await self.session.scalar(
+                    select(FiscalPeriodCloseRunEvent.event_type)
+                    .where(
+                        FiscalPeriodCloseRunEvent.organization_id == organization_id,
+                        FiscalPeriodCloseRunEvent.close_run_id == latest_closed_run_id,
+                    )
+                    .order_by(FiscalPeriodCloseRunEvent.sequence_number.desc())
+                    .limit(1)
+                )
+                if latest_event_type == "CLOSED":
+                    # A retry after a committed close is a read-only success.
+                    return period
+            raise HTTPException(status_code=409, detail="Only an open fiscal period can be closed")
         if period.status != FiscalPeriodStatus.OPEN:
             raise HTTPException(status_code=409, detail="Only an open fiscal period can be closed")
 
-        readiness = await self.close_readiness(organization_id, period_id)
-        if not readiness["ready_to_close"]:
-            if readiness["pending_journal_reversal_requests"]:
-                raise HTTPException(status_code=409, detail="Fiscal period contains pending journal reversal requests")
-            if readiness["draft_journal_entries"]:
-                raise HTTPException(status_code=409, detail="Fiscal period contains unposted journal entries")
-            if not readiness["ledger_reconciled"]:
-                reconciliation = readiness["reconciliation"]
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "Fiscal period ledger is not reconciled: "
-                        f"missing={reconciliation['missing_postings']}, "
-                        f"orphan={reconciliation['orphan_postings']}, "
-                        f"mismatched={reconciliation['mismatched_postings']}"
-                    ),
+        latest_run = await self.session.scalar(
+            select(FiscalPeriodCloseRun)
+            .where(
+                FiscalPeriodCloseRun.organization_id == organization_id,
+                FiscalPeriodCloseRun.fiscal_period_id == period_id,
+            )
+            .order_by(FiscalPeriodCloseRun.sequence_number.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        if latest_run is None:
+            # Keep the close endpoint actionable when the period already has
+            # hard blockers, while never allowing readiness to replace sign-off.
+            await self._require_close_readiness(organization_id, period_id)
+            raise HTTPException(
+                status_code=409,
+                detail="A current, independently approved close run is required before closing the fiscal period",
+            )
+
+        approval_event = await self.session.scalar(
+            select(FiscalPeriodCloseRunEvent)
+            .where(
+                FiscalPeriodCloseRunEvent.organization_id == organization_id,
+                FiscalPeriodCloseRunEvent.close_run_id == latest_run.id,
+            )
+            .order_by(FiscalPeriodCloseRunEvent.sequence_number.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        if approval_event is None or approval_event.event_type != "APPROVED":
+            await self._require_close_readiness(organization_id, period_id)
+            raise HTTPException(
+                status_code=409,
+                detail="The latest close run must have an independent APPROVED decision before closing",
+            )
+
+        # Import locally to avoid a module cycle: the close-run service delegates
+        # checklist capture to this service.
+        from app.services.accounting.fiscal_period_close_run_service import (
+            FiscalPeriodCloseRunService,
+        )
+
+        close_run_service = FiscalPeriodCloseRunService(self.session)
+        if latest_run.checklist_version != close_run_service.CHECKLIST_VERSION:
+            raise HTTPException(
+                status_code=409,
+                detail="The approved close run uses an outdated checklist version; create and approve a new run",
+            )
+        try:
+            stored_snapshot = json.loads(latest_run.snapshot_json)
+            _, stored_digest = close_run_service._canonical_snapshot(stored_snapshot)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=409,
+                detail="The approved close-run snapshot cannot be verified",
+            )
+        if stored_digest != latest_run.snapshot_sha256:
+            raise HTTPException(
+                status_code=409,
+                detail="The approved close-run snapshot integrity check failed",
+            )
+
+        current_checklist, _, current_digest = await close_run_service._capture(
+            organization_id, period_id
+        )
+        if current_digest != latest_run.snapshot_sha256:
+            stale_reason = "The approved close-run snapshot changed before final closure"
+            self.session.add(
+                FiscalPeriodCloseRunEvent(
+                    organization_id=organization_id,
+                    close_run_id=latest_run.id,
+                    sequence_number=3,
+                    request_id=approval_event.request_id,
+                    event_type="STALE",
+                    reason=stale_reason,
+                    actor_id=actor_id,
+                    acknowledge_review_items=approval_event.acknowledge_review_items,
                 )
-            raise HTTPException(status_code=409, detail="Fiscal period ledger is not balanced")
+            )
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="FISCAL_PERIOD_CLOSE_RUN_STALE",
+                    request_id=approval_event.request_id,
+                ),
+                entity_type="fiscal_period_close_run",
+                entity_id=latest_run.id,
+                payload={
+                    "fiscal_period_id": period_id,
+                    "snapshot_sha256": latest_run.snapshot_sha256,
+                    "current_snapshot_sha256": current_digest,
+                    "event": "STALE",
+                    "stale_reason": "CHECKLIST_CHANGED_BEFORE_FINAL_CLOSE",
+                },
+            )
+            await self.session.commit()
+            raise HTTPException(
+                status_code=409,
+                detail="The approved close-run snapshot is stale; capture and approve a new close run",
+            )
+        if not current_checklist.ledger_gate_passed:
+            raise HTTPException(
+                status_code=409,
+                detail="The approved close-run snapshot does not pass the general-ledger hard gate",
+            )
+        if current_checklist.review_required and not approval_event.acknowledge_review_items:
+            raise HTTPException(
+                status_code=409,
+                detail="The approved close run does not acknowledge the current review exceptions",
+            )
+
+        readiness = await self._require_close_readiness(organization_id, period_id)
+
+        close_event = FiscalPeriodCloseRunEvent(
+            organization_id=organization_id,
+            close_run_id=latest_run.id,
+            sequence_number=3,
+            request_id=approval_event.request_id,
+            event_type="CLOSED",
+            reason="Fiscal period closed using the current approved close-run snapshot",
+            actor_id=actor_id,
+            acknowledge_review_items=approval_event.acknowledge_review_items,
+        )
+        self.session.add(close_event)
+        # The database event trigger requires the period to remain OPEN while
+        # the immutable CLOSED event is appended. A second trigger then requires
+        # that event before the status transition is accepted.
+        await self.session.flush()
 
         period.status = FiscalPeriodStatus.CLOSED
         await self.session.flush()
@@ -946,7 +1116,25 @@ class FiscalPeriodService:
             AuditContext(
                 organization_id=organization_id,
                 actor_id=actor_id,
+                action="FISCAL_PERIOD_CLOSE_RUN_CLOSED",
+                request_id=approval_event.request_id,
+            ),
+            entity_type="fiscal_period_close_run",
+            entity_id=latest_run.id,
+            payload={
+                "fiscal_period_id": period.id,
+                "snapshot_sha256": latest_run.snapshot_sha256,
+                "approved_by_user_id": approval_event.actor_id,
+                "closed_by_user_id": actor_id,
+                "event": "CLOSED",
+            },
+        )
+        await self.audit_repository.append(
+            AuditContext(
+                organization_id=organization_id,
+                actor_id=actor_id,
                 action="FISCAL_PERIOD_CLOSED",
+                request_id=approval_event.request_id,
             ),
             entity_type="fiscal_period",
             entity_id=period.id,
@@ -956,6 +1144,9 @@ class FiscalPeriodService:
                 "start_date": period.start_date.isoformat(),
                 "end_date": period.end_date.isoformat(),
                 "resulting_status": period.status.value,
+                "close_run_id": latest_run.id,
+                "close_run_sha256": latest_run.snapshot_sha256,
+                "approved_by_user_id": approval_event.actor_id,
                 "close_readiness": readiness,
             },
         )
