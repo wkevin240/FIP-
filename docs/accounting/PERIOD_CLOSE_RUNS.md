@@ -64,13 +64,24 @@ An APPROVED close run is an approval of the captured checklist snapshot. It
 does not close the fiscal period and does not replace close_period. The existing
 close endpoint continues to re-evaluate its general-ledger hard gates.
 
-This increment does not yet serialize every AR/AP/Treasury source mutation
-against approval. The approval re-evaluates the single-statement checklist
-while holding the fiscal-period lock, but some non-ledger source operations do
-not currently acquire that lock. Therefore is_current is a point-in-time
-freshness signal, not a guarantee that no source can change immediately after
-the check. The next control increment must align source mutations with the
-period lock before making this sign-off a mandatory close prerequisite.
+AR source writes now participate in the period-lock protocol. At the
+application-service level, customer-invoice create/update/issue, customer-receipt
+creation, receipt allocation and allocation reversal acquire the relevant
+configured fiscal-period row lock before source-row locks. At the database
+level, PostgreSQL BEFORE triggers guard customer-invoice INSERT/UPDATE/DELETE
+and receipt/allocation/reversal INSERTs, including direct SQL writes that
+bypass the application services. An AR mutation touching a configured CLOSED
+period is rejected. The service locks periods in chronological order before
+locking invoice or receipt rows.
+
+This is a domain-scoped increment, not a complete close barrier. AP invoice and
+payment mutations, customer-receipt and supplier-payment bank-reconciliation
+events, and imported bank transactions still need the same protocol. Dates
+outside every configured fiscal period do not acquire a period lock and remain
+outside that period's checklist; they are not silently assigned to a period.
+Until AP and Treasury writers are aligned and the final close endpoint rechecks
+an approved current run under the period lock, an approved snapshot is still
+point-in-time evidence rather than a mandatory close prerequisite.
 
 No OHADA/SYSCOHADA account mapping, tax treatment, cut-off rule, accrual or
 provision is inferred. Synthetic fixtures prove persistence, authorization,
