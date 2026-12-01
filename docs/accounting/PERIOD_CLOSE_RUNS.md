@@ -53,8 +53,14 @@ them and provide a reason. Rejection is allowed with a mandatory reason.
 - The database enforces active tenant membership, creator/reviewer role
   boundaries, actor separation, event sequence, approval prerequisites and
   append-only UPDATE/DELETE/TRUNCATE protection.
-- Run and event tables are granted SELECT/INSERT to fip_user and deny UPDATE,
-  DELETE and TRUNCATE.
+- Run and event tables grant SELECT/INSERT to the API role and deny
+  UPDATE, DELETE and TRUNCATE. This ACL is meaningful only when the API role
+  is not the table owner and cannot assume the owner role.
+- Production uses separate POSTGRES_USER (runtime) and
+  POSTGRES_MIGRATION_USER (Alembic) credentials. Startup and readiness reject
+  a runtime identity that owns the close-run tables, has mutation privileges
+  on them, can create objects in public, or has superuser / role-management
+  powers. See [PostgreSQL role separation](../security/POSTGRESQL_ROLE_SEPARATION.md).
 - AuditLog events are appended in the same transaction as run creation and
   decisions.
 
