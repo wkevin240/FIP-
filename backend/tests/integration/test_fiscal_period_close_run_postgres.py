@@ -1093,6 +1093,8 @@ async def test_treasury_bank_statement_imports_are_serialized_with_period_close_
             ),
             {"org": organization_id, "period": tenant["period_id"]},
         )
+        # Preserve the CLOSED transition across service-level rollback savepoints.
+        await session.commit()
 
         # An exact retry is read-only and remains available after close.
         retried = await import_service.import_csv(
