@@ -79,12 +79,14 @@ the final transition under the fiscal-period row lock:
 The database requires a CLOSED event for the latest close run before an
 OPEN-to-CLOSED status transition. The event trigger requires the immediately
 preceding event to be APPROVED, the same approval request identifier, an active
-OWNER/ADMIN actor and the latest run for that period. Direct SQL status changes
-without a CLOSED event fail with SQLSTATE 23514. Direct insertion of a period
-with status CLOSED is also rejected; periods must be created OPEN. The application service is
-responsible for the canonical snapshot/hash and freshness revalidation; the
-database trigger independently enforces the approved-event and transition
-sequence.
+OWNER/ADMIN actor and the latest run for that period. The same event
+sequence guard permits a terminal STALE event after APPROVED when the final
+freshness check detects a changed checklist, and binds its review acknowledgement
+to the approval event. Direct SQL status changes without a CLOSED event fail
+with SQLSTATE 23514. Direct insertion of a period with status CLOSED is also
+rejected; periods must be created OPEN. The application service is responsible
+for canonical snapshot/hash and freshness revalidation; the database triggers
+independently enforce the approved-event and transition sequence.
 
 A snapshot changed after approval is refused at final close. The period remains
 OPEN and a terminal STALE event is appended to the run; the operator must
