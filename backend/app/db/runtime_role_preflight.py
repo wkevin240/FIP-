@@ -341,7 +341,7 @@ async def collect_runtime_database_inventory(
                END
          ORDER BY defaults.schema_name,
                   defaults.owner_role,
-                  grantee
+                  3
         """,
         {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
     )
@@ -472,8 +472,10 @@ def _security_definer_search_path_findings(
         ]
 
     unsafe_reasons: list[str] = []
-    if not tokens or tokens[0] != "pg_catalog" or tokens.count("pg_catalog") != 1:
-        unsafe_reasons.append("pg_catalog must appear exactly once and first")
+    if "pg_catalog" in tokens and (
+        tokens[0] != "pg_catalog" or tokens.count("pg_catalog") != 1
+    ):
+        unsafe_reasons.append("when explicitly listed, pg_catalog must appear exactly once and first")
     if not tokens or tokens[-1] != "pg_temp" or tokens.count("pg_temp") != 1:
         unsafe_reasons.append("pg_temp must appear exactly once and last")
     if any(
