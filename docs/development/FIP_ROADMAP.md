@@ -227,3 +227,8 @@ The AP/Treasury close checklist has been refactored to return the selected perio
 The checklist adds `DRAFT_CUSTOMER_INVOICES` and `CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE` as REVIEW-only checks. The receipt count uses the same active-allocation semantics as the customer receipt repository: a full allocation reversal removes that allocation from the active sum. Counts are per receipt and do not aggregate different currencies. These signals do not classify customer advances as errors and do not block period closure.
 
 The current customer invoice accounting-entry service creates a journal entry but does not persist a dedicated invoice-to-journal provenance record. Until that relationship is implemented with tenant-scoped database integrity and tests, the close checklist must not infer AR recognition from invoice number, journal description, or an idempotency-key convention.
+
+
+### Posted journal reversal approval — implementation increment
+
+The active accounting hardening branch adds an append-only request/decision lifecycle for posted journals. The requester and approver are separated by role and actor identity; approval creates and posts the opposite-line reversal journal in the same transaction as the approval event. A pending request blocks period close. Ledger reconciliation now includes both POSTED and REVERSED source journals because reversal does not delete original postings. PostgreSQL integration tests are required before this increment is considered validated. It remains branch-level until review and merge; no real-company correction has been tested.
