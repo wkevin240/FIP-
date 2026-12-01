@@ -236,7 +236,7 @@ The active accounting hardening branch adds an append-only request/decision life
 
 ### Period-close source locking — AR increment
 
-PR #173 adds a shared date-to-period lock helper and PostgreSQL guards for
+PR #174 adds a shared date-to-period lock helper and PostgreSQL guards for
 customer invoices, customer receipts, receipt allocations and allocation
 reversals. The AR service paths acquire the period lock before their source-row
 locks; database triggers repeat the OPEN-period guard for direct SQL writes.
