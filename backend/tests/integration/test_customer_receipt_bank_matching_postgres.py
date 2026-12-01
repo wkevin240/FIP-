@@ -1462,83 +1462,105 @@ async def test_postgres_ledger_link_api_enforces_authentication_permissions_and_
 
 
 
+def require_cleanup_identity() -> None:
+    if not os.getenv("POSTGRES_CLEANUP_USER") or not os.getenv("POSTGRES_CLEANUP_PASSWORD"):
+        pytest.skip(
+            "Committed multi-connection fixtures require a separate privileged cleanup identity"
+        )
+
+
 async def cleanup_committed_test_tenant(engine, organization_id: str) -> None:
-    """Remove the short-lived committed tenant used by multi-connection tests.
+    """Remove one committed integration tenant through a separate DBA connection.
 
-    The integration fixture must commit setup rows so independent PostgreSQL
-    connections can see them. Cleanup is isolated to the generated tenant and
-    bypasses append-only/FK triggers only on this test-owned connection.
+    The runtime role is deliberately unable to disable triggers or delete
+    append-only evidence. Only the CI/test cleanup identity may bypass those
+    guards, and every DELETE remains scoped to the generated tenant ID.
     """
-    async with engine.begin() as connection:
-        await connection.execute(
-            text("SET LOCAL session_replication_role = 'replica'")
-        )
-        user_ids = (
+    cleanup_engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=os.environ["POSTGRES_CLEANUP_USER"],
+            password=os.environ["POSTGRES_CLEANUP_PASSWORD"],
+            host=os.getenv("POSTGRES_SERVER") or engine.url.host,
+            port=int(os.getenv("POSTGRES_PORT", str(engine.url.port or 5432))),
+            database=os.getenv("POSTGRES_DB") or engine.url.database,
+        ),
+        pool_pre_ping=True,
+    )
+    try:
+        async with cleanup_engine.begin() as connection:
             await connection.execute(
-                text(
-                    "SELECT user_id FROM public.organization_memberships "
-                    "WHERE organization_id = :organization_id"
-                ),
-                {"organization_id": organization_id},
+                text("SET LOCAL session_replication_role = 'replica'")
             )
-        ).scalars().all()
-
-        # JournalEntryLine is the only fixture child table without its own
-        # organization_id column; remove it before tenant-scoped parent rows.
-        await connection.execute(
-            text(
-                """
-                DELETE FROM public.journal_entry_lines
-                 WHERE journal_entry_id IN (
-                    SELECT id FROM public.journal_entries
-                     WHERE organization_id = :organization_id
-                 )
-                """
-            ),
-            {"organization_id": organization_id},
-        )
-
-        tenant_tables = (
-            await connection.execute(
-                text(
-                    """
-                    SELECT c.table_name
-                      FROM information_schema.columns AS c
-                      JOIN information_schema.tables AS t
-                        ON t.table_schema = c.table_schema
-                       AND t.table_name = c.table_name
-                     WHERE c.table_schema = 'public'
-                       AND t.table_type = 'BASE TABLE'
-                       AND c.column_name = 'organization_id'
-                       AND c.table_name <> 'organizations'
-                     ORDER BY c.table_name
-                    """
+            user_ids = (
+                await connection.execute(
+                    text(
+                        "SELECT user_id FROM public.organization_memberships "
+                        "WHERE organization_id = :organization_id"
+                    ),
+                    {"organization_id": organization_id},
                 )
-            )
-        ).scalars().all()
-        for table_name in tenant_tables:
-            quoted_table = table_name.replace('"', '""')
+            ).scalars().all()
+
+            # JournalEntryLine is the only fixture child table without its own
+            # organization_id column; remove it before tenant-scoped parent rows.
             await connection.execute(
                 text(
-                    f'DELETE FROM public."{quoted_table}" '
-                    "WHERE organization_id = :organization_id"
+                    """
+                    DELETE FROM public.journal_entry_lines
+                     WHERE journal_entry_id IN (
+                        SELECT id FROM public.journal_entries
+                         WHERE organization_id = :organization_id
+                     )
+                    """
                 ),
                 {"organization_id": organization_id},
             )
 
-        for user_id in user_ids:
-            await connection.execute(
-                text("DELETE FROM public.users WHERE id = :user_id"),
-                {"user_id": user_id},
-            )
-        await connection.execute(
-            text("DELETE FROM public.organizations WHERE id = :organization_id"),
-            {"organization_id": organization_id},
-        )
+            tenant_tables = (
+                await connection.execute(
+                    text(
+                        """
+                        SELECT c.table_name
+                          FROM information_schema.columns AS c
+                          JOIN information_schema.tables AS t
+                            ON t.table_schema = c.table_schema
+                           AND t.table_name = c.table_name
+                         WHERE c.table_schema = 'public'
+                           AND t.table_type = 'BASE TABLE'
+                           AND c.column_name = 'organization_id'
+                           AND c.table_name <> 'organizations'
+                         ORDER BY c.table_name
+                        """
+                    )
+                )
+            ).scalars().all()
+            for table_name in tenant_tables:
+                quoted_table = table_name.replace('"', '""')
+                await connection.execute(
+                    text(
+                        f'DELETE FROM public."{quoted_table}" '
+                        "WHERE organization_id = :organization_id"
+                    ),
+                    {"organization_id": organization_id},
+                )
 
+            for user_id in user_ids:
+                await connection.execute(
+                    text("DELETE FROM public.users WHERE id = :user_id"),
+                    {"user_id": user_id},
+                )
+            await connection.execute(
+                text("DELETE FROM public.organizations WHERE id = :organization_id"),
+                {"organization_id": organization_id},
+            )
+
+    finally:
+        await cleanup_engine.dispose()
 
 @pytest.mark.asyncio
 async def test_postgres_ledger_link_concurrent_duplicate_requests_are_idempotent_across_connections():
+    require_cleanup_identity()
     server = os.getenv("POSTGRES_SERVER")
     if not server:
         pytest.skip("PostgreSQL integration environment is not configured")
@@ -1839,6 +1861,7 @@ async def test_postgres_reconciliation_ledger_link_blocks_reversal_until_journal
 
 @pytest.mark.asyncio
 async def test_postgres_ledger_link_and_reconciliation_reversal_serialize_across_connections():
+    require_cleanup_identity()
     """A link and a reconciliation reversal must serialize on the same bank movement."""
     server = os.getenv("POSTGRES_SERVER")
     if not server:
@@ -2655,6 +2678,7 @@ async def test_postgres_customer_reconciliation_portfolio_summary_keeps_accounts
 
 @pytest.mark.asyncio
 async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_journal_entry():
+    require_cleanup_identity()
     """A posted journal entry can be claimed by AR or AP, never by both concurrently."""
     from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
     from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
