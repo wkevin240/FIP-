@@ -3,6 +3,7 @@
 import os
 from contextlib import asynccontextmanager
 from datetime import date
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
+from app.schemas.invoicing.customer_receipt import CustomerReceiptCreate
+from app.services.invoicing.customer_invoice_service import CustomerInvoiceService
+from app.services.invoicing.customer_receipt_service import CustomerReceiptService
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.schemas.accounting.fiscal_period_close_run import (
     FiscalPeriodCloseRunCreate,
@@ -284,3 +288,320 @@ async def test_close_run_approval_records_stale_snapshot_when_financial_state_ch
         assert final.status == "STALE"
         assert final.events[-1].event_type == "STALE"
         assert final.is_current is False
+
+
+
+@pytest.mark.asyncio
+async def test_ar_source_change_after_close_run_capture_marks_snapshot_stale():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        customer_id = f"close-run-ar-customer-{uuid4().hex}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO customers (
+                    id, organization_id, code, legal_name, is_active, created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, 'C-AR-CLOSE', 'Close-run AR customer',
+                    TRUE, :created_by, :created_by
+                )
+                """
+            ),
+            {
+                "id": customer_id,
+                "organization_id": tenant["organization_id"],
+                "created_by": tenant["creator_id"],
+            },
+        )
+
+        close_service = FiscalPeriodCloseRunService(session)
+        run = await close_service.create(
+            tenant["organization_id"],
+            tenant["period_id"],
+            tenant["creator_id"],
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+
+        receipt = await CustomerReceiptService(session).create(
+            tenant["organization_id"],
+            tenant["creator_id"],
+            CustomerReceiptCreate(
+                customer_id=customer_id,
+                receipt_number=f"RCPT-CLOSE-{uuid4().hex[:12]}",
+                receipt_date=date(2026, 12, 15),
+                currency_code="XAF",
+                amount=Decimal("25.00"),
+            ),
+        )
+        assert receipt["unapplied_amount"] == Decimal("25.00")
+
+        decision = FiscalPeriodCloseRunDecision(
+            request_id=uuid4(),
+            approve=True,
+            reason="Attempt approval after an AR source mutation",
+        )
+        with pytest.raises(HTTPException) as stale:
+            await close_service.decide(
+                tenant["organization_id"],
+                tenant["period_id"],
+                run.id,
+                tenant["reviewer_id"],
+                decision,
+            )
+        assert stale.value.status_code == 409
+
+        current = await close_service.get(
+            tenant["organization_id"], tenant["period_id"], run.id
+        )
+        assert current.status == "STALE"
+        assert current.events[-1].event_type == "STALE"
+        assert current.is_current is False
+        assert await AuditLogRepository(session).verify_organization_chain(
+            tenant["organization_id"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_ar_source_mutations_are_guarded_by_open_period_at_service_and_database_layers():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        organization_id = tenant["organization_id"]
+        creator_id = tenant["creator_id"]
+        reviewer_id = tenant["reviewer_id"]
+        customer_id = f"close-run-ar-guard-customer-{uuid4().hex}"
+        draft_invoice_id = f"close-run-ar-draft-{uuid4().hex}"
+        issued_invoice_id = f"close-run-ar-issued-{uuid4().hex}"
+        receipt_id = f"close-run-ar-receipt-{uuid4().hex}"
+        allocation_id = f"close-run-ar-allocation-{uuid4().hex}"
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO customers (
+                    id, organization_id, code, legal_name, is_active, created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, 'C-AR-GUARD', 'AR guard customer',
+                    TRUE, :created_by, :created_by
+                )
+                """
+            ),
+            {
+                "id": customer_id,
+                "organization_id": organization_id,
+                "created_by": creator_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO customer_invoices (
+                    id, organization_id, customer_id, invoice_number,
+                    invoice_date, due_date, currency_code, subtotal, tax_amount,
+                    total_amount, status, created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, :customer_id, 'INV-AR-DRAFT',
+                    DATE '2026-12-10', DATE '2026-12-30', 'XAF',
+                    100.00, 0.00, 100.00, 'DRAFT', :creator_id, :creator_id
+                )
+                """
+            ),
+            {
+                "id": draft_invoice_id,
+                "organization_id": organization_id,
+                "customer_id": customer_id,
+                "creator_id": creator_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO customer_invoices (
+                    id, organization_id, customer_id, invoice_number,
+                    invoice_date, due_date, currency_code, subtotal, tax_amount,
+                    total_amount, status, issued_by, issued_at, created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, :customer_id, 'INV-AR-ISSUED',
+                    DATE '2026-12-11', DATE '2026-12-30', 'XAF',
+                    100.00, 0.00, 100.00, 'ISSUED', :reviewer_id,
+                    TIMESTAMPTZ '2026-12-01 10:00:00+00', :creator_id, :creator_id
+                )
+                """
+            ),
+            {
+                "id": issued_invoice_id,
+                "organization_id": organization_id,
+                "customer_id": customer_id,
+                "reviewer_id": reviewer_id,
+                "creator_id": creator_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO customer_receipts (
+                    id, organization_id, customer_id, receipt_number,
+                    receipt_date, currency_code, amount, created_by
+                ) VALUES (
+                    :id, :organization_id, :customer_id, 'RCPT-AR-GUARD',
+                    DATE '2026-12-15', 'XAF', 50.00, :creator_id
+                )
+                """
+            ),
+            {
+                "id": receipt_id,
+                "organization_id": organization_id,
+                "customer_id": customer_id,
+                "creator_id": creator_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO customer_receipt_allocations (
+                    id, organization_id, receipt_id, invoice_id, customer_id,
+                    amount, idempotency_key, idempotency_hash, allocated_by, allocated_at
+                ) VALUES (
+                    :id, :organization_id, :receipt_id, :invoice_id, :customer_id,
+                    20.00, :idempotency_key, :idempotency_hash, :allocated_by,
+                    TIMESTAMPTZ '2026-12-15 11:00:00+00'
+                )
+                """
+            ),
+            {
+                "id": allocation_id,
+                "organization_id": organization_id,
+                "receipt_id": receipt_id,
+                "invoice_id": issued_invoice_id,
+                "customer_id": customer_id,
+                "idempotency_key": f"ar-guard-{uuid4().hex}",
+                "idempotency_hash": "a" * 64,
+                "allocated_by": creator_id,
+            },
+        )
+
+        await session.execute(
+            text("UPDATE fiscal_periods SET status = 'CLOSED' WHERE organization_id = :org AND id = :period"),
+            {"org": organization_id, "period": tenant["period_id"]},
+        )
+
+        with pytest.raises(HTTPException) as service_block:
+            await CustomerInvoiceService(session).issue(
+                organization_id, draft_invoice_id, reviewer_id
+            )
+        assert service_block.value.status_code == 409
+
+        trigger_rows = await session.execute(
+            text(
+                """
+                SELECT tgname
+                  FROM pg_trigger
+                 WHERE NOT tgisinternal
+                   AND tgrelid IN (
+                       'public.customer_invoices'::regclass,
+                       'public.customer_receipts'::regclass,
+                       'public.customer_receipt_allocations'::regclass,
+                       'public.customer_receipt_allocation_reversals'::regclass
+                   )
+                """
+            )
+        )
+        trigger_names = {row[0] for row in trigger_rows}
+        assert {
+            "trg_00_customer_invoice_period_lock",
+            "trg_00_customer_receipt_period_lock",
+            "trg_00_customer_receipt_allocation_period_lock",
+            "trg_00_customer_receipt_allocation_reversal_period_lock",
+        }.issubset(trigger_names)
+
+        async def assert_period_guard(statement: str, params: dict[str, str]) -> None:
+            with pytest.raises(DBAPIError) as blocked:
+                async with session.begin_nested():
+                    await session.execute(text(statement), params)
+            assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+
+        await assert_period_guard(
+            """
+            INSERT INTO customer_invoices (
+                id, organization_id, customer_id, invoice_number,
+                invoice_date, due_date, currency_code, subtotal, tax_amount,
+                total_amount, created_by, updated_by
+            ) VALUES (
+                :id, :organization_id, :customer_id, 'INV-AR-CLOSED',
+                DATE '2026-12-16', DATE '2026-12-30', 'XAF',
+                10.00, 0.00, 10.00, :actor_id, :actor_id
+            )
+            """,
+            {
+                "id": f"close-run-ar-closed-invoice-{uuid4().hex}",
+                "organization_id": organization_id,
+                "customer_id": customer_id,
+                "actor_id": creator_id,
+            },
+        )
+        await assert_period_guard(
+            "UPDATE customer_invoices SET due_date = DATE '2026-12-29' WHERE id = :id",
+            {"id": draft_invoice_id},
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO customer_receipts (
+                id, organization_id, customer_id, receipt_number,
+                receipt_date, currency_code, amount, created_by
+            ) VALUES (
+                :id, :organization_id, :customer_id, 'RCPT-AR-CLOSED',
+                DATE '2026-12-17', 'XAF', 10.00, :actor_id
+            )
+            """,
+            {
+                "id": f"close-run-ar-closed-receipt-{uuid4().hex}",
+                "organization_id": organization_id,
+                "customer_id": customer_id,
+                "actor_id": creator_id,
+            },
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO customer_receipt_allocations (
+                id, organization_id, receipt_id, invoice_id, customer_id,
+                amount, idempotency_key, idempotency_hash, allocated_by, allocated_at
+            ) VALUES (
+                :id, :organization_id, :receipt_id, :invoice_id, :customer_id,
+                5.00, :idempotency_key, :idempotency_hash, :actor_id, now()
+            )
+            """,
+            {
+                "id": f"close-run-ar-closed-allocation-{uuid4().hex}",
+                "organization_id": organization_id,
+                "receipt_id": receipt_id,
+                "invoice_id": issued_invoice_id,
+                "customer_id": customer_id,
+                "idempotency_key": f"close-run-ar-closed-key-{uuid4().hex}",
+                "idempotency_hash": "b" * 64,
+                "actor_id": creator_id,
+            },
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO customer_receipt_allocation_reversals (
+                id, organization_id, allocation_id, receipt_id, invoice_id,
+                customer_id, amount, reason, reversed_by, reversed_at
+            ) VALUES (
+                :id, :organization_id, :allocation_id, :receipt_id, :invoice_id,
+                :customer_id, 20.00, 'Reversal attempted after period close',
+                :actor_id, now()
+            )
+            """,
+            {
+                "id": f"close-run-ar-closed-reversal-{uuid4().hex}",
+                "organization_id": organization_id,
+                "allocation_id": allocation_id,
+                "receipt_id": receipt_id,
+                "invoice_id": issued_invoice_id,
+                "customer_id": customer_id,
+                "actor_id": reviewer_id,
+            },
+        )

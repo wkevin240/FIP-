@@ -111,3 +111,18 @@ mutations do not yet share the fiscal-period lock, so freshness is verified at
 the approval query boundary but cannot yet guarantee that no source changes
 immediately afterward. See PERIOD_CLOSE_RUNS.md for the full contract and
 remaining serialization work.
+
+
+## AR source-mutation serialization
+
+Customer-invoice create, update and issue; customer-receipt creation; receipt
+allocation; and allocation reversal now lock the configured fiscal period
+covering the affected invoice or receipt date. PostgreSQL triggers enforce the
+same OPEN-period requirement for direct writes, including writes that bypass
+the application services. Exact allocation retries remain read-only and can
+return the already-persisted allocation without attempting a new mutation.
+
+This is not yet a complete period-close write barrier: AP and Treasury source
+mutations are the next domains to align. Source dates outside configured fiscal
+periods remain outside the checklist and are not assigned to a period by this
+guard.

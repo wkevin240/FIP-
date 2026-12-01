@@ -206,7 +206,7 @@ async def test_allocation_is_idempotent_and_audited():
     service.repository.add_allocation.assert_called_once()
     service.audit_repository.append.assert_awaited_once()
     service.session.commit.assert_awaited_once()
-    assert service.repository.get_allocation_by_key.await_count == 1
+    assert service.repository.get_allocation_by_key.await_count == 2
 
 
 @pytest.mark.asyncio

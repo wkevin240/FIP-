@@ -16,6 +16,7 @@ from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.invoicing.customer_receipt_repository import CustomerReceiptRepository
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 from app.schemas.invoicing.customer_receipt import (
     CustomerReceiptAllocationCreate,
     CustomerReceiptAllocationReversalCreate,
@@ -101,6 +102,7 @@ class CustomerReceiptService:
         actor_id: str,
         data: CustomerReceiptCreate,
     ) -> dict:
+        await lock_open_fiscal_periods_for_dates(self.session, organization_id, [data.receipt_date])
         customer = await self.session.scalar(
             select(Customer).where(
                 Customer.organization_id == organization_id,
@@ -176,16 +178,40 @@ class CustomerReceiptService:
         receipt_id: str,
         data: CustomerReceiptAllocationCreate,
     ) -> CustomerReceiptAllocation:
-        # All allocation writers lock the receipt before the invoice. The database trigger
-        # repeats this order so concurrent API and direct-SQL writes serialize consistently.
+        request_hash = self._allocation_hash(organization_id, receipt_id, data.invoice_id, data.amount)
+        existing = await self.repository.get_allocation_by_key(organization_id, data.idempotency_key)
+        if existing is not None:
+            if existing.idempotency_hash == request_hash:
+                return existing
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Idempotency key was already used for a different allocation",
+            )
+
+        receipt_snapshot = await self.repository.get_receipt(organization_id, receipt_id)
+        if receipt_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [receipt_snapshot.receipt_date],
+        )
+
+        # All allocation writers lock the receipt before the invoice. The
+        # database trigger acquires the period lock first and repeats the
+        # open-period check for direct SQL writers.
         receipt = await self.repository.get_receipt_for_update(organization_id, receipt_id)
         if receipt is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
+        if receipt.receipt_date != receipt_snapshot.receipt_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Receipt date changed concurrently; reload the receipt and retry",
+            )
         invoice = await self.repository.get_invoice_for_update(organization_id, data.invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
 
-        request_hash = self._allocation_hash(organization_id, receipt_id, data.invoice_id, data.amount)
         existing = await self.repository.get_allocation_by_key(organization_id, data.idempotency_key)
         if existing is not None:
             if existing.idempotency_hash == request_hash:
@@ -297,11 +323,25 @@ class CustomerReceiptService:
                 detail="Customer receipt allocation not found",
             )
 
+        receipt_snapshot = await self.repository.get_receipt(organization_id, receipt_id)
+        if receipt_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [receipt_snapshot.receipt_date],
+        )
+
         # Allocation and reversal writers share the same lock order:
-        # receipt -> invoice -> allocation.
+        # fiscal period -> receipt -> invoice -> allocation.
         receipt = await self.repository.get_receipt_for_update(organization_id, receipt_id)
         if receipt is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
+        if receipt.receipt_date != receipt_snapshot.receipt_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Receipt date changed concurrently; reload the receipt and retry",
+            )
         invoice = await self.repository.get_invoice_for_update(
             organization_id, allocation_reference.invoice_id
         )

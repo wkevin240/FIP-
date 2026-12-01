@@ -232,3 +232,21 @@ The current customer invoice accounting-entry service creates a journal entry bu
 ### Posted journal reversal approval — implementation increment
 
 The active accounting hardening branch adds an append-only request/decision lifecycle for posted journals. The requester and approver are separated by role and actor identity; approval creates and posts the opposite-line reversal journal in the same transaction as the approval event. A pending request blocks period close. Ledger reconciliation now includes both POSTED and REVERSED source journals because reversal does not delete original postings. PostgreSQL integration tests are required before this increment is considered validated. It remains branch-level until review and merge; no real-company correction has been tested.
+
+
+### Period-close source locking — AR increment
+
+PR #173 adds a shared date-to-period lock helper and PostgreSQL guards for
+customer invoices, customer receipts, receipt allocations and allocation
+reversals. The AR service paths acquire the period lock before their source-row
+locks; database triggers repeat the OPEN-period guard for direct SQL writes.
+A PostgreSQL contract proves that an AR receipt created after a persisted
+close-run snapshot changes its digest and makes approval stale, and that
+mutations against a CLOSED period are rejected at both service and database
+layers.
+
+This is deliberately partial: AP invoice/payment mutations, bank-statement
+imports and AR/AP bank-reconciliation event writers still need period-lock
+coverage. A date not covered by a configured fiscal period remains outside
+that period's close checklist. The close-run approval is still not a mandatory
+period-close gate.
