@@ -246,7 +246,10 @@ reconciliation and trial-balance equality) before accepting either event and
 again before the period status changes to CLOSED. A mutation after snapshot
 capture therefore invalidates the run even when the checklist counts or
 canonical JSON happen to remain unchanged. The service records a terminal
-STALE event and returns HTTP 409 rather than using the old approval.
+STALE event and returns HTTP 409 rather than using the old approval. A PostgreSQL
+contract changes a bank-transaction description without changing the canonical
+checklist, proves the source revision alone invalidates the approval, and verifies
+direct UPDATE/DELETE attempts are rejected after closure.
 
 The application still verifies the canonical SHA-256 snapshot and the complete
 AR/AP/Treasury checklist. The database revision fence is an additional
