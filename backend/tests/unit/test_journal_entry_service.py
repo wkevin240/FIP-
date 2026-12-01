@@ -267,6 +267,7 @@ async def test_post_idempotency_retry_does_not_duplicate_posting_audit(db_sessio
         )
     ) == 1
 
+
 @pytest.mark.asyncio
 async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session):
     organization_id = "org-reversal-idempotency-binding"
