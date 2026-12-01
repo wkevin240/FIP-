@@ -139,6 +139,27 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                     request_id,
                 )
 
+                with pytest.raises(asyncpg.PostgresError) as update_error:
+                    async with connection.transaction():
+                        await connection.execute(
+                            """
+                            UPDATE journal_entry_reversal_events
+                            SET reason = 'tampered'
+                            WHERE id = 'reversal-status-event-requested'
+                            """
+                        )
+                assert update_error.value.sqlstate == "55000"
+
+                with pytest.raises(asyncpg.PostgresError) as delete_error:
+                    async with connection.transaction():
+                        await connection.execute(
+                            """
+                            DELETE FROM journal_entry_reversal_events
+                            WHERE id = 'reversal-status-event-requested'
+                            """
+                        )
+                assert delete_error.value.sqlstate == "55000"
+
                 with pytest.raises(asyncpg.PostgresError) as truncate_error:
                     async with connection.transaction():
                         await connection.execute("TRUNCATE journal_entry_reversal_events")
