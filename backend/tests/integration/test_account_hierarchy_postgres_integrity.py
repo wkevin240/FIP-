@@ -109,6 +109,28 @@ async def test_account_hierarchy_references_stay_within_organization() -> None:
                 assert row["parent_id"] == "account-hierarchy-parent"
                 assert row["collective_account_id"] == "account-hierarchy-collective"
 
+                for referenced_account_id in (
+                    "account-hierarchy-parent",
+                    "account-hierarchy-collective",
+                ):
+                    with pytest.raises(asyncpg.PostgresError) as move_error:
+                        async with connection.transaction():
+                            await connection.execute(
+                                """
+                                UPDATE accounts
+                                   SET organization_id = 'account-hierarchy-other'
+                                 WHERE id = $1
+                                """,
+                                referenced_account_id,
+                            )
+                    assert move_error.value.sqlstate == "23514"
+
+                    organization_id = await connection.fetchval(
+                        "SELECT organization_id FROM accounts WHERE id = $1",
+                        referenced_account_id,
+                    )
+                    assert organization_id == "account-hierarchy-org"
+
                 raise _RollbackFixture
         except _RollbackFixture:
             pass
