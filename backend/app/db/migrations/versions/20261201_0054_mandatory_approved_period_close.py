@@ -7,6 +7,7 @@ Revises: 20261201_0053
 from typing import Sequence, Union
 
 from alembic import op
+import sqlalchemy as sa
 
 
 revision: str = "20261201_0054"
@@ -16,6 +17,79 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    op.add_column(
+        "fiscal_period_close_runs",
+        sa.Column("sequence_number", sa.Integer(), nullable=True),
+    )
+    op.execute(
+        """
+        WITH ranked AS (
+            SELECT
+                id,
+                ROW_NUMBER() OVER (
+                    PARTITION BY organization_id, fiscal_period_id
+                    ORDER BY created_at, id
+                ) AS run_sequence
+            FROM fiscal_period_close_runs
+        )
+        UPDATE fiscal_period_close_runs AS runs
+           SET sequence_number = ranked.run_sequence
+          FROM ranked
+         WHERE runs.id = ranked.id;
+        """
+    )
+    op.alter_column(
+        "fiscal_period_close_runs", "sequence_number", nullable=False
+    )
+    op.create_check_constraint(
+        "ck_fiscal_period_close_runs_sequence_positive",
+        "fiscal_period_close_runs",
+        "sequence_number > 0",
+    )
+    op.create_unique_constraint(
+        "uq_fiscal_period_close_runs_period_sequence",
+        "fiscal_period_close_runs",
+        ["organization_id", "fiscal_period_id", "sequence_number"],
+    )
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION fip_assign_fiscal_period_close_run_sequence()
+        RETURNS trigger LANGUAGE plpgsql AS $
+        DECLARE
+            v_period_status text;
+        BEGIN
+            SELECT status::text INTO v_period_status
+              FROM fiscal_periods
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.fiscal_period_id
+             FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Fiscal period for close run was not found'
+                    USING ERRCODE = '23503';
+            END IF;
+            IF v_period_status <> 'OPEN' THEN
+                RAISE EXCEPTION 'Close runs can only be created for OPEN fiscal periods'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            SELECT coalesce(max(sequence_number), 0) + 1
+              INTO NEW.sequence_number
+              FROM fiscal_period_close_runs
+             WHERE organization_id = NEW.organization_id
+               AND fiscal_period_id = NEW.fiscal_period_id;
+            RETURN NEW;
+        END;
+        $;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_00_fiscal_period_close_run_sequence
+        BEFORE INSERT ON fiscal_period_close_runs
+        FOR EACH ROW EXECUTE FUNCTION fip_assign_fiscal_period_close_run_sequence();
+        """
+    )
+
     op.drop_constraint(
         "ck_fiscal_period_close_run_event_type",
         "fiscal_period_close_run_events",
@@ -132,7 +206,7 @@ def upgrade() -> None:
                   FROM fiscal_period_close_runs
                  WHERE organization_id = NEW.organization_id
                    AND fiscal_period_id = v_period_id
-                 ORDER BY created_at DESC, id DESC
+                 ORDER BY sequence_number DESC
                  LIMIT 1;
                 IF v_latest_run_id IS DISTINCT FROM NEW.close_run_id THEN
                     RAISE EXCEPTION 'Only the latest close run can close a fiscal period'
@@ -202,7 +276,7 @@ def upgrade() -> None:
                   FROM fiscal_period_close_runs
                  WHERE organization_id = NEW.organization_id
                    AND fiscal_period_id = NEW.id
-                 ORDER BY created_at DESC, id DESC
+                 ORDER BY sequence_number DESC
                  LIMIT 1;
                 IF v_latest_run_id IS NULL THEN
                     RAISE EXCEPTION 'A current approved close run is required before closing a fiscal period'
@@ -237,7 +311,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute(
         """
-        DO $
+        DO $$
         BEGIN
             IF EXISTS (
                 SELECT 1
@@ -249,12 +323,15 @@ def downgrade() -> None:
                     USING ERRCODE = '55000';
             END IF;
         END;
-        $;
+        $$;
         """
     )
     op.execute(
-        "DROP TRIGGER IF EXISTS trg_fiscal_period_close_requires_close_event ON fiscal_periods"
+        "DROP TRIGGER IF EXISTS trg_00_fiscal_period_close_run_sequence "
+        "ON fiscal_period_close_runs"
     )
+    op.execute("DROP FUNCTION IF EXISTS fip_assign_fiscal_period_close_run_sequence()")
+    op.execute(
     op.execute("DROP FUNCTION IF EXISTS fip_require_close_event_before_period_close()")
     op.execute(
         "DROP TRIGGER IF EXISTS trg_fiscal_period_close_run_events_guard "
@@ -278,3 +355,14 @@ def downgrade() -> None:
         "fiscal_period_close_run_events",
         "event_type IN ('CREATED', 'APPROVED', 'REJECTED', 'STALE')",
     )
+    op.drop_constraint(
+        "uq_fiscal_period_close_runs_period_sequence",
+        "fiscal_period_close_runs",
+        type_="unique",
+    )
+    op.drop_constraint(
+        "ck_fiscal_period_close_runs_sequence_positive",
+        "fiscal_period_close_runs",
+        type_="check",
+    )
+    op.drop_column("fiscal_period_close_runs", "sequence_number")
