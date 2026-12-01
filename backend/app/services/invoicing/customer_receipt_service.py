@@ -10,11 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.audit_context import AuditContext
 from app.models.customer import Customer
-from app.models.customer_invoice import CustomerInvoiceStatus
+from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_receipt import CustomerReceipt
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
 from app.repositories.audit.audit_log_repository import AuditLogRepository
+from app.services.accounting.fiscal_period_mutation_lock import (
+    lock_open_fiscal_periods_for_dates,
+)
 from app.repositories.invoicing.customer_receipt_repository import CustomerReceiptRepository
 from app.schemas.invoicing.customer_receipt import (
     CustomerReceiptAllocationCreate,
@@ -110,6 +113,9 @@ class CustomerReceiptService:
         if customer is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found")
 
+        await lock_open_fiscal_periods_for_dates(
+            self.session, organization_id, [data.receipt_date]
+        )
         receipt = CustomerReceipt(
             organization_id=organization_id,
             customer_id=data.customer_id,
@@ -176,8 +182,30 @@ class CustomerReceiptService:
         receipt_id: str,
         data: CustomerReceiptAllocationCreate,
     ) -> CustomerReceiptAllocation:
-        # All allocation writers lock the receipt before the invoice. The database trigger
-        # repeats this order so concurrent API and direct-SQL writes serialize consistently.
+        request_hash = self._allocation_hash(organization_id, receipt_id, data.invoice_id, data.amount)
+        existing = await self.repository.get_allocation_by_key(organization_id, data.idempotency_key)
+        if existing is not None:
+            if existing.idempotency_hash == request_hash:
+                return existing
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency key was already used for a different allocation")
+
+        receipt_date = await self.session.scalar(
+            select(CustomerReceipt.receipt_date).where(
+                CustomerReceipt.organization_id == organization_id,
+                CustomerReceipt.id == receipt_id,
+            )
+        )
+        if receipt_date is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
+        invoice_date = await self.session.scalar(
+            select(CustomerInvoice.invoice_date).where(
+                CustomerInvoice.organization_id == organization_id,
+                CustomerInvoice.id == data.invoice_id,
+            )
+        )
+        if invoice_date is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        await lock_open_fiscal_periods_for_dates(self.session, organization_id, [receipt_date, invoice_date])
         receipt = await self.repository.get_receipt_for_update(organization_id, receipt_id)
         if receipt is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
@@ -297,8 +325,21 @@ class CustomerReceiptService:
                 detail="Customer receipt allocation not found",
             )
 
-        # Allocation and reversal writers share the same lock order:
-        # receipt -> invoice -> allocation.
+        receipt_date = await self.session.scalar(
+            select(CustomerReceipt.receipt_date).where(
+                CustomerReceipt.organization_id == organization_id,
+                CustomerReceipt.id == receipt_id,
+            )
+        )
+        invoice_date = await self.session.scalar(
+            select(CustomerInvoice.invoice_date).where(
+                CustomerInvoice.organization_id == organization_id,
+                CustomerInvoice.id == allocation_reference.invoice_id,
+            )
+        )
+        if receipt_date is None or invoice_date is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt or invoice not found")
+        await lock_open_fiscal_periods_for_dates(self.session, organization_id, [receipt_date, invoice_date])
         receipt = await self.repository.get_receipt_for_update(organization_id, receipt_id)
         if receipt is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer receipt not found")
