@@ -309,17 +309,34 @@ class JournalEntryService:
         )
         if original is None:
             raise HTTPException(status_code=404, detail="Journal entry not found")
-        if original.status != JournalEntryStatus.POSTED:
-            raise HTTPException(status_code=409, detail="Only a posted journal entry can be reversed")
         if original.created_by is not None and original.created_by == actor_id:
             raise HTTPException(status_code=403, detail="Journal entry creator cannot reverse the same journal entry")
 
         request_hash = self._request_hash(data)
         existing = await self.repository.get_by_idempotency_key(organization_id, data.idempotency_key)
         if existing:
+            # A reversal idempotency key is bound to both the canonical request
+            # and the original journal. This also makes a completed retry safe:
+            # the original is REVERSED, while its one linked reversal is POSTED.
+            if existing.reversal_of_id != original.id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key is already bound to a different journal reversal",
+                )
             if existing.idempotency_hash != request_hash:
-                raise HTTPException(status_code=409, detail="Idempotency key was already used for a different journal entry")
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key was already used for a different reversal request",
+                )
+            if existing.status != JournalEntryStatus.POSTED or original.status != JournalEntryStatus.REVERSED:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Existing reversal is not in a completed state",
+                )
             return await self._load_with_lines(organization_id, existing.id)
+
+        if original.status != JournalEntryStatus.POSTED:
+            raise HTTPException(status_code=409, detail="Only a posted journal entry can be reversed")
 
         already_reversed = await self.session.scalar(
             select(JournalEntry.id).where(
