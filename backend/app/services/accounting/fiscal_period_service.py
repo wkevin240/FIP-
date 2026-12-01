@@ -923,6 +923,33 @@ class FiscalPeriodService:
         )
         if period is None:
             raise HTTPException(status_code=404, detail="Fiscal period not found")
+        if period.status == FiscalPeriodStatus.CLOSED:
+            latest_closed_run_id = await self.session.scalar(
+                select(FiscalPeriodCloseRun.id)
+                .where(
+                    FiscalPeriodCloseRun.organization_id == organization_id,
+                    FiscalPeriodCloseRun.fiscal_period_id == period_id,
+                )
+                .order_by(
+                    FiscalPeriodCloseRun.created_at.desc(),
+                    FiscalPeriodCloseRun.id.desc(),
+                )
+                .limit(1)
+            )
+            if latest_closed_run_id is not None:
+                latest_event_type = await self.session.scalar(
+                    select(FiscalPeriodCloseRunEvent.event_type)
+                    .where(
+                        FiscalPeriodCloseRunEvent.organization_id == organization_id,
+                        FiscalPeriodCloseRunEvent.close_run_id == latest_closed_run_id,
+                    )
+                    .order_by(FiscalPeriodCloseRunEvent.sequence_number.desc())
+                    .limit(1)
+                )
+                if latest_event_type == "CLOSED":
+                    # A retry after a committed close is a read-only success.
+                    return period
+            raise HTTPException(status_code=409, detail="Only an open fiscal period can be closed")
         if period.status != FiscalPeriodStatus.OPEN:
             raise HTTPException(status_code=409, detail="Only an open fiscal period can be closed")
 
