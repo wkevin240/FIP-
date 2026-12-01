@@ -8,6 +8,8 @@ from typing import Sequence, Union
 
 from alembic import op
 
+from app.db.migration_runtime_role import configured_runtime_role_sql
+
 
 revision: str = "20261201_0050"
 down_revision: Union[str, None] = "20261201_0049"
@@ -187,7 +189,10 @@ def upgrade() -> None:
         """
     )
 
-    op.execute("GRANT EXECUTE ON FUNCTION fip_lock_open_periods_for_dates(text, date[]) TO fip_user")
+    _, runtime_role_identifier, _ = configured_runtime_role_sql()
+    op.execute(
+        f"GRANT EXECUTE ON FUNCTION fip_lock_open_periods_for_dates(text, date[]) TO {runtime_role_identifier}"
+    )
 
 
 def downgrade() -> None:
