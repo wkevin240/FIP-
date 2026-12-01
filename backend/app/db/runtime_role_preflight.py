@@ -188,11 +188,9 @@ async def collect_runtime_database_inventory(
                pg_get_userbyid(procedure.proowner) AS owner_role,
                pg_has_role(current_user, procedure.proowner, 'MEMBER') AS member_of_owner,
                procedure.prosecdef AS security_definer,
-               CASE
-                   WHEN procedure.prosecdef
-                   THEN has_function_privilege(current_user, procedure.oid, 'EXECUTE')
-                   ELSE FALSE
-               END AS executable_by_runtime,
+               has_function_privilege(
+                   current_user, procedure.oid, 'EXECUTE'
+               ) AS executable_by_runtime,
                procedure.proconfig,
                procedure.prorettype::regtype::text AS return_type
           FROM pg_proc AS procedure
@@ -754,9 +752,19 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 "The runtime role owns or can assume the routine owner role",
                 object_name=name,
             )
+        return_type = routine.get("return_type")
+        if (
+            return_type in {"trigger", "event_trigger"}
+            and routine.get("executable_by_runtime") is True
+        ):
+            add(
+                "TRIGGER_ENTRYPOINT_EXECUTE",
+                "The runtime role can directly execute a trigger-only routine; trigger entry points must remain unavailable to the API role",
+                object_name=name,
+            )
         directly_executable = (
             routine.get("executable_by_runtime") is True
-            and routine.get("return_type") not in {"trigger", "event_trigger"}
+            and return_type not in {"trigger", "event_trigger"}
         )
         routine_oid = routine.get("routine_oid")
         trigger_sources = trigger_contexts.get(routine_oid, [])

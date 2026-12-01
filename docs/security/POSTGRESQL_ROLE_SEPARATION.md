@@ -89,6 +89,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO fip_user;
 ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO fip_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator
+    REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 ~~~
 
 The deployment must ensure that existing application objects are owned by
@@ -176,6 +178,7 @@ only `public`. It reports:
 - database and schema ownership plus effective CREATE privileges;
 - relation, routine, type and extension ownership;
 - effective TRUNCATE/TRIGGER rights on relations and UPDATE rights on sequences;
+- direct EXECUTE privileges on trigger-only entry points, which are critical findings;
 - dangerous default ACL grants to the runtime role or PUBLIC;
 - effective default EXECUTE grants for future functions/procedures, including PostgreSQL's
   built-in PUBLIC EXECUTE default when no global function default ACL exists;
@@ -194,29 +197,44 @@ The default mode preserves the discovery workflow: warnings are printed but do
 not fail the command. Use `--strict` in a release/deployment gate. Strict mode
 does not whitelist warning codes or suppress findings; every warning blocks
 until its underlying database condition is resolved and the preflight is rerun.
-The current CI database has a documented future-function EXECUTE warning for
-`fip_migrator`; therefore a strict run is expected to return 1 until a DBA
-reviews and remediates that default ACL. Do not convert that warning into an
-automatic approval merely to make the gate green.
+Migration `20261201_0059` removes the future-function PUBLIC EXECUTE default for
+the dedicated Alembic login. The CI workflow now runs the strict command
+directly, so any remaining warning or critical finding fails the job. Unit
+tests separately verify that strict mode returns 1 when a warning is present.
 
 A `PASS_WITH_WARNINGS` result is not an automatic approval. In particular,
 review every future-function EXECUTE grant and every executable
 SECURITY DEFINER routine. If `pg_catalog` is explicitly listed, it must
 appear first; PostgreSQL searches it before the configured path when omitted.
 The path must put `pg_temp` explicitly last; `public`, `$user`, and other
-`pg_*` schemas are rejected. Custom schemas in the path still require review of all CREATE grants
-and the function body. For a migration owner such as `fip_migrator`, a DBA may
-choose to revoke the built-in default grant for future functions:
+`pg_*` schemas are rejected. Custom schemas in the path still require review
+of all CREATE grants and the function body.
 
-```sql
-ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator
-    REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-```
+Migration `20261201_0059` applies the global default-privilege revoke while
+running as the current Alembic migration login. The migration refuses to
+run through `SET ROLE` or under a superuser, CREATEDB, CREATEROLE, REPLICATION
+or BYPASSRLS identity. It deliberately does not use an `IN SCHEMA` revoke: PostgreSQL adds per-schema defaults to global defaults,
+so a schema-scoped REVOKE cannot cancel the built-in or previously configured
+global PUBLIC EXECUTE grant. The migration also revokes PUBLIC EXECUTE from
+all trigger entry points owned by the migration login and the seven
+non-trigger helper routines called by invoker-context database triggers. The
+API receives no EXECUTE grant on trigger entry points; it receives EXECUTE only
+on those seven helper signatures. Existing triggers continue to fire under
+the runtime role, as exercised by the PostgreSQL integration suites. The
+migration does not grant EXECUTE broadly on all routines. The Python service, API and
+repository layers were inspected for direct calls to these helpers; no direct
+application calls were found. New helper routines used by a trigger or by
+application SQL must receive an explicit, reviewed runtime grant.
 
-This is a provisioning recommendation, not an automatic change made by the
-preflight. Resolve critical findings through a DBA-reviewed provisioning
-change, then rerun the audit. The command intentionally does not generate or
-apply corrective SQL.
+The migration is intentionally monotonic: its downgrade reasserts the
+least-privilege ACL policy rather than restoring PUBLIC EXECUTE. Rolling back
+application code must not silently widen database function access.
+
+After migration `20261201_0059` is applied to the same database and by the
+same login that creates application routines, a clean CI database must pass
+the strict preflight. Existing-database warnings remain blocking and require
+DBA review; no warning allowlist is used. The preflight itself remains
+read-only and never generates or applies corrective SQL.
 
 A future-function EXECUTE finding describes the default applied to objects
 created later; it does not by itself assert that an existing routine is

@@ -44,24 +44,32 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 )
                 report = build_runtime_preflight_report(inventory)
 
-                assert report["status"] in {"PASS", "PASS_WITH_WARNINGS"}, report["findings"]
+                assert report["status"] == "PASS", report["findings"]
                 assert report["summary"]["critical"] == 0
+                assert report["summary"]["warnings"] == 0
+                assert report["summary"]["default_function_execute_grants"] == 0
                 assert report["database"]["current_role"] == username
                 assert report["summary"]["schemas"] >= 1
                 assert report["summary"]["relations"] >= 2
                 assert "trigger_routines" in inventory
                 assert "event_trigger_routines" in inventory
+                assert not any(
+                    routine["return_type"] in {"trigger", "event_trigger"}
+                    and routine["executable_by_runtime"] is True
+                    for routine in inventory["routines"]
+                ), "runtime must not have EXECUTE on trigger-only entry points"
                 assert all(
                     trigger["can_insert"] or trigger["can_update"] or trigger["can_delete"] or trigger["can_truncate"]
                     for trigger in inventory["trigger_routines"]
                 )
-                assert any(
-                    grant["owner_role"] == "fip_migrator"
+                migration_role = os.getenv("POSTGRES_MIGRATION_USER", "fip_migrator")
+                assert not any(
+                    grant["owner_role"] == migration_role
                     and grant["schema_name"] == "public"
                     and grant["grantee"] == "PUBLIC"
                     for grant in inventory["default_function_privileges"]
-                ), "implicit PostgreSQL PUBLIC EXECUTE defaults must be inventoried"
-                assert any(
+                ), "the migration role must not grant default EXECUTE to PUBLIC"
+                assert not any(
                     finding["code"] == "DEFAULT_FUNCTION_EXECUTE"
                     for finding in report["findings"]
                 )

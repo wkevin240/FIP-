@@ -140,3 +140,163 @@ async def test_migration_owner_is_rejected_as_the_runtime_identity():
         migration_role = os.getenv("POSTGRES_MIGRATION_USER", "fip_migrator")
         with pytest.raises(RuntimeDatabaseRoleError, match="Unsafe PostgreSQL runtime role"):
             await assert_runtime_database_role(session, expected_role=migration_role)
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_has_execute_only_on_required_trigger_helpers() -> None:
+    async with database_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT routine.proname,
+                           routine.oid::regprocedure::text AS signature,
+                           routine.proacl IS NOT NULL AS has_explicit_acl,
+                           has_function_privilege(
+                               current_user, routine.oid, 'EXECUTE'
+                           ) AS runtime_can_execute,
+                           EXISTS (
+                               SELECT 1
+                                 FROM aclexplode(routine.proacl) AS acl
+                                WHERE acl.grantee = 0
+                                  AND acl.privilege_type = 'EXECUTE'
+                           ) AS public_can_execute
+                      FROM pg_proc AS routine
+                      JOIN pg_namespace AS namespace
+                        ON namespace.oid = routine.pronamespace
+                     WHERE namespace.nspname = 'public'
+                       AND routine.proname IN (
+                           'fip_assert_active_organization_actor',
+                           'fip_assert_ap_coding_subtotal',
+                           'fip_lock_open_periods_for_dates',
+                           'fip_touch_fiscal_period_source_revisions',
+                           'fip_period_ledger_gate_passed',
+                           'fip_assert_journal_reversal_pair_integrity',
+                           'fip_assert_journal_ledger_postings_match'
+                       )
+                    """
+                )
+            )
+        ).mappings().all()
+
+        expected = {
+            "fip_assert_active_organization_actor",
+            "fip_assert_ap_coding_subtotal",
+            "fip_lock_open_periods_for_dates",
+            "fip_touch_fiscal_period_source_revisions",
+            "fip_period_ledger_gate_passed",
+            "fip_assert_journal_reversal_pair_integrity",
+            "fip_assert_journal_ledger_postings_match",
+        }
+        assert {row["proname"] for row in rows} == expected
+        for row in rows:
+            assert row["has_explicit_acl"] is True, row["signature"]
+            assert row["runtime_can_execute"] is True, row["signature"]
+            assert row["public_can_execute"] is False, row["signature"]
+
+
+@pytest.mark.asyncio
+async def test_migration_role_does_not_grant_public_execute_to_new_functions() -> None:
+    async with database_session(migration=True) as session:
+        if session is None:
+            pytest.skip("Separate migration database credentials are not configured")
+
+        identity = (
+            await session.execute(
+                text(
+                    """
+                    SELECT current_user,
+                           session_user,
+                           rolcanlogin,
+                           rolsuper,
+                           rolcreatedb,
+                           rolcreaterole,
+                           rolreplication,
+                           rolbypassrls
+                      FROM pg_roles
+                     WHERE rolname = current_user
+                    """
+                )
+            )
+        ).mappings().one()
+        assert identity["current_user"] == identity["session_user"]
+        assert identity["current_user"] == os.getenv(
+            "POSTGRES_MIGRATION_USER", "fip_migrator"
+        )
+        assert identity["rolcanlogin"] is True
+        assert identity["rolsuper"] is False
+        assert identity["rolcreatedb"] is False
+        assert identity["rolcreaterole"] is False
+        assert identity["rolreplication"] is False
+        assert identity["rolbypassrls"] is False
+
+        runtime_role = os.getenv("POSTGRES_USER", "fip_user")
+        probe_name = "fip_default_execute_probe_20261201"
+        await session.execute(
+            text(
+                f"""
+                CREATE FUNCTION public.{probe_name}()
+                RETURNS integer
+                LANGUAGE sql
+                AS $$ SELECT 1 $$;
+                """
+            )
+        )
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT has_function_privilege(
+                               :runtime_role, routine.oid, 'EXECUTE'
+                           ) AS runtime_can_execute,
+                           routine.proacl IS NOT NULL AS has_explicit_acl
+                      FROM pg_proc AS routine
+                      JOIN pg_namespace AS namespace
+                        ON namespace.oid = routine.pronamespace
+                     WHERE namespace.nspname = 'public'
+                       AND routine.proname = :probe_name
+                       AND routine.pronargs = 0
+                    """
+                ),
+                {"runtime_role": runtime_role, "probe_name": probe_name},
+            )
+        ).mappings().one()
+
+        assert row["has_explicit_acl"] is True
+        assert row["runtime_can_execute"] is False
+
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_cannot_call_migration_owned_trigger_entry_points() -> None:
+    async with database_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        migration_role = os.getenv("POSTGRES_MIGRATION_USER", "fip_migrator")
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT routine.oid::regprocedure::text AS signature
+                      FROM pg_proc AS routine
+                      JOIN pg_namespace AS namespace
+                        ON namespace.oid = routine.pronamespace
+                      JOIN pg_roles AS owner_role
+                        ON owner_role.oid = routine.proowner
+                     WHERE namespace.nspname = 'public'
+                       AND routine.prorettype IN ('trigger'::regtype, 'event_trigger'::regtype)
+                       AND owner_role.rolname = :migration_role
+                       AND has_function_privilege(
+                           current_user, routine.oid, 'EXECUTE'
+                       )
+                    """
+                ),
+                {"migration_role": migration_role},
+            )
+        ).mappings().all()
+
+        assert rows == []

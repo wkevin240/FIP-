@@ -459,3 +459,44 @@ def test_preflight_checks_enabled_security_definer_event_triggers() -> None:
         if item["code"] == "SECURITY_DEFINER_UNPINNED_SEARCH_PATH"
     )
     assert "enabled event triggers" in finding["detail"]
+
+
+
+def test_preflight_fails_when_runtime_can_execute_trigger_entry_points() -> None:
+    inventory = _inventory()
+    inventory["routines"] = [
+        {
+            "routine_oid": 4242,
+            "schema_name": "public",
+            "routine_name": "row_trigger_entry",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": False,
+            "executable_by_runtime": True,
+            "proconfig": None,
+            "return_type": "trigger",
+        },
+        {
+            "routine_oid": 9898,
+            "schema_name": "public",
+            "routine_name": "ddl_event_entry",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": False,
+            "executable_by_runtime": True,
+            "proconfig": None,
+            "return_type": "event_trigger",
+        },
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    findings = [
+        finding for finding in report["findings"]
+        if finding["code"] == "TRIGGER_ENTRYPOINT_EXECUTE"
+    ]
+    assert {finding["object"] for finding in findings} == {
+        "public.row_trigger_entry",
+        "public.ddl_event_entry",
+    }
