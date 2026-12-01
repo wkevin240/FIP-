@@ -354,11 +354,13 @@ roles or business records.
 The migration fails closed if the old `fip_user` role is privileged, inherits
 migration/runtime privileges, is being used as the migration identity, or
 owns one of the ACL repair targets. It also refuses the repair when the
-configured runtime role is a direct or indirect member of `fip_user`: in
-that case, revoking grants from the legacy role would not remove privileges
-the runtime role inherits through membership, including grants unrelated to
-the two repaired tables and seven helper functions. A DBA must review and
-remove the membership before retrying. In the other failure cases, a DBA must
+configured runtime role is a direct or indirect member of `fip_user`.
+Depending on the membership's INHERIT behavior, the runtime could inherit the
+legacy grants automatically or assume the legacy role with `SET ROLE`.
+Revoking grants from `fip_user` alone is therefore insufficient to prove
+that the runtime cannot exercise privileges unrelated to the two repaired
+tables and seven helper functions. A DBA must review and remove the membership
+before retrying. In the other failure cases, a DBA must
 review and transfer the affected ownership or role memberships before
 retrying. The migration does not perform automatic ownership transfers: doing
 so without an inventory could change the authority boundary for unrelated
