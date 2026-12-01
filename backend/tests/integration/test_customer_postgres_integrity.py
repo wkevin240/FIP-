@@ -60,22 +60,34 @@ async def test_customer_postgres_constraints_are_deployed() -> None:
         foreign_keys = await connection.fetch(
             """
             SELECT
-                kcu.column_name,
-                ccu.table_schema AS referenced_schema,
-                ccu.table_name AS referenced_table,
-                ccu.column_name AS referenced_column
-            FROM information_schema.table_constraints AS tc
-            JOIN information_schema.key_column_usage AS kcu
-              ON tc.constraint_schema = kcu.constraint_schema
-             AND tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema = kcu.table_schema
-             AND tc.table_name = kcu.table_name
-            JOIN information_schema.constraint_column_usage AS ccu
-              ON tc.constraint_schema = ccu.constraint_schema
-             AND tc.constraint_name = ccu.constraint_name
-            WHERE tc.table_schema = 'public'
-              AND tc.table_name = 'customers'
-              AND tc.constraint_type = 'FOREIGN KEY'
+                local_attribute.attname AS column_name,
+                referenced_namespace.nspname AS referenced_schema,
+                referenced_relation.relname AS referenced_table,
+                referenced_attribute.attname AS referenced_column
+            FROM pg_catalog.pg_constraint AS con
+            JOIN pg_catalog.pg_class AS local_relation
+              ON local_relation.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace AS local_namespace
+              ON local_namespace.oid = local_relation.relnamespace
+            JOIN LATERAL unnest(con.conkey) WITH ORDINALITY
+              AS local_key(attnum, position) ON TRUE
+            JOIN pg_catalog.pg_attribute AS local_attribute
+              ON local_attribute.attrelid = local_relation.oid
+             AND local_attribute.attnum = local_key.attnum
+            JOIN pg_catalog.pg_class AS referenced_relation
+              ON referenced_relation.oid = con.confrelid
+            JOIN pg_catalog.pg_namespace AS referenced_namespace
+              ON referenced_namespace.oid = referenced_relation.relnamespace
+            JOIN LATERAL unnest(con.confkey) WITH ORDINALITY
+              AS referenced_key(attnum, position)
+              ON referenced_key.position = local_key.position
+            JOIN pg_catalog.pg_attribute AS referenced_attribute
+              ON referenced_attribute.attrelid = referenced_relation.oid
+             AND referenced_attribute.attnum = referenced_key.attnum
+            WHERE con.contype = 'f'
+              AND local_namespace.nspname = 'public'
+              AND local_relation.relname = 'customers'
+            ORDER BY local_key.position
             """
         )
         foreign_key_map = {
