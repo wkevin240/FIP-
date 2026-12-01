@@ -139,6 +139,11 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                     request_id,
                 )
 
+                with pytest.raises(asyncpg.PostgresError) as truncate_error:
+                    async with connection.transaction():
+                        await connection.execute("TRUNCATE journal_entry_reversal_events")
+                assert truncate_error.value.sqlstate == "55000"
+
                 await connection.execute(
                     """
                     INSERT INTO journal_entries
