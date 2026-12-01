@@ -682,6 +682,19 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
             ),
             idempotency_key=f"ap-close-payment-1-{uuid4().hex}",
         )
+        allocation_key = f"ap-close-allocation-retry-{uuid4().hex}"
+        allocation = await payment_service.allocate(
+            organization_id,
+            creator_id,
+            payment_one["id"],
+            SupplierPaymentAllocationCreate(
+                invoice_id=approved_invoice.id,
+                amount=Decimal("10.00"),
+            ),
+            allocation_key,
+        )
+        allocation_id = allocation.id
+
         payment_two = await payment_service.record_payment(
             organization_id,
             creator_id,
@@ -825,6 +838,18 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
                 idempotency_key=f"ap-close-rejected-reversal-{uuid4().hex}",
             )
         assert payment_reversal_block.value.status_code == 409
+
+        exact_allocation_retry = await payment_service.allocate(
+            organization_id,
+            creator_id,
+            payment_one["id"],
+            SupplierPaymentAllocationCreate(
+                invoice_id=approved_invoice_id,
+                amount=Decimal("10.00"),
+            ),
+            allocation_key,
+        )
+        assert exact_allocation_retry.id == allocation_id
 
         exact_reversal_retry = await payment_service.reverse(
             organization_id,
