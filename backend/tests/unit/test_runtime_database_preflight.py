@@ -353,3 +353,35 @@ def test_search_path_parser_handles_quoted_schema_names_with_commas() -> None:
         ['search_path=pg_catalog, "reporting, archive", pg_temp']
     ) == ["pg_catalog", "reporting, archive", "pg_temp"]
     assert _parse_search_path_setting(["search_path=pg_catalog, pg_temp,"]) is None
+
+
+def test_security_definer_allows_trusted_schema_before_temp_without_explicit_catalog() -> None:
+    inventory = _inventory()
+    inventory["schemas"].append(
+        {
+            "schema_name": "fip_private",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "can_use": True,
+            "can_create": False,
+        }
+    )
+    inventory["routines"] = [
+        {
+            "schema_name": "public",
+            "routine_name": "private_helper",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": True,
+            "proconfig": ["search_path=fip_private, pg_temp"],
+            "return_type": "integer",
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "PASS_WITH_WARNINGS"
+    assert "SECURITY_DEFINER_CUSTOM_SCHEMA_REVIEW" in {
+        finding["code"] for finding in report["findings"]
+    }
