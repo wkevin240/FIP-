@@ -583,6 +583,121 @@ async def test_approved_reversal_requires_exact_posted_inverse_lines_postgres() 
                 assert source_status == "POSTED"
                 assert event_count == 0
 
+                # Case 3: an exact reversal journal is still incomplete if its
+                # immutable ledger projection omits even one source line.
+                await connection.execute(
+                    "SET CONSTRAINTS trg_journal_reversal_status_integrity, "
+                    "trg_journal_reversal_approval_pair_integrity DEFERRED"
+                )
+                third_request_id = str(uuid4())
+                incomplete_reversal_id = f"reversal-pair-incomplete-ledger-{suffix}"
+                try:
+                    async with connection.transaction():
+                        await connection.execute(
+                            """
+                            INSERT INTO journal_entry_reversal_events
+                                (id, created_at, updated_at, organization_id, journal_entry_id,
+                                 sequence_number, request_id, event_type, reason, actor_id)
+                            VALUES
+                                ($1, NOW(), NOW(), $2, $3, 1, $4, 'REVERSAL_REQUESTED',
+                                 'Integration-only request', $5),
+                                ($6, NOW(), NOW(), $2, $3, 2, $4, 'REVERSAL_APPROVED',
+                                 'Integration-only independent approval', $7)
+                            """,
+                            f"reversal-pair-ledger-requested-{suffix}",
+                            organization_id,
+                            original_id,
+                            third_request_id,
+                            requester_id,
+                            f"reversal-pair-ledger-approved-{suffix}",
+                            manager_id,
+                        )
+                        await connection.execute(
+                            """
+                            INSERT INTO journal_entries
+                                (id, organization_id, fiscal_period_id, entry_date, description, status,
+                                 idempotency_key, idempotency_hash, reversal_of_id, created_by,
+                                 created_at, updated_at)
+                            VALUES ($1, $2, $3, '2026-01-10', 'Exact reversal with incomplete ledger',
+                                    'DRAFT', $4, repeat('c', 64), $5, $6, NOW(), NOW())
+                            """,
+                            incomplete_reversal_id,
+                            organization_id,
+                            fiscal_period_id,
+                            f"incomplete-reversal-key-{suffix}",
+                            original_id,
+                            manager_id,
+                        )
+                        await connection.execute(
+                            """
+                            INSERT INTO journal_entry_lines
+                                (id, journal_entry_id, line_number, account_id, debit, credit, created_at, updated_at)
+                            VALUES
+                                ($1, $2, 1, $3, 0.00, 100.00, NOW(), NOW()),
+                                ($4, $2, 2, $5, 100.00, 0.00, NOW(), NOW())
+                            """,
+                            f"reversal-pair-ledger-line-debit-{suffix}",
+                            incomplete_reversal_id,
+                            debit_account_id,
+                            f"reversal-pair-ledger-line-credit-{suffix}",
+                            credit_account_id,
+                        )
+                        await connection.execute(
+                            """
+                            UPDATE journal_entries
+                               SET status = 'POSTED',
+                                   posted_at = TIMESTAMPTZ '2026-01-10 12:05:00+00',
+                                   posted_by = $2
+                             WHERE id = $1
+                            """,
+                            incomplete_reversal_id,
+                            manager_id,
+                        )
+                        await connection.execute(
+                            """
+                            INSERT INTO ledger_postings
+                                (id, organization_id, fiscal_period_id, journal_entry_id,
+                                 journal_entry_line_id, account_id, posting_date, line_number,
+                                 description, debit, credit)
+                            VALUES
+                                ($1, $2, $3, $4, $5, $6, '2026-01-10', 1,
+                                 'integration-only', 0.00, 100.00)
+                            """,
+                            f"reversal-pair-incomplete-posting-{suffix}",
+                            organization_id,
+                            fiscal_period_id,
+                            incomplete_reversal_id,
+                            f"reversal-pair-ledger-line-debit-{suffix}",
+                            debit_account_id,
+                        )
+                        await connection.execute(
+                            "UPDATE journal_entries SET status = 'REVERSED' WHERE id = $1",
+                            original_id,
+                        )
+                        await connection.execute(
+                            "SET CONSTRAINTS trg_journal_reversal_status_integrity, "
+                            "trg_journal_reversal_approval_pair_integrity IMMEDIATE"
+                        )
+                    raise AssertionError("A reversal with an incomplete ledger projection was accepted")
+                except asyncpg.PostgresError as error:
+                    assert error.sqlstate == "23514"
+
+                source_status = await connection.fetchval(
+                    "SELECT status::text FROM journal_entries WHERE id = $1",
+                    original_id,
+                )
+                reversal_count = await connection.fetchval(
+                    "SELECT count(*) FROM journal_entries WHERE reversal_of_id = $1",
+                    original_id,
+                )
+                event_count = await connection.fetchval(
+                    "SELECT count(*) FROM journal_entry_reversal_events WHERE journal_entry_id = $1",
+                    original_id,
+                )
+                assert source_status == "POSTED"
+                assert reversal_count == 0
+                assert event_count == 0
+
                 raise _RollbackFixture
         except _RollbackFixture:
             pass
