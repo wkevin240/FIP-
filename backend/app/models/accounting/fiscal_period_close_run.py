@@ -79,7 +79,7 @@ class FiscalPeriodCloseRunEvent(Base):
             name="ck_fiscal_period_close_run_event_sequence_positive",
         ),
         CheckConstraint(
-            "event_type IN ('CREATED', 'APPROVED', 'REJECTED', 'STALE')",
+            "event_type IN ('CREATED', 'APPROVED', 'REJECTED', 'STALE', 'CLOSED')",
             name="ck_fiscal_period_close_run_event_type",
         ),
         CheckConstraint(
