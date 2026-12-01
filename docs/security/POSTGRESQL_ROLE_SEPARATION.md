@@ -176,7 +176,9 @@ only `public`. It reports:
 - relation, routine, type and extension ownership;
 - effective TRUNCATE/TRIGGER rights on relations and UPDATE rights on sequences;
 - dangerous default ACL grants to the runtime role or PUBLIC;
-- executable SECURITY DEFINER routines for manual review; and
+- effective default EXECUTE grants for future functions/procedures, including PostgreSQL's
+  built-in PUBLIC EXECUTE default when no global function default ACL exists;
+- executable SECURITY DEFINER routines, with unsafe function-level search paths classified as critical; and
 - the SELECT/INSERT-only contract for both close-run evidence tables.
 
 Exit codes:
@@ -188,10 +190,22 @@ Exit codes:
 | `2` | The inventory could not be collected (connection/configuration/query error) |
 
 A `PASS_WITH_WARNINGS` result is not an automatic approval. In particular,
-every executable SECURITY DEFINER routine must be reviewed for its owner,
-body and fixed search path. Resolve critical findings through a DBA-reviewed
-provisioning change, then rerun the preflight. The command intentionally does
-not generate or apply corrective SQL.
+review every future-function EXECUTE grant and every executable
+SECURITY DEFINER routine. A function-level search path must put `pg_catalog`
+first and `pg_temp` last; `public`, `$user`, and other `pg_*` schemas are
+rejected. Custom schemas in the path still require review of all CREATE grants
+and the function body. For a migration owner such as `fip_migrator`, a DBA may
+choose to revoke the built-in default grant for future functions:
+
+```sql
+ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator
+    REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+```
+
+This is a provisioning recommendation, not an automatic change made by the
+preflight. Resolve critical findings through a DBA-reviewed provisioning
+change, then rerun the audit. The command intentionally does not generate or
+apply corrective SQL.
 
 The preflight is a current-database inventory, not a complete infrastructure
 security assessment. It does not inspect server-level configuration, secrets,
