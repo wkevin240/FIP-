@@ -215,7 +215,8 @@ async def collect_runtime_database_inventory(
                trigger_row.tgisinternal AS is_internal,
                has_table_privilege(current_user, relation.oid, 'INSERT') AS can_insert,
                has_table_privilege(current_user, relation.oid, 'UPDATE') AS can_update,
-               has_table_privilege(current_user, relation.oid, 'DELETE') AS can_delete
+               has_table_privilege(current_user, relation.oid, 'DELETE') AS can_delete,
+               has_table_privilege(current_user, relation.oid, 'TRUNCATE') AS can_truncate
           FROM pg_trigger AS trigger_row
           JOIN pg_class AS relation
             ON relation.oid = trigger_row.tgrelid
@@ -227,6 +228,7 @@ async def collect_runtime_database_inventory(
                has_table_privilege(current_user, relation.oid, 'INSERT')
                OR has_table_privilege(current_user, relation.oid, 'UPDATE')
                OR has_table_privilege(current_user, relation.oid, 'DELETE')
+               OR has_table_privilege(current_user, relation.oid, 'TRUNCATE')
            )
          ORDER BY namespace.nspname, relation.relname, trigger_row.tgname
         """,
