@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, Column, Date, Enum as SQLEnum, ForeignKey, String, UniqueConstraint
+from sqlalchemy import BigInteger, CheckConstraint, Column, Date, Enum as SQLEnum, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.db.base import Base
 from app.core.enums.accounting import FiscalPeriodStatus
@@ -14,6 +14,7 @@ class FiscalPeriod(Base):
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
     status = Column(SQLEnum(FiscalPeriodStatus), default=FiscalPeriodStatus.OPEN, nullable=False)
+    source_revision = Column(BigInteger, nullable=False, default=0, server_default="0")
     fiscal_year_id = Column(String, ForeignKey("fiscal_years.id"), nullable=False)
     organization_id = Column(String, ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False, index=True)
 
