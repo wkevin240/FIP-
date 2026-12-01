@@ -300,3 +300,139 @@ async def test_runtime_role_cannot_call_migration_owned_trigger_entry_points() -
         ).mappings().all()
 
         assert rows == []
+
+
+
+@pytest.mark.asyncio
+async def test_legacy_fip_user_has_no_effective_runtime_acl_after_repair() -> None:
+    async with database_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        runtime_role = os.getenv("POSTGRES_USER", "fip_user")
+        if runtime_role == "fip_user":
+            pytest.skip("fip_user is still the configured runtime identity")
+
+        legacy_role_exists = (
+            await session.execute(
+                text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fip_user')")
+            )
+        ).scalar_one()
+        if not legacy_role_exists:
+            pytest.skip("Legacy fip_user role is not present in this database")
+
+        table_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT relation.relname,
+                           has_table_privilege(current_user, relation.oid, 'SELECT')
+                               AS runtime_select,
+                           has_table_privilege(current_user, relation.oid, 'INSERT')
+                               AS runtime_insert,
+                           has_table_privilege(current_user, relation.oid, 'UPDATE')
+                               AS runtime_update,
+                           has_table_privilege(current_user, relation.oid, 'DELETE')
+                               AS runtime_delete,
+                           has_table_privilege(current_user, relation.oid, 'TRUNCATE')
+                               AS runtime_truncate,
+                           has_table_privilege(current_user, relation.oid, 'TRIGGER')
+                               AS runtime_trigger,
+                           has_table_privilege(current_user, relation.oid, 'REFERENCES')
+                               AS runtime_references,
+                           has_table_privilege('fip_user', relation.oid, 'SELECT')
+                               AS legacy_select,
+                           has_table_privilege('fip_user', relation.oid, 'INSERT')
+                               AS legacy_insert,
+                           has_table_privilege('fip_user', relation.oid, 'UPDATE')
+                               AS legacy_update,
+                           has_table_privilege('fip_user', relation.oid, 'DELETE')
+                               AS legacy_delete,
+                           has_table_privilege('fip_user', relation.oid, 'TRUNCATE')
+                               AS legacy_truncate,
+                           has_table_privilege('fip_user', relation.oid, 'TRIGGER')
+                               AS legacy_trigger,
+                           has_table_privilege('fip_user', relation.oid, 'REFERENCES')
+                               AS legacy_references,
+                           has_any_column_privilege('fip_user', relation.oid, 'SELECT')
+                               AS legacy_column_select,
+                           has_any_column_privilege('fip_user', relation.oid, 'INSERT')
+                               AS legacy_column_insert,
+                           has_any_column_privilege('fip_user', relation.oid, 'UPDATE')
+                               AS legacy_column_update,
+                           has_any_column_privilege('fip_user', relation.oid, 'REFERENCES')
+                               AS legacy_column_references
+                      FROM pg_class AS relation
+                      JOIN pg_namespace AS namespace
+                        ON namespace.oid = relation.relnamespace
+                     WHERE namespace.nspname = 'public'
+                       AND relation.relname IN (
+                           'fiscal_period_close_runs',
+                           'fiscal_period_close_run_events'
+                       )
+                     ORDER BY relation.relname
+                    """
+                )
+            )
+        ).mappings().all()
+
+        assert {row["relname"] for row in table_rows} == {
+            "fiscal_period_close_runs",
+            "fiscal_period_close_run_events",
+        }
+        for row in table_rows:
+            assert row["runtime_select"] is True, row["relname"]
+            assert row["runtime_insert"] is True, row["relname"]
+            for privilege in (
+                "runtime_update",
+                "runtime_delete",
+                "runtime_truncate",
+                "runtime_trigger",
+                "runtime_references",
+                "legacy_select",
+                "legacy_insert",
+                "legacy_update",
+                "legacy_delete",
+                "legacy_truncate",
+                "legacy_trigger",
+                "legacy_references",
+                "legacy_column_select",
+                "legacy_column_insert",
+                "legacy_column_update",
+                "legacy_column_references",
+            ):
+                assert row[privilege] is False, (row["relname"], privilege)
+
+        helper_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT routine.proname,
+                           has_function_privilege(
+                               current_user, routine.oid, 'EXECUTE'
+                           ) AS runtime_execute,
+                           has_function_privilege(
+                               'fip_user', routine.oid, 'EXECUTE'
+                           ) AS legacy_execute
+                      FROM pg_proc AS routine
+                      JOIN pg_namespace AS namespace
+                        ON namespace.oid = routine.pronamespace
+                     WHERE namespace.nspname = 'public'
+                       AND routine.oid IN (
+                           'public.fip_assert_active_organization_actor(character varying, character varying)'::regprocedure,
+                           'public.fip_assert_ap_coding_subtotal(text, text)'::regprocedure,
+                           'public.fip_lock_open_periods_for_dates(text, date[])'::regprocedure,
+                           'public.fip_touch_fiscal_period_source_revisions(text, text[])'::regprocedure,
+                           'public.fip_period_ledger_gate_passed(text, text)'::regprocedure,
+                           'public.fip_assert_journal_reversal_pair_integrity(text, text)'::regprocedure,
+                           'public.fip_assert_journal_ledger_postings_match(text, text)'::regprocedure
+                       )
+                    """
+                )
+            )
+        ).mappings().all()
+
+        assert len(helper_rows) == 7
+        for row in helper_rows:
+            assert row["runtime_execute"] is True, row["proname"]
+            assert row["legacy_execute"] is False, row["proname"]
