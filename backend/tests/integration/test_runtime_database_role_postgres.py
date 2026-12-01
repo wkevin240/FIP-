@@ -204,6 +204,32 @@ async def test_migration_role_does_not_grant_public_execute_to_new_functions() -
         if session is None:
             pytest.skip("Separate migration database credentials are not configured")
 
+        identity = (
+            await session.execute(
+                text(
+                    """
+                    SELECT current_user,
+                           session_user,
+                           rolcanlogin,
+                           rolsuper,
+                           rolcreatedb,
+                           rolcreaterole,
+                           rolreplication,
+                           rolbypassrls
+                      FROM pg_roles
+                     WHERE rolname = current_user
+                    """
+                )
+            )
+        ).mappings().one()
+        assert identity["current_user"] == identity["session_user"]
+        assert identity["rolcanlogin"] is True
+        assert identity["rolsuper"] is False
+        assert identity["rolcreatedb"] is False
+        assert identity["rolcreaterole"] is False
+        assert identity["rolreplication"] is False
+        assert identity["rolbypassrls"] is False
+
         runtime_role = os.getenv("POSTGRES_USER", "fip_user")
         probe_name = "fip_default_execute_probe_20261201"
         await session.execute(
