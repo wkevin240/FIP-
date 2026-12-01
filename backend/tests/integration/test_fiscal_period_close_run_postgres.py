@@ -171,6 +171,38 @@ async def create_tenant(session: AsyncSession) -> dict[str, str]:
     }
 
 
+async def close_period_with_approved_run(
+    session: AsyncSession,
+    tenant: dict[str, str],
+    reason: str,
+) -> None:
+    close_service = FiscalPeriodCloseRunService(session)
+    run = await close_service.create(
+        tenant["organization_id"],
+        tenant["period_id"],
+        tenant["creator_id"],
+        FiscalPeriodCloseRunCreate(request_id=uuid4()),
+    )
+    approved = await close_service.decide(
+        tenant["organization_id"],
+        tenant["period_id"],
+        run.id,
+        tenant["reviewer_id"],
+        FiscalPeriodCloseRunDecision(
+            request_id=uuid4(),
+            approve=True,
+            reason=reason,
+            acknowledge_review_items=True,
+        ),
+    )
+    assert approved.status == "APPROVED"
+    closed = await FiscalPeriodService(session).close_period(
+        tenant["organization_id"], tenant["period_id"], tenant["owner_id"]
+    )
+    assert closed.status.value == "CLOSED"
+    await session.commit()
+
+
 @pytest.mark.asyncio
 async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
     async with postgres_session() as session:
@@ -608,9 +640,10 @@ async def test_ar_source_mutations_are_guarded_by_open_period_at_service_and_dat
             },
         )
 
-        await session.execute(
-            text("UPDATE fiscal_periods SET status = 'CLOSED' WHERE organization_id = :org AND id = :period"),
-            {"org": organization_id, "period": tenant["period_id"]},
+        await close_period_with_approved_run(
+            session,
+            tenant,
+            "Independent sign-off after the AR source-lock fixture was prepared",
         )
 
         with pytest.raises(HTTPException) as service_block:
@@ -877,9 +910,10 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
         assert current.events[-1].event_type == "STALE"
         assert current.is_current is False
 
-        await session.execute(
-            text("UPDATE fiscal_periods SET status = 'CLOSED' WHERE organization_id = :org AND id = :period"),
-            {"org": organization_id, "period": tenant["period_id"]},
+        await close_period_with_approved_run(
+            session,
+            tenant,
+            "Independent sign-off after the AP source-lock fixture was prepared",
         )
 
         with pytest.raises(HTTPException) as invoice_update_block:
@@ -1201,15 +1235,11 @@ async def test_treasury_bank_statement_imports_are_serialized_with_period_close_
         assert current.events[-1].event_type == "STALE"
         assert current.is_current is False
 
-        await session.execute(
-            text(
-                "UPDATE fiscal_periods SET status = 'CLOSED' "
-                "WHERE organization_id = :org AND id = :period"
-            ),
-            {"org": organization_id, "period": tenant["period_id"]},
+        await close_period_with_approved_run(
+            session,
+            tenant,
+            "Independent sign-off after the Treasury import source-lock fixture was prepared",
         )
-        # Preserve the CLOSED transition across service-level rollback savepoints.
-        await session.commit()
 
         # An exact retry is read-only and remains available after close.
         retried = await import_service.import_csv(
