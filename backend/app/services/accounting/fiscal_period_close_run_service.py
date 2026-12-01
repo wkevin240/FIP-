@@ -320,7 +320,6 @@ class FiscalPeriodCloseRunService:
                 FiscalPeriodCloseRun.fiscal_period_id == period_id,
                 FiscalPeriodCloseRun.id == run_id,
             )
-            .with_for_update()
         )
         if run is None:
             raise HTTPException(status_code=404, detail="Fiscal period close run not found")

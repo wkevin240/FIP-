@@ -40,16 +40,25 @@ from app.services.accounting.fiscal_period_service import FiscalPeriodService
 
 
 @asynccontextmanager
-async def postgres_session():
+async def postgres_session(*, migration: bool = False):
     server = os.getenv("POSTGRES_SERVER")
     if not server:
         yield None
         return
+    if migration:
+        username = os.getenv("POSTGRES_MIGRATION_USER")
+        password = os.getenv("POSTGRES_MIGRATION_PASSWORD")
+        if not username or not password:
+            yield None
+            return
+    else:
+        username = os.getenv("POSTGRES_USER", "fip_user")
+        password = os.getenv("POSTGRES_PASSWORD", "fip_password")
     engine = create_async_engine(
         URL.create(
             "postgresql+asyncpg",
-            username=os.getenv("POSTGRES_USER", "fip_user"),
-            password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+            username=username,
+            password=password,
             host=server,
             port=int(os.getenv("POSTGRES_PORT", "5432")),
             database=os.getenv("POSTGRES_DB", "fip_db"),
@@ -207,7 +216,7 @@ async def close_period_with_approved_run(
 
 @pytest.mark.asyncio
 async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
-    async with postgres_session() as session:
+    async with postgres_session(migration=True) as session:
         if session is None:
             pytest.skip("PostgreSQL integration environment is not configured")
         tenant = await create_tenant(session)

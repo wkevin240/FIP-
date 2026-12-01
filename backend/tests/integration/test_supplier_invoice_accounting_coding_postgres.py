@@ -7,14 +7,29 @@ import asyncpg
 import pytest
 
 
-async def _connection() -> asyncpg.Connection:
+async def _connection(*, cleanup: bool = False) -> asyncpg.Connection:
+    if cleanup:
+        user = os.getenv("POSTGRES_CLEANUP_USER") or os.getenv(
+            "POSTGRES_MIGRATION_USER", "fip_migrator"
+        )
+        password = os.getenv("POSTGRES_CLEANUP_PASSWORD") or os.getenv(
+            "POSTGRES_MIGRATION_PASSWORD", "fip_migration_password"
+        )
+    else:
+        user = os.getenv("POSTGRES_USER", "fip_user")
+        password = os.getenv("POSTGRES_PASSWORD", "fip_password")
     return await asyncpg.connect(
         host=os.getenv("POSTGRES_SERVER", "localhost"),
         port=int(os.getenv("POSTGRES_PORT", "5432")),
-        user=os.getenv("POSTGRES_USER", "fip_user"),
-        password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+        user=user,
+        password=password,
         database=os.getenv("POSTGRES_DB", "fip_db"),
     )
+
+
+def _require_cleanup_identity() -> None:
+    if not os.getenv("POSTGRES_CLEANUP_USER") or not os.getenv("POSTGRES_CLEANUP_PASSWORD"):
+        pytest.skip("Committed concurrency fixtures require a separate privileged cleanup identity")
 
 
 
@@ -478,9 +493,8 @@ async def _cleanup_coding_fixture(conn: asyncpg.Connection, fixture: dict[str, s
     transaction = conn.transaction()
     await transaction.start()
     try:
-        # The integration role is the disposable PostgreSQL test superuser. Disabling
-        # triggers here is limited to cleanup so append-only production guards remain
-        # exercised by the test itself.
+        # Use the isolated test-only cleanup identity; the runtime role cannot
+        # disable triggers or remove append-only evidence.
         await conn.execute("SET LOCAL session_replication_role = 'replica'")
         organization_id = fixture["organization_id"]
         await conn.execute(
@@ -529,6 +543,7 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
     table_name: str,
     fixture_key: str,
 ) -> None:
+    _require_cleanup_identity()
     setup = await _connection()
     try:
         fixture_transaction = setup.transaction()
@@ -633,7 +648,7 @@ async def test_coding_decision_serializes_with_supplier_and_account_deactivation
         await locker.close()
         await decider.close()
         await observer.close()
-        cleanup = await _connection()
+        cleanup = await _connection(cleanup=True)
         try:
             await _cleanup_coding_fixture(cleanup, fixture)
         finally:

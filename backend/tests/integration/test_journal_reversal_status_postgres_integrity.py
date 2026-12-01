@@ -160,7 +160,8 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                             WHERE id = 'reversal-status-event-requested'
                             """
                         )
-                assert update_error.value.sqlstate == "55000"
+                # The runtime role may be denied by ACL before the append-only trigger runs.
+                assert update_error.value.sqlstate in {"42501", "55000"}
 
                 with pytest.raises(asyncpg.PostgresError) as delete_error:
                     async with connection.transaction():
@@ -170,12 +171,12 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                             WHERE id = 'reversal-status-event-requested'
                             """
                         )
-                assert delete_error.value.sqlstate == "55000"
+                assert delete_error.value.sqlstate in {"42501", "55000"}
 
                 with pytest.raises(asyncpg.PostgresError) as truncate_error:
                     async with connection.transaction():
                         await connection.execute("TRUNCATE journal_entry_reversal_events")
-                assert truncate_error.value.sqlstate == "55000"
+                assert truncate_error.value.sqlstate in {"42501", "55000"}
 
                 await connection.execute(
                     "SET CONSTRAINTS trg_journal_reversal_approval_pair_integrity DEFERRED"

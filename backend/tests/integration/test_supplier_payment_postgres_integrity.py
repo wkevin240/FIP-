@@ -22,8 +22,14 @@ async def _connection(admin: bool = False) -> asyncpg.Connection:
         return await asyncpg.connect(
             host=os.getenv("POSTGRES_SERVER", "localhost"),
             port=int(os.getenv("POSTGRES_PORT", "5432")),
-            user=os.getenv("POSTGRES_MIGRATION_USER", os.getenv("POSTGRES_USER", "fip_user")),
-            password=os.getenv("POSTGRES_MIGRATION_PASSWORD", os.getenv("POSTGRES_PASSWORD", "fip_password")),
+            user=os.getenv(
+                "POSTGRES_CLEANUP_USER",
+                os.getenv("POSTGRES_MIGRATION_USER", os.getenv("POSTGRES_USER", "fip_user")),
+            ),
+            password=os.getenv(
+                "POSTGRES_CLEANUP_PASSWORD",
+                os.getenv("POSTGRES_MIGRATION_PASSWORD", os.getenv("POSTGRES_PASSWORD", "fip_password")),
+            ),
             database=os.getenv("POSTGRES_DB", "fip_db"),
         )
     return await asyncpg.connect(
@@ -33,6 +39,11 @@ async def _connection(admin: bool = False) -> asyncpg.Connection:
         password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
         database=os.getenv("POSTGRES_DB", "fip_db"),
     )
+
+
+def _require_cleanup_identity() -> None:
+    if not os.getenv("POSTGRES_CLEANUP_USER") or not os.getenv("POSTGRES_CLEANUP_PASSWORD"):
+        pytest.skip("Committed concurrency fixtures require a separate privileged cleanup identity")
 
 
 async def _expect_rejected(conn, query, *args, sqlstate=None):
@@ -311,6 +322,8 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
     if not server:
         pytest.skip("PostgreSQL integration environment is not configured")
 
+    _require_cleanup_identity()
+
     database_uri = (
         f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
         f":{os.getenv('POSTGRES_PASSWORD', 'fip_password')}@{server}"
@@ -456,6 +469,8 @@ async def test_supplier_payment_worklist_keyset_and_filters_on_postgresql():
     server = os.getenv("POSTGRES_SERVER")
     if not server:
         pytest.skip("PostgreSQL integration environment is not configured")
+
+    _require_cleanup_identity()
 
     database_uri = (
         f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
@@ -837,6 +852,8 @@ async def test_concurrent_same_key_supplier_payment_reversal_returns_one_persist
     server = os.getenv("POSTGRES_SERVER")
     if not server:
         pytest.skip("PostgreSQL integration environment is not configured")
+
+    _require_cleanup_identity()
 
     database_uri = (
         f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
@@ -2253,6 +2270,8 @@ async def test_concurrent_supplier_proposals_cannot_reserve_the_same_bank_debit(
     if not server:
         pytest.skip("PostgreSQL integration environment is not configured")
 
+    _require_cleanup_identity()
+
     suffix = uuid4().hex
     admin = await _connection(admin=True)
     fixture = None
@@ -2416,6 +2435,8 @@ async def test_concurrent_supplier_payment_cannot_be_proposed_against_a_second_d
     server = os.getenv("POSTGRES_SERVER")
     if not server:
         pytest.skip("PostgreSQL integration environment is not configured")
+
+    _require_cleanup_identity()
 
     suffix = uuid4().hex
     admin = await _connection(admin=True)
