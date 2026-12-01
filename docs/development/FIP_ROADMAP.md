@@ -60,6 +60,7 @@ Priority is executable business capability, not empty module scaffolding.
 
 - [x] Customer master data foundation
 - [x] Customer invoice draft / issue boundary
+- [x] Customer invoice -> immutable source-linked journal draft and POSTED-ledger provenance (branch-level; disposable PostgreSQL API fixtures only; no real-company accounting verification)
 - [x] Customer receipt capture, allocation and append-only allocation reversal
 - [x] Supplier master data foundation
 - [x] Supplier invoice intake, approval segregation and UTC approval provenance
@@ -74,7 +75,7 @@ Priority is executable business capability, not empty module scaffolding.
 - [x] Supplier invoice manual accounting-coding proposal with explicit tenant accounts and maker-checker (branch-only; no journal is created or posted)
 - [x] Supplier invoice -> balanced DRAFT journal -> POSTED ledger path through the shared posting service, with append-only maker-checker void and controlled replacement; PostgreSQL tests cover posting after rejection and blocking pending/approved voids (branch-level; no real-record validation)
 - [x] Supplier payment -> allocation -> bank-debit reconciliation -> provenance link to an existing POSTED ledger entry (implemented on the stacked integration branch; not yet merged/deployed)
-- [ ] Period-end control checklist (AR/AP/Treasury read-only v3 implemented on the stacked branch; AR invoice-to-ledger provenance, bank-link cut-off, tax and independent sign-off remain open)
+- [ ] Period-end control checklist (AR/AP/Treasury read-only v4 implemented on the stacked branch; customer-invoice provenance is now source-linked; AR draft void/replacement, bank-link cut-off, tax and independent sign-off remain open)
 - [x] Role separation for implemented invoice, payment, receipt and reconciliation transitions
 
 The AP and Treasury migration histories are joined by 20261130_0039. This is a schema-history convergence point; it does not itself create a supplier-payment bank match or a supplier-payment journal entry.
