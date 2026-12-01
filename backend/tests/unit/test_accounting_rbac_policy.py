@@ -71,3 +71,24 @@ def test_supplier_master_permissions_follow_role_boundary() -> None:
         assert not PermissionService.role_allows(role, "supplier:create")
         assert not PermissionService.role_allows(role, "supplier:update")
     assert not PermissionService.role_allows(MembershipRole.USER.value, "supplier:read")
+
+
+def test_period_close_run_permissions_follow_maker_checker_roles() -> None:
+    accountant = MembershipRole.ACCOUNTANT.value
+    manager = MembershipRole.MANAGER.value
+    auditor = MembershipRole.AUDITOR.value
+
+    assert PermissionService.role_allows(accountant, "fiscal_period:create_close_run")
+    assert PermissionService.role_allows(accountant, "fiscal_period:read_close_run")
+    assert not PermissionService.role_allows(accountant, "fiscal_period:decide_close_run")
+
+    assert not PermissionService.role_allows(manager, "fiscal_period:create_close_run")
+    assert PermissionService.role_allows(manager, "fiscal_period:read_close_run")
+    assert PermissionService.role_allows(manager, "fiscal_period:decide_close_run")
+
+    assert not PermissionService.role_allows(auditor, "fiscal_period:create_close_run")
+    assert PermissionService.role_allows(auditor, "fiscal_period:read_close_run")
+    assert not PermissionService.role_allows(auditor, "fiscal_period:decide_close_run")
+    assert not PermissionService.role_allows(
+        MembershipRole.USER.value, "fiscal_period:read_close_run"
+    )
