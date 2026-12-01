@@ -288,7 +288,7 @@ async def test_runtime_role_cannot_call_migration_owned_trigger_entry_points() -
                       JOIN pg_roles AS owner_role
                         ON owner_role.oid = routine.proowner
                      WHERE namespace.nspname = 'public'
-                       AND routine.prorettype = 'trigger'::regtype
+                       AND routine.prorettype IN ('trigger'::regtype, 'event_trigger'::regtype)
                        AND owner_role.rolname = :migration_role
                        AND has_function_privilege(
                            current_user, routine.oid, 'EXECUTE'
