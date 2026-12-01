@@ -94,10 +94,11 @@ PostgreSQL integration tests exercise the API, database guards, idempotency, aud
 
 The deferred PostgreSQL reversal-pair check is stronger than a balance check. It requires the reversal to contain exactly one counterpart for every source line, preserving the line number and account while swapping debit and credit. Missing lines, extra lines, changed accounts, changed line numbers and amount differences are rejected with SQLSTATE `23514`.
 
-The same deferred transaction boundary requires all three facts to agree at commit:
+The same deferred transaction boundary requires all four facts to agree at commit:
 
 1. the latest lifecycle decision is `REVERSAL_APPROVED`;
 2. the approver is both the reversal journal creator and poster, the reversal is `POSTED`, and the source is `REVERSED`;
-3. the two journal line sets are exact opposites.
+3. the two journal line sets are exact opposites;
+4. both journals have a complete, one-to-one `LedgerPosting` projection matching every line's source ID, account, amount, period and posting date.
 
-An approval event without a completed reversal, a posted reversal whose source remains POSTED, or a REVERSED source without an exact posted counterpart cannot commit. Existing line immutability protects both line sets after posting. The database check supplements the service-generated reversal; it does not infer whether the underlying business reason is valid.
+An approval event without a completed reversal, a posted reversal whose source remains POSTED, a REVERSED source without an exact posted counterpart, or a pair with missing/altered ledger postings cannot commit. Existing line immutability protects both line sets after posting. The database check supplements the service-generated reversal; it does not infer whether the underlying business reason is valid.
