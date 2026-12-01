@@ -465,6 +465,74 @@ async def test_period_status_cannot_be_closed_from_intermediate_state_without_cl
 
 
 @pytest.mark.asyncio
+async def test_reopen_requires_fresh_audit_evidence_and_database_guard():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        await close_period_with_approved_run(
+            session, tenant, "Initial approved closure for reopen guard"
+        )
+
+        with pytest.raises(DBAPIError) as blocked_without_event:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE fiscal_periods SET status = 'OPEN' "
+                        "WHERE organization_id = :org AND id = :period"
+                    ),
+                    {
+                        "org": tenant["organization_id"],
+                        "period": tenant["period_id"],
+                    },
+                )
+        assert getattr(blocked_without_event.value.orig, "sqlstate", None) == "23514"
+
+        reopened = await FiscalPeriodService(session).reopen_period(
+            tenant["organization_id"],
+            tenant["period_id"],
+            tenant["owner_id"],
+            FiscalPeriodReopen(reason="Approved correction of source evidence"),
+        )
+        assert reopened.status.value == "OPEN"
+        reopen_action = await session.scalar(
+            text(
+                "SELECT action FROM audit_logs "
+                "WHERE organization_id = :org AND entity_type = 'fiscal_period' "
+                "AND entity_id = :period AND action = 'FISCAL_PERIOD_REOPENED' "
+                "ORDER BY sequence_no DESC LIMIT 1"
+            ),
+            {"org": tenant["organization_id"], "period": tenant["period_id"]},
+        )
+        assert reopen_action == "FISCAL_PERIOD_REOPENED"
+
+        await close_period_with_approved_run(
+            session, tenant, "Second approved closure after reopening"
+        )
+        with pytest.raises(DBAPIError) as blocked_by_old_event:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE fiscal_periods SET status = 'OPEN' "
+                        "WHERE organization_id = :org AND id = :period"
+                    ),
+                    {
+                        "org": tenant["organization_id"],
+                        "period": tenant["period_id"],
+                    },
+                )
+        assert getattr(blocked_by_old_event.value.orig, "sqlstate", None) == "23514"
+        status = await session.scalar(
+            text(
+                "SELECT status::text FROM fiscal_periods "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": tenant["organization_id"], "period": tenant["period_id"]},
+        )
+        assert status == "CLOSED"
+
+
+@pytest.mark.asyncio
 async def test_close_refuses_an_approved_snapshot_that_changes_before_final_close():
     async with postgres_session() as session:
         if session is None:
