@@ -193,7 +193,7 @@ async def test_accounting_entry_uses_explicit_accounts_and_persists_source_link(
     invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED, issued_by="issuer-1")
     service = make_service(invoice=invoice)
     captured = {}
-    entry = SimpleNamespace(id="draft-journal", created_by="accountant-2")
+    entry = SimpleNamespace(id="draft-journal", created_by="accountant-2", fiscal_period_id="period-1")
 
     class FakeJournalEntryService:
         def __init__(self, session):

@@ -110,4 +110,4 @@ class CustomerInvoiceJournalEntry(Base):
     )
 
     invoice = relationship("CustomerInvoice")
-    journal_entry = relationship("JournalEntry")
+    journal_entry = relationship("JournalEntry", overlaps="invoice")
