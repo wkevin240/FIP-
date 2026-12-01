@@ -330,6 +330,29 @@ async def test_period_status_cannot_be_closed_by_direct_sql_without_close_event(
                     },
                 )
         assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+
+        with pytest.raises(DBAPIError) as closed_insert:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO fiscal_periods (
+                            id, organization_id, fiscal_year_id, name,
+                            start_date, end_date, status
+                        ) VALUES (
+                            :id, :org, :year, 'Direct closed insert',
+                            DATE '2026-01-01', DATE '2026-01-31', 'CLOSED'
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"direct-closed-period-{uuid4().hex}",
+                        "org": tenant["organization_id"],
+                        "year": f"close-run-year-{tenant['organization_id'].split('close-run-org-')[-1]}",
+                    },
+                )
+        assert getattr(closed_insert.value.orig, "sqlstate", None) == "23514"
+
         status = await session.scalar(
             text(
                 "SELECT status::text FROM fiscal_periods "
@@ -391,7 +414,8 @@ async def test_close_refuses_an_approved_snapshot_that_changes_before_final_clos
         current = await close_service.get(
             tenant["organization_id"], tenant["period_id"], run.id
         )
-        assert current.status == "APPROVED"
+        assert current.status == "STALE"
+        assert current.events[-1].event_type == "STALE"
         assert current.is_current is False
         period_status = await session.scalar(
             text(
