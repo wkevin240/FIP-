@@ -191,9 +191,10 @@ Exit codes:
 
 A `PASS_WITH_WARNINGS` result is not an automatic approval. In particular,
 review every future-function EXECUTE grant and every executable
-SECURITY DEFINER routine. A function-level search path must put `pg_catalog`
-first and `pg_temp` last; `public`, `$user`, and other `pg_*` schemas are
-rejected. Custom schemas in the path still require review of all CREATE grants
+SECURITY DEFINER routine. If `pg_catalog` is explicitly listed, it must
+appear first; PostgreSQL searches it before the configured path when omitted.
+The path must put `pg_temp` explicitly last; `public`, `$user`, and other
+`pg_*` schemas are rejected. Custom schemas in the path still require review of all CREATE grants
 and the function body. For a migration owner such as `fip_migrator`, a DBA may
 choose to revoke the built-in default grant for future functions:
 
