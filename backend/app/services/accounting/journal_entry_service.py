@@ -459,11 +459,12 @@ class JournalEntryService:
                 detail="Reversal decision maker must differ from the journal creator and requester",
             )
 
-        if data.approve:
+        if data.approve and self.session.get_bind().dialect.name == "postgresql":
             # Reversal approval and posting are one transaction. A caller may
             # already have set all constraints IMMEDIATE on this session; defer
             # only the two pair-level constraints until the final source/reversal
-            # state and both ledger projections have been written.
+            # state and both ledger projections have been written. SQLite unit
+            # tests do not install these PostgreSQL constraint triggers.
             await self.session.execute(
                 text(
                     "SET CONSTRAINTS trg_journal_reversal_status_integrity, "
