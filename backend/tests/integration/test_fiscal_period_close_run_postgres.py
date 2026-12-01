@@ -1551,3 +1551,125 @@ async def test_treasury_bank_statement_imports_are_serialized_with_period_close_
             },
         )
 
+
+@pytest.mark.asyncio
+async def test_database_rejects_close_event_after_source_revision_and_ledger_gate_change():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        organization_id = tenant["organization_id"]
+        period_id = tenant["period_id"]
+        creator_id = tenant["creator_id"]
+        reviewer_id = tenant["reviewer_id"]
+        owner_id = tenant["owner_id"]
+
+        close_service = FiscalPeriodCloseRunService(session)
+        run = await close_service.create(
+            organization_id,
+            period_id,
+            creator_id,
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+        assert run.source_revision == 0
+
+        approval_request_id = uuid4()
+        approved = await close_service.decide(
+            organization_id,
+            period_id,
+            run.id,
+            reviewer_id,
+            FiscalPeriodCloseRunDecision(
+                request_id=approval_request_id,
+                approve=True,
+                reason="Approve the captured close snapshot before the source mutation",
+            ),
+        )
+        assert approved.status == "APPROVED"
+        assert approved.source_revision == run.source_revision
+
+        journal_id = f"close-run-post-approval-draft-{uuid4().hex}"
+        idempotency_key = f"close-run-post-approval-draft-{uuid4().hex}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO journal_entries (
+                    id, organization_id, fiscal_period_id, entry_date,
+                    reference, description, status, idempotency_key,
+                    idempotency_hash, created_by, created_at, updated_at
+                ) VALUES (
+                    :id, :organization_id, :period_id, DATE '2026-12-15',
+                    NULL, 'Draft inserted after close approval', 'DRAFT',
+                    :idempotency_key, :idempotency_hash, :created_by, NOW(), NOW()
+                )
+                """
+            ),
+            {
+                "id": journal_id,
+                "organization_id": organization_id,
+                "period_id": period_id,
+                "idempotency_key": idempotency_key,
+                "idempotency_hash": "a" * 64,
+                "created_by": creator_id,
+            },
+        )
+
+        current_revision = await session.scalar(
+            text(
+                "SELECT source_revision FROM fiscal_periods "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": organization_id, "period": period_id},
+        )
+        assert current_revision > run.source_revision
+        ledger_gate_passed = await session.scalar(
+            text("SELECT fip_period_ledger_gate_passed(:org, :period)"),
+            {"org": organization_id, "period": period_id},
+        )
+        assert ledger_gate_passed is False
+
+        with pytest.raises(DBAPIError) as direct_close_blocked:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO fiscal_period_close_run_events (
+                            id, created_at, updated_at, organization_id, close_run_id,
+                            sequence_number, request_id, event_type, reason,
+                            actor_id, acknowledge_review_items
+                        ) VALUES (
+                            :id, NOW(), NOW(), :org, :run_id, 3, :request_id,
+                            'CLOSED', 'Direct SQL close attempt after source mutation',
+                            :actor_id, FALSE
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"close-run-direct-closed-event-{uuid4().hex}",
+                        "org": organization_id,
+                        "run_id": run.id,
+                        "request_id": str(approval_request_id),
+                        "actor_id": owner_id,
+                    },
+                )
+        assert getattr(direct_close_blocked.value.orig, "sqlstate", None) == "23514"
+
+        with pytest.raises(HTTPException) as service_close_blocked:
+            await FiscalPeriodService(session).close_period(
+                organization_id,
+                period_id,
+                owner_id,
+            )
+        assert service_close_blocked.value.status_code == 409
+
+        current = await close_service.get(organization_id, period_id, run.id)
+        assert current.status == "STALE"
+        assert current.is_current is False
+        period_status = await session.scalar(
+            text(
+                "SELECT status::text FROM fiscal_periods "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": organization_id, "period": period_id},
+        )
+        assert period_status == "OPEN"
