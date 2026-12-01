@@ -35,6 +35,7 @@ from app.schemas.accounting.fiscal_period_close_run import (
 from app.services.accounting.fiscal_period_close_run_service import (
     FiscalPeriodCloseRunService,
 )
+from app.services.accounting.fiscal_period_service import FiscalPeriodService
 
 
 @asynccontextmanager
@@ -80,6 +81,7 @@ async def create_tenant(session: AsyncSession) -> dict[str, str]:
     organization_id = f"close-run-org-{suffix}"
     creator_id = f"close-run-accountant-{suffix}"
     reviewer_id = f"close-run-manager-{suffix}"
+    owner_id = f"close-run-owner-{suffix}"
     fiscal_year_id = f"close-run-year-{suffix}"
     period_id = f"close-run-period-{suffix}"
 
@@ -92,7 +94,11 @@ async def create_tenant(session: AsyncSession) -> dict[str, str]:
         ),
         {"id": organization_id, "name": organization_id},
     )
-    for user_id, role in ((creator_id, "ACCOUNTANT"), (reviewer_id, "MANAGER")):
+    for user_id, role in (
+        (creator_id, "ACCOUNTANT"),
+        (reviewer_id, "MANAGER"),
+        (owner_id, "OWNER"),
+    ):
         await session.execute(
             text(
                 """
@@ -160,6 +166,7 @@ async def create_tenant(session: AsyncSession) -> dict[str, str]:
         "organization_id": organization_id,
         "creator_id": creator_id,
         "reviewer_id": reviewer_id,
+        "owner_id": owner_id,
         "period_id": period_id,
     }
 
@@ -221,6 +228,21 @@ async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
         )
         assert retried_decision.status == "APPROVED"
         assert len(retried_decision.events) == 2
+
+        closed = await FiscalPeriodService(session).close_period(
+            tenant["organization_id"], tenant["period_id"], tenant["owner_id"]
+        )
+        assert closed.status.value == "CLOSED"
+        closed_run = await service.get(
+            tenant["organization_id"], tenant["period_id"], run.id
+        )
+        assert closed_run.status == "CLOSED"
+        assert closed_run.is_current is True
+        assert closed_run.current_snapshot_sha256 == run.snapshot_sha256
+        assert [event.event_type for event in closed_run.events] == [
+            "CREATED", "APPROVED", "CLOSED"
+        ]
+        assert closed_run.events[-1].actor_id == tenant["owner_id"]
         assert await AuditLogRepository(session).verify_organization_chain(
             tenant["organization_id"]
         )
@@ -250,6 +272,99 @@ async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
             {"id": run.id},
         )
         await assert_immutable("TRUNCATE fiscal_period_close_runs CASCADE")
+
+
+@pytest.mark.asyncio
+async def test_period_status_cannot_be_closed_by_direct_sql_without_close_event():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+
+        with pytest.raises(DBAPIError) as blocked:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE fiscal_periods SET status = 'CLOSED' "
+                        "WHERE organization_id = :org AND id = :period"
+                    ),
+                    {
+                        "org": tenant["organization_id"],
+                        "period": tenant["period_id"],
+                    },
+                )
+        assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+        status = await session.scalar(
+            text(
+                "SELECT status::text FROM fiscal_periods "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": tenant["organization_id"], "period": tenant["period_id"]},
+        )
+        assert status == "OPEN"
+
+
+@pytest.mark.asyncio
+async def test_close_refuses_an_approved_snapshot_that_changes_before_final_close():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        close_service = FiscalPeriodCloseRunService(session)
+        run = await close_service.create(
+            tenant["organization_id"],
+            tenant["period_id"],
+            tenant["creator_id"],
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+        approved = await close_service.decide(
+            tenant["organization_id"],
+            tenant["period_id"],
+            run.id,
+            tenant["reviewer_id"],
+            FiscalPeriodCloseRunDecision(
+                request_id=uuid4(),
+                approve=True,
+                reason="Independent approval before the final close attempt",
+            ),
+        )
+        assert approved.status == "APPROVED"
+
+        session.add(
+            JournalEntry(
+                id=f"close-after-approval-draft-{uuid4().hex}",
+                organization_id=tenant["organization_id"],
+                fiscal_period_id=tenant["period_id"],
+                entry_date=date(2026, 12, 20),
+                description="Disposable source mutation after approval",
+                idempotency_key=f"close-after-approval-key-{uuid4().hex}",
+                idempotency_hash="d" * 64,
+                status=JournalEntryStatus.DRAFT,
+                created_by=tenant["creator_id"],
+            )
+        )
+        await session.flush()
+
+        with pytest.raises(HTTPException) as stale:
+            await FiscalPeriodService(session).close_period(
+                tenant["organization_id"], tenant["period_id"], tenant["owner_id"]
+            )
+        assert stale.value.status_code == 409
+        assert "snapshot is stale" in stale.value.detail.lower()
+
+        current = await close_service.get(
+            tenant["organization_id"], tenant["period_id"], run.id
+        )
+        assert current.status == "APPROVED"
+        assert current.is_current is False
+        period_status = await session.scalar(
+            text(
+                "SELECT status::text FROM fiscal_periods "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": tenant["organization_id"], "period": tenant["period_id"]},
+        )
+        assert period_status == "OPEN"
 
 
 @pytest.mark.asyncio
