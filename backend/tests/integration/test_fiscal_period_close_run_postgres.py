@@ -265,6 +265,10 @@ async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
             tenant["organization_id"], tenant["period_id"], tenant["owner_id"]
         )
         assert closed.status.value == "CLOSED"
+        retried_close = await FiscalPeriodService(session).close_period(
+            tenant["organization_id"], tenant["period_id"], tenant["owner_id"]
+        )
+        assert retried_close.status.value == "CLOSED"
         closed_run = await service.get(
             tenant["organization_id"], tenant["period_id"], run.id
         )
