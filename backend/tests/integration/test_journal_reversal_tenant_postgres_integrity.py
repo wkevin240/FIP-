@@ -116,10 +116,10 @@ async def test_journal_reversal_cannot_cross_organization_boundary() -> None:
                 await connection.execute(
                     """
                     INSERT INTO organization_memberships
-                        (user_id, organization_id, role, is_active, created_at, updated_at)
+                        (id, user_id, organization_id, role, is_active, created_at, updated_at)
                     VALUES
-                        ('reversal-requester-a', 'reversal-org-a', 'ACCOUNTANT', TRUE, NOW(), NOW()),
-                        ('reversal-manager-a', 'reversal-org-a', 'MANAGER', TRUE, NOW(), NOW())
+                        ('reversal-membership-requester-a', 'reversal-requester-a', 'reversal-org-a', 'ACCOUNTANT', TRUE, NOW(), NOW()),
+                        ('reversal-membership-manager-a', 'reversal-manager-a', 'reversal-org-a', 'MANAGER', TRUE, NOW(), NOW())
                     """
                 )
                 request_id = "00000000-0000-4000-8000-000000000048"
