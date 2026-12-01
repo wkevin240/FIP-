@@ -160,6 +160,7 @@ read-only inventory with the same runtime credentials that the API will use:
 ```bash
 python -m app.db.runtime_role_preflight --format text
 python -m app.db.runtime_role_preflight --format json
+python -m app.db.runtime_role_preflight --format json --strict
 ```
 
 The command starts a read-only transaction, applies a 15-second statement
@@ -185,9 +186,18 @@ Exit codes:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | No critical findings; warnings may still require DBA review |
-| `1` | One or more critical privilege or ownership findings |
+| `0` | No critical findings; in strict mode, no warnings either |
+| `1` | One or more critical findings, or (with `--strict`) one or more warnings |
 | `2` | The inventory could not be collected (connection/configuration/query error) |
+
+The default mode preserves the discovery workflow: warnings are printed but do
+not fail the command. Use `--strict` in a release/deployment gate. Strict mode
+does not whitelist warning codes or suppress findings; every warning blocks
+until its underlying database condition is resolved and the preflight is rerun.
+The current CI database has a documented future-function EXECUTE warning for
+`fip_migrator`; therefore a strict run is expected to return 1 until a DBA
+reviews and remediates that default ACL. Do not convert that warning into an
+automatic approval merely to make the gate green.
 
 A `PASS_WITH_WARNINGS` result is not an automatic approval. In particular,
 review every future-function EXECUTE grant and every executable

@@ -963,6 +963,11 @@ def main(argv: list[str] | None = None) -> int:
         default="text",
         help="Output format (default: text).",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Return exit code 1 when any warning remains, as well as for critical findings.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -989,7 +994,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(_render_text(report))
-    return 1 if report["status"] == "FAIL" else 0
+    has_critical = report["summary"]["critical"] > 0
+    has_warnings = report["summary"]["warnings"] > 0
+    return 1 if has_critical or (args.strict and has_warnings) else 0
 
 
 if __name__ == "__main__":
