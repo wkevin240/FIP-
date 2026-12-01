@@ -221,3 +221,20 @@ compromised migration credential can still alter database objects and data.
 The runtime guard does not protect against a malicious database superuser. It
 is not a substitute for secret isolation, network controls, backups, monitoring,
 independent deployment approvals or privileged-access management.
+
+
+## PostgreSQL references
+
+The default-function ACL calculation follows PostgreSQL 15's documented
+semantics: a global default ACL replaces the built-in default, while a
+per-schema default ACL adds to the global or built-in default. The built-in
+default grants EXECUTE on newly created functions and procedures to PUBLIC.
+
+- [ALTER DEFAULT PRIVILEGES](https://www.postgresql.org/docs/15/sql-alterdefaultprivileges.html)
+- [pg_default_acl catalog](https://www.postgresql.org/docs/15/catalog-pg-default-acl.html)
+- [Writing SECURITY DEFINER functions safely](https://www.postgresql.org/docs/15/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY)
+
+The search-path policy follows the PostgreSQL 15 guidance to exclude schemas
+writable by untrusted users and explicitly place `pg_temp` last. PostgreSQL
+implicitly searches `pg_catalog` before the configured path when it is not
+listed; if it is listed explicitly, this preflight requires it to be first.
