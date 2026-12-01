@@ -76,6 +76,7 @@ def _inventory() -> dict:
                 "can_update": False,
                 "can_update_any_column": False,
                 "can_delete": False,
+            "can_truncate": False,
                 "can_truncate": False,
                 "can_create_trigger": False,
             },
