@@ -124,6 +124,7 @@ async def test_close_readiness_reports_unreconciled_balanced_ledger(db_session):
     readiness = await FiscalPeriodService(db_session).close_readiness("org-readiness", "p-readiness")
 
     assert readiness["draft_journal_entries"] == 0
+    assert readiness["pending_journal_reversal_requests"] == 0
     assert readiness["ledger_reconciled"] is False
     assert readiness["ledger_balanced"] is True
     assert readiness["ready_to_close"] is False
@@ -208,6 +209,7 @@ async def test_close_period_transitions_only_after_controls_pass(db_session):
     readiness = await FiscalPeriodService(db_session).close_readiness(organization_id, "p-3")
     assert readiness["ledger_reconciled"] is True
     assert readiness["ledger_balanced"] is True
+    assert readiness["pending_journal_reversal_requests"] == 0
     assert readiness["ready_to_close"] is True
 
     closed = await FiscalPeriodService(db_session).close_period(organization_id, "p-3", "closer-1")
