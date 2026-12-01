@@ -63,7 +63,7 @@ async def database_session(*, migration: bool = False):
 
 
 @pytest.mark.asyncio
-async def test_runtime_role_is_not_owner_and_cannot_rewrite_close_run_evidence():
+async def test_runtime_role_is_not_owner_of_application_objects_and_cannot_rewrite_close_run_evidence():
     async with database_session() as session:
         if session is None:
             pytest.skip("PostgreSQL integration environment is not configured")
@@ -79,8 +79,11 @@ async def test_runtime_role_is_not_owner_and_cannot_rewrite_close_run_evidence()
                            has_table_privilege(current_user, relation.oid, 'SELECT') AS can_select,
                            has_table_privilege(current_user, relation.oid, 'INSERT') AS can_insert,
                            has_table_privilege(current_user, relation.oid, 'UPDATE') AS can_update,
+                           has_any_column_privilege(current_user, relation.oid, 'UPDATE')
+                               AS can_update_any_column,
                            has_table_privilege(current_user, relation.oid, 'DELETE') AS can_delete,
-                           has_table_privilege(current_user, relation.oid, 'TRUNCATE') AS can_truncate
+                           has_table_privilege(current_user, relation.oid, 'TRUNCATE') AS can_truncate,
+                           has_table_privilege(current_user, relation.oid, 'TRIGGER') AS can_create_trigger
                       FROM pg_class AS relation
                       JOIN pg_namespace AS namespace
                         ON namespace.oid = relation.relnamespace
@@ -102,13 +105,17 @@ async def test_runtime_role_is_not_owner_and_cannot_rewrite_close_run_evidence()
             assert row["can_select"] is True
             assert row["can_insert"] is True
             assert row["can_update"] is False
+            assert row["can_update_any_column"] is False
             assert row["can_delete"] is False
             assert row["can_truncate"] is False
+            assert row["can_create_trigger"] is False
 
         for statement in (
             "UPDATE fiscal_period_close_runs SET snapshot_json = '{}' WHERE FALSE",
             "DELETE FROM fiscal_period_close_runs WHERE FALSE",
             "TRUNCATE fiscal_period_close_run_events",
+            "CREATE TABLE public.fip_runtime_role_probe (id integer)",
+            "ALTER TABLE journal_entries ADD COLUMN fip_runtime_role_probe integer",
         ):
             with pytest.raises(DBAPIError) as denied:
                 async with session.begin_nested():

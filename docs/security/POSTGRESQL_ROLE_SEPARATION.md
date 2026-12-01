@@ -3,49 +3,60 @@
 ## Purpose
 
 FIP must not run its HTTP API with the same PostgreSQL identity that owns
-application tables or executes Alembic migrations. An application credential
-that owns the immutable close-run tables can retain owner-level powers even
-when a migration issues REVOKE UPDATE, DELETE, TRUNCATE; table ownership is
-not equivalent to an ordinary table grant.
+application objects or executes Alembic migrations. An application credential
+that owns an object can retain owner-level powers even when a migration issues
+REVOKE statements; ownership is not equivalent to an ordinary object grant.
 
 Use two distinct login roles:
 
 - **fip_user**: API/runtime identity. It performs the DML required by application
-  services and can SELECT/INSERT close-run evidence, but it must not own the
-  close-run tables or mutate their immutable records.
+  services and can SELECT/INSERT close-run evidence, but it must not own
+  application objects or be able to assume an owner role.
 - **fip_migrator**: deployment-only identity used by Alembic. It owns schema
-  objects, can create/alter tables and install triggers, and is not configured
-  as the API connection.
+  objects, can create/alter database objects and install triggers, and is not
+  configured as the API connection.
 
 The runtime role must not be a member of the migration role or any role that
-owns the close-run tables.
+owns application objects.
 
 ## Required runtime boundary
 
-For both fiscal_period_close_runs and fiscal_period_close_run_events, the API
-role requires:
+The production guard inspects the current database and the `public` schema.
+
+The API role must:
+
+- connect directly as `POSTGRES_USER` (no `SET ROLE` indirection);
+- be a LOGIN role, but neither SUPERUSER nor BYPASSRLS;
+- have neither CREATEROLE, CREATEDB nor REPLICATION;
+- not be a member (directly or indirectly) of a role with any of those elevated
+  attributes;
+- not own the current database or schema `public`, and not be able to CREATE
+  databases, schemas or objects in `public`;
+- not own, or be able to assume the owner of, any public table, partitioned
+  table, view, materialized view, foreign table, index, sequence, routine or
+  type.
+
+For both `fiscal_period_close_runs` and
+`fiscal_period_close_run_events`, the API role additionally requires:
 
 | Privilege | Required |
 | --- | --- |
 | SELECT | Yes |
 | INSERT | Yes |
-| UPDATE | No |
+| UPDATE at table or column level | No |
 | DELETE | No |
 | TRUNCATE | No |
+| TRIGGER | No |
 | Ownership / membership in owner role | No |
 
-The API role must also:
-
-- be neither SUPERUSER nor BYPASSRLS;
-- have neither CREATEROLE nor CREATEDB;
-- connect directly as POSTGRES_USER (no SET ROLE indirection);
-- have USAGE but not CREATE on schema public.
+For public sequences, the runtime role may use and read sequence values, but
+must not have UPDATE (which would allow `setval`).
 
 The production application checks these conditions during startup and at
-/ready. A violation prevents production startup or returns HTTP 503 from
-readiness. This check is intentionally limited to the close-run evidence
-boundary; it does not claim that every application table has a complete
-least-privilege ACL review.
+`/ready`. A violation prevents production startup or returns HTTP 503 from
+readiness. The guard is intentionally an operational safety check; it does not
+replace a DBA review of all effective grants, extensions, or objects outside
+the `public` schema.
 
 ## Provisioning example
 
@@ -71,38 +82,41 @@ ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO fip_user;
 ~~~
 
-The deployment must ensure that existing application tables and sequences are
-owned by fip_migrator, not fip_user. For an existing database, have a DBA
-inventory object ownership and ACLs before transferring ownership; do not
-blindly run a broad REASSIGN OWNED in a database that contains unrelated
-objects.
+The deployment must ensure that existing application objects are owned by
+`fip_migrator`, not `fip_user`. For an existing database, have a DBA inventory
+object ownership and ACLs before transferring ownership; do not blindly run a
+broad `REASSIGN OWNED` in a database that contains unrelated objects.
 
 Migration-created close-run tables explicitly grant SELECT/INSERT to
-fip_user and revoke UPDATE/DELETE/TRUNCATE. Those ACLs are effective only
-when fip_user is not the owner and cannot assume the owner role. Database
+`fip_user` and revoke UPDATE/DELETE/TRUNCATE. Those ACLs are effective only
+when `fip_user` is not the owner and cannot assume the owner role. Column-level
+UPDATE and TRIGGER grants are also rejected by the runtime guard. Database
 triggers remain a second line of defense for privileged maintenance sessions.
 
 ## Application configuration
 
-- API connection: POSTGRES_USER=fip_user and POSTGRES_PASSWORD.
-- Alembic connection: POSTGRES_MIGRATION_USER=fip_migrator and
-  POSTGRES_MIGRATION_PASSWORD.
+- API connection: `POSTGRES_USER=fip_user` and `POSTGRES_PASSWORD`.
+- Alembic connection: `POSTGRES_MIGRATION_USER=fip_migrator` and
+  `POSTGRES_MIGRATION_PASSWORD`.
 - Both use the same server, port and database settings.
-- In ENVIRONMENT=production, the settings model requires a distinct
+- In `ENVIRONMENT=production`, the settings model requires a distinct
   migration user and password. Alembic uses the migration URI; the API engine
   continues to use the runtime URI.
 
-Keep the migration credentials out of the API deployment if migrations run in
-a separate release job. In that deployment model, only the migration job
-receives POSTGRES_MIGRATION_USER and POSTGRES_MIGRATION_PASSWORD.
+Keep migration credentials out of the API deployment if migrations run in a
+separate release job. In that deployment model, only the migration job
+receives `POSTGRES_MIGRATION_USER` and `POSTGRES_MIGRATION_PASSWORD`.
 
 ## Verification
 
-The CI PostgreSQL service provisions non-superuser fip_migrator and
-fip_user roles. Alembic runs as fip_migrator; integration tests connect as
-fip_user. The runtime-role contract checks actual PostgreSQL privileges,
-rejects UPDATE/DELETE/TRUNCATE and SET ROLE fip_migrator, and verifies that
-the migration owner itself is rejected by the runtime guard.
+The CI PostgreSQL service provisions non-superuser `fip_migrator` and
+`fip_user` roles. Alembic runs as `fip_migrator`; integration tests connect
+as `fip_user`. The runtime-role contract checks actual PostgreSQL ownership
+and privileges, rejects UPDATE/DELETE/TRUNCATE/DDL against protected evidence,
+rejects schema creation and `SET ROLE fip_migrator`, and verifies that the
+migration owner itself is rejected by the runtime guard. Unit tests cover
+indirect owner membership, elevated-role membership, database ownership,
+column-level UPDATE and sequence UPDATE.
 
 This proves the configured role boundary in the CI PostgreSQL instance. It
 does not prove the production database has been provisioned the same way; the
@@ -112,7 +126,6 @@ deployment must use the documented roles and secrets.
 
 A PostgreSQL superuser, database administrator, host administrator or
 compromised migration credential can still alter database objects and data.
-The runtime guard is not a substitute for secret isolation, network controls,
-backups, monitoring, independent deployment approvals or privileged-access
-management. No database role arrangement can protect data from a malicious
-database superuser.
+The runtime guard does not protect against a malicious database superuser. It
+is not a substitute for secret isolation, network controls, backups, monitoring,
+independent deployment approvals or privileged-access management.
