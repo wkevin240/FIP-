@@ -179,6 +179,11 @@ def upgrade() -> None:
                       FROM journal_entries
                      WHERE id = ANY(v_journal_ids);
                     IF v_organization_min IS NULL THEN
+                        IF TG_OP = 'DELETE' THEN
+                            -- A cascading line delete is already covered by the
+                            -- parent journal-entry DELETE trigger.
+                            RETURN OLD;
+                        END IF;
                         RAISE EXCEPTION 'Journal entry for line source revision was not found'
                             USING ERRCODE = '23503';
                     END IF;
@@ -788,35 +793,7 @@ def upgrade() -> None:
         """
     )
 
-    op.execute(
-        """
-        CREATE OR REPLACE FUNCTION fip_bump_fiscal_period_metadata_revision()
-        RETURNS trigger
-        LANGUAGE plpgsql
-        AS $$
-        BEGIN
-            IF NEW.start_date IS DISTINCT FROM OLD.start_date
-               OR NEW.end_date IS DISTINCT FROM OLD.end_date
-               OR NEW.fiscal_year_id IS DISTINCT FROM OLD.fiscal_year_id THEN
-                IF OLD.status::text <> 'OPEN' THEN
-                    RAISE EXCEPTION 'Fiscal-period boundaries can only change while the period is OPEN'
-                        USING ERRCODE = '23514';
-                END IF;
-                NEW.source_revision := OLD.source_revision + 1;
-            END IF;
-            RETURN NEW;
-        END;
-        $$;
-        """
-    )
 
-    op.execute(
-        """
-        CREATE TRIGGER trg_00_fiscal_period_metadata_source_revision
-        BEFORE UPDATE OF start_date, end_date, fiscal_year_id ON fiscal_periods
-        FOR EACH ROW EXECUTE FUNCTION fip_bump_fiscal_period_metadata_revision();
-        """
-    )
 
 
 def downgrade() -> None:
