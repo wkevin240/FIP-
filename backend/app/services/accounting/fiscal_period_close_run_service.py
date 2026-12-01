@@ -177,10 +177,7 @@ class FiscalPeriodCloseRunService:
                 FiscalPeriodCloseRun.organization_id == organization_id,
                 FiscalPeriodCloseRun.fiscal_period_id == period_id,
             )
-            .order_by(
-                FiscalPeriodCloseRun.created_at.desc(),
-                FiscalPeriodCloseRun.id.desc(),
-            )
+            .order_by(FiscalPeriodCloseRun.sequence_number.desc())
             .limit(1)
         )
         current_digest = None
