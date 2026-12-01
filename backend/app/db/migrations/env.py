@@ -26,6 +26,7 @@ from app.models import (
     FiscalYear,
     JournalEntry,
     JournalEntryLine,
+    JournalEntryReversalEvent,
     LedgerPosting,
     Organization,
     OrganizationMembership,

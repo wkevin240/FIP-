@@ -1,7 +1,8 @@
 from datetime import date, datetime
 from decimal import Decimal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.accounting.journal_entry import JournalEntryStatus
 
@@ -40,6 +41,7 @@ class JournalEntryCreate(BaseModel):
 
 class JournalEntryReverse(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=255)
+    request_id: str | None = Field(default=None, min_length=36, max_length=36)
     entry_date: date | None = None
     reference: str | None = None
     description: str | None = None
@@ -52,6 +54,16 @@ class JournalEntryReverse(BaseModel):
             raise ValueError("idempotency_key must not be blank")
         return value
 
+    @field_validator("request_id")
+    @classmethod
+    def validate_request_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return str(UUID(value))
+        except ValueError as exc:
+            raise ValueError("request_id must be a UUID") from exc
+
     @field_validator("reference", "description")
     @classmethod
     def validate_optional_text(cls, value: str | None) -> str | None:
@@ -59,6 +71,68 @@ class JournalEntryReverse(BaseModel):
             return None
         value = value.strip()
         return value or None
+
+
+class JournalEntryReversalRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("A non-blank reversal reason is required")
+        return normalized
+
+
+class JournalEntryReversalDecision(BaseModel):
+    approve: bool
+    reason: str = Field(min_length=1, max_length=1000)
+    reversal: JournalEntryReverse | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("A non-blank decision reason is required")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_reversal_payload(self):
+        if self.approve and self.reversal is None:
+            raise ValueError("An approved reversal decision requires a reversal payload")
+        if not self.approve and self.reversal is not None:
+            raise ValueError("A rejected reversal decision must not include a reversal payload")
+        return self
+
+
+class JournalEntryReversalEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    organization_id: str
+    journal_entry_id: str
+    sequence_number: int
+    request_id: str
+    event_type: str
+    reason: str
+    actor_id: str
+    created_at: datetime | None = None
+
+
+class JournalEntryReversalLifecycleResponse(BaseModel):
+    journal_entry_id: str
+    journal_status: JournalEntryStatus
+    lifecycle_status: str
+    reversal_journal_entry_id: str | None = None
+    events: list[JournalEntryReversalEventResponse]
+
+
 
 
 class JournalEntryLineResponse(JournalEntryLineCreate):
@@ -82,3 +156,9 @@ class JournalEntryResponse(BaseModel):
     reversal_of_id: str | None
     lines: list[JournalEntryLineResponse]
     model_config = ConfigDict(from_attributes=True)
+
+
+
+class JournalEntryReversalDecisionResponse(BaseModel):
+    event: JournalEntryReversalEventResponse
+    reversal: JournalEntryResponse | None = None

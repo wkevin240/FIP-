@@ -12,7 +12,7 @@ class PermissionService:
             "fiscal_year:create", "fiscal_year:read", "fiscal_year:update",
             "fiscal_period:create", "fiscal_period:read", "fiscal_period:update",
             "journal:create", "journal:read", "journal:update",
-            "journal_entry:create", "journal_entry:read", "journal_entry:update", "journal_entry:post",
+            "journal_entry:create", "journal_entry:read", "journal_entry:update", "journal_entry:post", "journal_entry:request_reversal",
             "ledger:read",
             "organization:read_financial_settings",
             "profitability_mapping:create", "profitability_mapping:read",
@@ -36,7 +36,7 @@ class PermissionService:
         }),
         MembershipRole.MANAGER.value: frozenset({
             "account:read", "fiscal_year:read", "fiscal_period:read",
-            "journal:read", "journal_entry:read", "ledger:read",
+            "journal:read", "journal_entry:read", "journal_entry:decide_reversal", "ledger:read",
             "organization:read_financial_settings",
             "profitability_mapping:read", "balance_sheet_mapping:read",
             "customer:read", "customer_invoice:read", "customer_invoice:decide_accounting_entry_void", "customer_receipt:read",

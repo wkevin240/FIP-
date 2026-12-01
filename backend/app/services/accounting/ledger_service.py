@@ -82,10 +82,14 @@ class LedgerService:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> list[object]:
-        """Return the authoritative journal scope for ledger reconciliation."""
+        """Return every journal that has ever contributed immutable ledger postings.
+
+        A REVERSED journal remains part of the ledger: its original postings are
+        retained and offset by a separate posted reversal journal.
+        """
         filters: list[object] = [
             JournalEntry.organization_id == organization_id,
-            JournalEntry.status == JournalEntryStatus.POSTED,
+            JournalEntry.status.in_((JournalEntryStatus.POSTED, JournalEntryStatus.REVERSED)),
         ]
         if fiscal_period_id is not None:
             filters.append(JournalEntry.fiscal_period_id == fiscal_period_id)
@@ -311,7 +315,7 @@ class LedgerService:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> dict[str, object]:
-        """Detect drift between POSTED journal lines and immutable ledger postings."""
+        """Detect drift across POSTED and REVERSED journals and retained ledger postings."""
         period = await self._validate_period(organization_id, fiscal_period_id)
         self._validate_dates(start_date, end_date)
         self._validate_dates_within_period(period, start_date, end_date)

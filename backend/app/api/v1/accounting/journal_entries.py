@@ -3,7 +3,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import CurrentTenant, require_permission
 from app.db.session import get_db
-from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntryResponse, JournalEntryReverse
+from app.schemas.accounting.journal_entry import (
+    JournalEntryCreate,
+    JournalEntryResponse,
+    JournalEntryReverse,
+    JournalEntryReversalDecision,
+    JournalEntryReversalDecisionResponse,
+    JournalEntryReversalLifecycleResponse,
+    JournalEntryReversalRequest,
+    JournalEntryReversalEventResponse,
+)
 from app.services.accounting.journal_entry_service import JournalEntryService
 
 router = APIRouter()
@@ -48,3 +57,48 @@ async def reverse_journal_entry(
     service: JournalEntryService = Depends(get_journal_entry_service),
 ):
     return await service.reverse(tenant.organization_id, entry_id, tenant.user_id, reverse_in)
+
+
+
+@router.post(
+    "/{entry_id}/reversal-requests",
+    response_model=JournalEntryReversalEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def request_journal_entry_reversal(
+    entry_id: str,
+    data: JournalEntryReversalRequest,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:request_reversal")),
+    service: JournalEntryService = Depends(get_journal_entry_service),
+):
+    return await service.request_reversal(
+        tenant.organization_id, entry_id, tenant.user_id, data.reason
+    )
+
+
+@router.post(
+    "/{entry_id}/reversal-requests/{request_id}/decision",
+    response_model=JournalEntryReversalDecisionResponse,
+)
+async def decide_journal_entry_reversal(
+    entry_id: str,
+    request_id: str,
+    data: JournalEntryReversalDecision,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:decide_reversal")),
+    service: JournalEntryService = Depends(get_journal_entry_service),
+):
+    return await service.decide_reversal(
+        tenant.organization_id, entry_id, request_id, tenant.user_id, data
+    )
+
+
+@router.get(
+    "/{entry_id}/reversal-lifecycle",
+    response_model=JournalEntryReversalLifecycleResponse,
+)
+async def read_journal_entry_reversal_lifecycle(
+    entry_id: str,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:read")),
+    service: JournalEntryService = Depends(get_journal_entry_service),
+):
+    return await service.get_reversal_lifecycle(tenant.organization_id, entry_id)

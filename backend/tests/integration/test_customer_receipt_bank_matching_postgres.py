@@ -30,6 +30,7 @@ from app.schemas.accounting.journal_entry import (
     JournalEntryCreate,
     JournalEntryLineCreate,
     JournalEntryReverse,
+    JournalEntryReversalDecision,
 )
 from app.services.accounting.journal_entry_service import JournalEntryService
 from app.services.treasury.customer_receipt_ledger_link_service import (
@@ -1054,6 +1055,38 @@ async def create_confirmed_receipt_match(
     return receipt_id, confirmation, confirmer_id
 
 
+async def approve_journal_reversal(
+    session: AsyncSession,
+    organization_id: str,
+    journal_entry_id: str,
+    requester_id: str,
+    approver_id: str,
+    idempotency_key: str,
+):
+    service = JournalEntryService(session)
+    request = await service.request_reversal(
+        organization_id,
+        journal_entry_id,
+        requester_id,
+        "Integration-only request to correct the linked posted journal",
+    )
+    decision = await service.decide_reversal(
+        organization_id,
+        journal_entry_id,
+        request.request_id,
+        approver_id,
+        JournalEntryReversalDecision(
+            approve=True,
+            reason="Integration-only independent approval of the linked journal correction",
+            reversal=JournalEntryReverse(
+                idempotency_key=idempotency_key,
+                description="Integration-only approved journal reversal",
+            ),
+        ),
+    )
+    return decision["reversal"]
+
+
 @pytest.mark.asyncio
 async def test_postgres_ledger_link_is_idempotent_append_only_and_replaceable_after_journal_reversal():
     async with postgres_session() as session:
@@ -1135,11 +1168,13 @@ async def test_postgres_ledger_link_is_idempotent_append_only_and_replaceable_af
             async with session.begin_nested():
                 await session.execute(text("TRUNCATE bank_reconciliation_ledger_links"))
 
-        await JournalEntryService(session).reverse(
+        await approve_journal_reversal(
+            session,
             context["organization_id"],
             journal_entry_id,
             poster_id,
-            JournalEntryReverse(idempotency_key=f"reverse-ledger-link-{suffix}"),
+            confirmer_id,
+            f"reverse-ledger-link-{suffix}",
         )
         replacement_entry_id, replacement_poster_id = await create_journal_entry_for_bank_receipt(
             session, context, f"{suffix}-replacement"
@@ -1173,7 +1208,7 @@ async def test_postgres_ledger_link_is_idempotent_append_only_and_replaceable_af
             context["organization_id"]
         )
         assert audit_valid is True
-        assert audit_count == 9
+        assert audit_count == 11
 
 
 @pytest.mark.asyncio
@@ -1757,13 +1792,13 @@ async def test_postgres_reconciliation_ledger_link_blocks_reversal_until_journal
             f"{suffix}-journal-reverser",
             role="ACCOUNTANT",
         )
-        await JournalEntryService(session).reverse(
+        await approve_journal_reversal(
+            session,
             context["organization_id"],
             journal_entry_id,
             reversal_actor_id,
-            JournalEntryReverse(
-                idempotency_key=f"reverse-linked-journal-{suffix}"
-            ),
+            reconciliation_reverser_id,
+            f"reverse-linked-journal-{suffix}",
         )
 
         reversed_event = await reconciliation_service.reverse(
@@ -2046,7 +2081,7 @@ async def test_postgres_ledger_link_status_api_tracks_reconciliation_lifecycle()
             assert unmatched.json()["latest_event"] is None
             assert unmatched.json()["latest_ledger_link"] is None
 
-            _, confirmation, _ = await create_confirmed_receipt_match(
+            _, confirmation, confirmer_id = await create_confirmed_receipt_match(
                 session, context, suffix
             )
             journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
@@ -2091,13 +2126,13 @@ async def test_postgres_ledger_link_status_api_tracks_reconciliation_lifecycle()
                 f"{suffix}-status-journal-reverser",
                 role="ACCOUNTANT",
             )
-            await JournalEntryService(session).reverse(
+            await approve_journal_reversal(
+                session,
                 context["organization_id"],
                 journal_entry_id,
                 reversal_actor_id,
-                JournalEntryReverse(
-                    idempotency_key=f"status-reverse-journal-{suffix}"
-                ),
+                confirmer_id,
+                f"status-reverse-journal-{suffix}",
             )
 
             reversed_journal_status = await client.get(

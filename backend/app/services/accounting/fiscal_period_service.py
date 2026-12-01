@@ -14,6 +14,7 @@ from app.models.accounting.account import Account
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine, JournalEntryStatus
+from app.models.accounting.journal_entry_reversal_event import JournalEntryReversalEvent
 from app.models.accounting.ledger_posting import LedgerPosting
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_invoice_journal_entry import CustomerInvoiceJournalEntry
@@ -107,6 +108,28 @@ class FiscalPeriodService:
             or 0
         )
 
+        latest_reversal_event_type = (
+            select(JournalEntryReversalEvent.event_type)
+            .where(
+                JournalEntryReversalEvent.organization_id == organization_id,
+                JournalEntryReversalEvent.journal_entry_id == JournalEntry.id,
+            )
+            .order_by(JournalEntryReversalEvent.sequence_number.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        pending_journal_reversal_requests = int(
+            await self.session.scalar(
+                select(func.count(JournalEntry.id)).where(
+                    JournalEntry.organization_id == organization_id,
+                    JournalEntry.fiscal_period_id == period_id,
+                    JournalEntry.status == JournalEntryStatus.POSTED,
+                    latest_reversal_event_type == "REVERSAL_REQUESTED",
+                )
+            )
+            or 0
+        )
+
         reconciliation = await self.ledger_service.reconcile_postings(
             organization_id,
             fiscal_period_id=period_id,
@@ -123,13 +146,19 @@ class FiscalPeriodService:
 
         ledger_reconciled = bool(reconciliation["is_reconciled"])
         ledger_balanced = bool(balance_control["is_balanced"])
-        ready_to_close = draft_count == 0 and ledger_reconciled and ledger_balanced
+        ready_to_close = (
+            draft_count == 0
+            and pending_journal_reversal_requests == 0
+            and ledger_reconciled
+            and ledger_balanced
+        )
 
         return {
             "period_id": period.id,
             "organization_id": organization_id,
             "status": period.status,
             "draft_journal_entries": draft_count,
+            "pending_journal_reversal_requests": pending_journal_reversal_requests,
             "ledger_reconciled": ledger_reconciled,
             "ledger_balanced": ledger_balanced,
             "ready_to_close": ready_to_close,
@@ -181,6 +210,29 @@ class FiscalPeriodService:
             .scalar_subquery()
         )
 
+        latest_reversal_event_type = (
+            select(JournalEntryReversalEvent.event_type)
+            .where(
+                JournalEntryReversalEvent.organization_id == organization_id,
+                JournalEntryReversalEvent.journal_entry_id == JournalEntry.id,
+            )
+            .order_by(JournalEntryReversalEvent.sequence_number.desc())
+            .limit(1)
+            .correlate(JournalEntry)
+            .scalar_subquery()
+        )
+        pending_journal_reversal_requests = (
+            select(func.count(JournalEntry.id))
+            .where(
+                JournalEntry.organization_id == organization_id,
+                JournalEntry.fiscal_period_id == FiscalPeriod.id,
+                JournalEntry.status == JournalEntryStatus.POSTED,
+                latest_reversal_event_type == "REVERSAL_REQUESTED",
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+
         expected_lines = (
             select(
                 JournalEntryLine.id.label("line_id"),
@@ -192,7 +244,7 @@ class FiscalPeriodService:
             .join(JournalEntry, JournalEntry.id == JournalEntryLine.journal_entry_id)
             .where(
                 JournalEntry.organization_id == organization_id,
-                JournalEntry.status == JournalEntryStatus.POSTED,
+                JournalEntry.status.in_((JournalEntryStatus.POSTED, JournalEntryStatus.REVERSED)),
                 JournalEntry.fiscal_period_id == FiscalPeriod.id,
                 JournalEntry.entry_date >= FiscalPeriod.start_date,
                 JournalEntry.entry_date <= FiscalPeriod.end_date,
@@ -608,6 +660,7 @@ class FiscalPeriodService:
                 FiscalPeriod.start_date.label("start_date"),
                 FiscalPeriod.end_date.label("end_date"),
                 draft_count.label("draft_journal_entries"),
+                pending_journal_reversal_requests.label("pending_journal_reversal_requests"),
                 expected_count.label("expected_journal_lines"),
                 actual_count.label("actual_ledger_postings"),
                 missing_postings.label("missing_postings"),
@@ -684,8 +737,12 @@ class FiscalPeriodService:
             "is_balanced": ledger_balanced,
         }
         draft_journal_entries = int(row["draft_journal_entries"] or 0)
+        pending_reversal_count = int(row["pending_journal_reversal_requests"] or 0)
         ledger_gate_passed = (
-            draft_journal_entries == 0 and ledger_reconciled and ledger_balanced
+            draft_journal_entries == 0
+            and pending_reversal_count == 0
+            and ledger_reconciled
+            and ledger_balanced
         )
 
         checks = [
@@ -700,13 +757,23 @@ class FiscalPeriodService:
                 "details": {},
             },
             {
+                "code": "PENDING_JOURNAL_REVERSAL_REQUESTS",
+                "scope": "GENERAL_LEDGER",
+                "severity": "BLOCKER",
+                "count": pending_reversal_count,
+                "passed": pending_reversal_count == 0,
+                "blocks_close": True,
+                "message": "All posted-journal reversal requests must be approved or rejected before the period can close.",
+                "details": {},
+            },
+            {
                 "code": "LEDGER_POSTING_RECONCILIATION",
                 "scope": "GENERAL_LEDGER",
                 "severity": "BLOCKER",
                 "count": reconciliation_exception_count,
                 "passed": ledger_reconciled,
                 "blocks_close": True,
-                "message": "Every posted journal line must have exactly one matching ledger posting.",
+                "message": "Every line from a POSTED or REVERSED journal must have exactly one matching retained ledger posting.",
                 "details": reconciliation,
             },
             {
@@ -856,6 +923,8 @@ class FiscalPeriodService:
 
         readiness = await self.close_readiness(organization_id, period_id)
         if not readiness["ready_to_close"]:
+            if readiness["pending_journal_reversal_requests"]:
+                raise HTTPException(status_code=409, detail="Fiscal period contains pending journal reversal requests")
             if readiness["draft_journal_entries"]:
                 raise HTTPException(status_code=409, detail="Fiscal period contains unposted journal entries")
             if not readiness["ledger_reconciled"]:

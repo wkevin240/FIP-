@@ -89,3 +89,8 @@ Automated fixtures can prove query scoping and status mechanics only. They do no
 ## Snapshot consistency
 
 The checklist query deliberately keeps the period row, journal/ledger reconciliation, trial-balance totals, AR invoice-to-journal provenance and receipt-allocation checks, supplier-invoice exceptions and both Treasury event streams in one `SELECT`. The PostgreSQL integration contract asserts that one call emits exactly one `SELECT`. This gives the response one statement snapshot without changing the existing close-period transaction or claiming a durable close-run snapshot.
+
+
+## Pending posted-journal reversals
+
+The checklist now includes `PENDING_JOURNAL_REVERSAL_REQUESTS` as a GENERAL_LEDGER BLOCKER. A posted journal with a latest reversal event of `REVERSAL_REQUESTED` cannot be left unresolved at period close. Approval executes and posts the reversal atomically; rejection resolves the request while leaving the original POSTED. The period-close service rechecks the pending count while holding the fiscal-period row lock, using the same period-first lock order as reversal requests and decisions.

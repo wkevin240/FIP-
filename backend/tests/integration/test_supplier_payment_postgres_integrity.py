@@ -2583,6 +2583,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
     actor_id = f"ap-ledger-link-accountant-{suffix}"
     manager_id = f"ap-ledger-link-manager-{suffix}"
     reviewer_id = f"ap-ledger-link-reviewer-{suffix}"
+    requester_id = f"ap-ledger-link-requester-{suffix}"
     supplier_id = f"ap-ledger-link-supplier-{suffix}"
     bank_account_id = f"ap-ledger-link-bank-{suffix}"
     bank_ledger_account_id = f"ap-ledger-link-bank-ledger-{suffix}"
@@ -2607,7 +2608,8 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             VALUES
                 (:actor_id, :actor_email, 'AP ledger-link accountant', 'integration-only', TRUE, FALSE),
                 (:manager_id, :manager_email, 'AP ledger-link manager', 'integration-only', TRUE, FALSE),
-                (:reviewer_id, :reviewer_email, 'AP ledger-link second manager', 'integration-only', TRUE, FALSE)
+                (:reviewer_id, :reviewer_email, 'AP ledger-link second manager', 'integration-only', TRUE, FALSE),
+                (:requester_id, :requester_email, 'AP ledger-link reversal requester', 'integration-only', TRUE, FALSE)
             """
         ),
         {
@@ -2617,6 +2619,8 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             "manager_email": f"{manager_id}@example.invalid",
             "reviewer_id": reviewer_id,
             "reviewer_email": f"{reviewer_id}@example.invalid",
+            "requester_id": requester_id,
+            "requester_email": f"{requester_id}@example.invalid",
         },
     )
     await session.execute(
@@ -2626,16 +2630,19 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             VALUES
                 (:accountant_membership, :actor_id, :organization_id, 'ACCOUNTANT', TRUE),
                 (:manager_membership, :manager_id, :organization_id, 'MANAGER', TRUE),
-                (:reviewer_membership, :reviewer_id, :organization_id, 'MANAGER', TRUE)
+                (:reviewer_membership, :reviewer_id, :organization_id, 'MANAGER', TRUE),
+                (:requester_membership, :requester_id, :organization_id, 'ACCOUNTANT', TRUE)
             """
         ),
         {
             "accountant_membership": f"ap-ledger-link-membership-a-{suffix}",
             "manager_membership": f"ap-ledger-link-membership-m-{suffix}",
             "reviewer_membership": f"ap-ledger-link-membership-r-{suffix}",
+            "requester_membership": f"ap-ledger-link-membership-requester-{suffix}",
             "actor_id": actor_id,
             "manager_id": manager_id,
             "reviewer_id": reviewer_id,
+            "requester_id": requester_id,
             "organization_id": organization_id,
         },
     )
@@ -2793,6 +2800,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
         "actor_id": actor_id,
         "manager_id": manager_id,
         "reviewer_id": reviewer_id,
+        "requester_id": requester_id,
         "supplier_id": supplier_id,
         "bank_account_id": bank_account_id,
         "bank_ledger_account_id": bank_ledger_account_id,
@@ -2934,6 +2942,42 @@ async def _create_supplier_ledger_link_journal_entry(
     return entry.id
 
 
+async def _approve_supplier_journal_reversal(
+    session,
+    fixture: dict,
+    journal_entry_id: str,
+    idempotency_key: str,
+):
+    from app.schemas.accounting.journal_entry import (
+        JournalEntryReverse,
+        JournalEntryReversalDecision,
+    )
+    from app.services.accounting.journal_entry_service import JournalEntryService
+
+    service = JournalEntryService(session)
+    request = await service.request_reversal(
+        fixture["organization_id"],
+        journal_entry_id,
+        fixture["requester_id"],
+        "Integration-only request to correct the supplier payment journal",
+    )
+    decision = await service.decide_reversal(
+        fixture["organization_id"],
+        journal_entry_id,
+        request.request_id,
+        fixture["reviewer_id"],
+        JournalEntryReversalDecision(
+            approve=True,
+            reason="Integration-only independent approval of the supplier journal correction",
+            reversal=JournalEntryReverse(
+                idempotency_key=idempotency_key,
+                description="Integration-only approved supplier journal reversal",
+            ),
+        ),
+    )
+    return decision["reversal"]
+
+
 async def _propose_and_confirm_supplier_payment_reconciliation(session, fixture: dict, suffix: str):
     from app.services.supplier_payment_reconciliation_service import (
         SupplierPaymentReconciliationService,
@@ -2965,8 +3009,6 @@ async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requir
     from sqlalchemy.exc import DBAPIError
 
     from app.repositories.audit.audit_log_repository import AuditLogRepository
-    from app.schemas.accounting.journal_entry import JournalEntryReverse
-    from app.services.accounting.journal_entry_service import JournalEntryService
     from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
     from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
 
@@ -3080,11 +3122,11 @@ async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requir
                     },
                 )
 
-        await JournalEntryService(session).reverse(
-            fixture["organization_id"],
+        await _approve_supplier_journal_reversal(
+            session,
+            fixture,
             journal_entry_id,
-            fixture["reviewer_id"],
-            JournalEntryReverse(idempotency_key=f"ap-ledger-link-reverse-journal-{suffix}-1"),
+            f"ap-ledger-link-reverse-journal-{suffix}-1",
         )
         replacement_entry_id = await _create_supplier_ledger_link_journal_entry(
             session, fixture, f"{suffix}-replacement", bank_credit=True
@@ -3113,11 +3155,11 @@ async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requir
             )
         assert second_premature_reversal.value.status_code == 409
 
-        await JournalEntryService(session).reverse(
-            fixture["organization_id"],
+        await _approve_supplier_journal_reversal(
+            session,
+            fixture,
             replacement_entry_id,
-            fixture["reviewer_id"],
-            JournalEntryReverse(idempotency_key=f"ap-ledger-link-reverse-journal-{suffix}-2"),
+            f"ap-ledger-link-reverse-journal-{suffix}-2",
         )
         reversed_event = await reconciliation_service.reverse(
             fixture["organization_id"],
@@ -3225,8 +3267,6 @@ async def test_supplier_payment_ledger_link_rejects_draft_wrong_direction_and_am
 @pytest.mark.asyncio
 async def test_supplier_payment_reconciliation_status_tracks_latest_event_and_ledger_link():
     from app.repositories.audit.audit_log_repository import AuditLogRepository
-    from app.schemas.accounting.journal_entry import JournalEntryReverse
-    from app.services.accounting.journal_entry_service import JournalEntryService
     from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
     from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
     from app.services.supplier_payment_reconciliation_status_service import (
@@ -3371,13 +3411,11 @@ async def test_supplier_payment_reconciliation_status_tracks_latest_event_and_le
         assert audit_valid_after is True
         assert audit_count_after == audit_count_before
 
-        await JournalEntryService(session).reverse(
-            fixture["organization_id"],
+        await _approve_supplier_journal_reversal(
+            session,
+            fixture,
             journal_entry_id,
-            fixture["reviewer_id"],
-            JournalEntryReverse(
-                idempotency_key=f"status-reverse-journal-{suffix}"
-            ),
+            f"status-reverse-journal-{suffix}",
         )
         linked_reversed = await status_service.get_status(
             fixture["organization_id"], fixture["payment_id"]
