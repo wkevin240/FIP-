@@ -422,10 +422,17 @@ def upgrade() -> None:
         AS $$
         BEGIN
             IF NEW.organization_id IS DISTINCT FROM OLD.organization_id
-               AND EXISTS (
-                   SELECT 1
-                     FROM ledger_postings
-                    WHERE account_id = OLD.id
+               AND (
+                   EXISTS (
+                       SELECT 1
+                         FROM journal_entry_lines
+                        WHERE account_id = OLD.id
+                   )
+                   OR EXISTS (
+                       SELECT 1
+                         FROM ledger_postings
+                        WHERE account_id = OLD.id
+                   )
                ) THEN
                 RAISE EXCEPTION 'An account referenced by ledger postings cannot move between organizations'
                     USING ERRCODE = '23514';
