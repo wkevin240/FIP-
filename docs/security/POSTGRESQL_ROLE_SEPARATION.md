@@ -210,8 +210,9 @@ The path must put `pg_temp` explicitly last; `public`, `$user`, and other
 of all CREATE grants and the function body.
 
 Migration `20261201_0059` applies the global default-privilege revoke while
-running as the current Alembic migration login. It deliberately does not use
-an `IN SCHEMA` revoke: PostgreSQL adds per-schema defaults to global defaults,
+running as the current Alembic migration login. The migration refuses to
+run through `SET ROLE` or under a superuser, CREATEDB, CREATEROLE, REPLICATION
+or BYPASSRLS identity. It deliberately does not use an `IN SCHEMA` revoke: PostgreSQL adds per-schema defaults to global defaults,
 so a schema-scoped REVOKE cannot cancel the built-in or previously configured
 global PUBLIC EXECUTE grant. The migration also revokes PUBLIC EXECUTE from
 the seven non-trigger helper routines called by invoker-context database
