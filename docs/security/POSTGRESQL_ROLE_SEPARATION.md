@@ -225,13 +225,13 @@ quoted as a PostgreSQL identifier; it is not hard-coded to a particular role
 name. The migration fails closed if that runtime role is missing, equals the
 migration identity, or has elevated role attributes. CI deliberately uses the
 non-default name `fip_runtime_ci` so a regression to a hard-coded role is
+exercised by the full PostgreSQL suite.
 
 The shared Alembic helper rejects empty or whitespace-padded role names, NUL
 characters, and names that exceed the active PostgreSQL dialect's identifier
 byte limit. It quotes the role separately as an SQL identifier and as an SQL
 string literal; migrations fail closed rather than relying on PostgreSQL's
-identifier truncation.
-exercised by the full PostgreSQL suite. Existing triggers continue to fire under
+identifier truncation. Existing triggers continue to fire under
 the runtime role, as exercised by the PostgreSQL integration suites. The
 migration does not grant EXECUTE broadly on all routines. The Python service, API and
 repository layers were inspected for direct calls to these helpers; no direct
