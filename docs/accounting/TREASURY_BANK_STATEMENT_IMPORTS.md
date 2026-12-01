@@ -432,3 +432,22 @@ crée aucune proposition, décision, allocation, écriture ou entrée d'audit.
 Le test PostgreSQL via FastAPI/JWT vérifie l'isolation tenant, les devises
 séparées, les comptes sans mouvement, les bornes de dates, l'authentification
 et l'absence de mutation du journal Audit.
+
+
+## Rapprochements AR/AP et clôture de période
+
+Les événements de rapprochement client et fournisseur, ainsi que leurs liens
+vers le grand livre, participent désormais au verrouillage des périodes
+fiscales. Les services verrouillent la période configurée avant le mouvement
+bancaire et les sources associées ; les triggers PostgreSQL de la migration
+`20261201_0053` répètent cette protection pour les insertions SQL directes.
+
+Une nouvelle proposition, décision, annulation ou liaison comptable est
+refusée lorsque la période configurée est CLOSED. Une répétition exacte d'un
+événement ou d'un lien déjà persisté reste une lecture idempotente et peut être
+restituée après clôture. Les dates qui ne correspondent à aucune période
+configurée restent explicitement hors de ce verrouillage.
+
+La protection sérialise ces mutations avec les snapshots de clôture ; elle ne
+prouve pas l'authenticité indépendante du relevé bancaire et ne transforme pas
+un rapprochement confirmé en preuve de règlement externe.

@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, undefer
 
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 from app.audit.audit_context import AuditContext
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
@@ -88,8 +89,70 @@ class CustomerReceiptLedgerLinkService:
         journal_entry_id: str,
         idempotency_key: str,
     ) -> dict:
-        # The bank movement is the serialization root shared with reconciliation
-        # proposal/decision writes. This prevents a reversal racing with a ledger link.
+        # Resolve immutable source identifiers and exact retries without row locks.
+        transaction = await self.session.scalar(
+            select(BankTransaction).where(
+                BankTransaction.organization_id == organization_id,
+                BankTransaction.treasury_bank_account_id == treasury_bank_account_id,
+                BankTransaction.id == transaction_id,
+            )
+        )
+        if transaction is None:
+            raise HTTPException(status_code=404, detail="Bank transaction not found")
+
+        confirmation = await self.session.scalar(
+            select(BankReconciliationEvent).where(
+                BankReconciliationEvent.organization_id == organization_id,
+                BankReconciliationEvent.bank_transaction_id == transaction_id,
+                BankReconciliationEvent.id == confirmation_event_id,
+            )
+        )
+        if confirmation is None:
+            raise HTTPException(status_code=404, detail="Reconciliation confirmation not found")
+
+        request_hash = self._request_hash(
+            organization_id,
+            confirmation_event_id,
+            journal_entry_id,
+        )
+
+        async def existing_link_response() -> dict | None:
+            existing = await self.repository.get_by_idempotency_key(
+                organization_id,
+                confirmation_event_id,
+                actor_id,
+                idempotency_key,
+            )
+            if existing is None:
+                return None
+            if (
+                existing.request_hash != request_hash
+                or existing.journal_entry_id != journal_entry_id
+            ):
+                raise self._conflict(
+                    "Idempotency key was already used for a different ledger link"
+                )
+            existing_status = await self.session.scalar(
+                select(JournalEntry.status).where(
+                    JournalEntry.organization_id == organization_id,
+                    JournalEntry.id == existing.journal_entry_id,
+                )
+            )
+            if existing_status is None:
+                raise self._conflict("Linked journal entry is no longer available")
+            return self._serialize(existing, existing_status)
+
+        existing_response = await existing_link_response()
+        if existing_response is not None:
+            return existing_response
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [transaction.transaction_date],
+        )
+
+        # Period first, then the shared bank-movement serialization root.
         transaction = await self.session.scalar(
             select(BankTransaction)
             .where(
@@ -114,34 +177,9 @@ class CustomerReceiptLedgerLinkService:
         if confirmation is None:
             raise HTTPException(status_code=404, detail="Reconciliation confirmation not found")
 
-        request_hash = self._request_hash(
-            organization_id,
-            confirmation_event_id,
-            journal_entry_id,
-        )
-        existing = await self.repository.get_by_idempotency_key(
-            organization_id,
-            confirmation_event_id,
-            actor_id,
-            idempotency_key,
-        )
-        if existing is not None:
-            if (
-                existing.request_hash != request_hash
-                or existing.journal_entry_id != journal_entry_id
-            ):
-                raise self._conflict(
-                    "Idempotency key was already used for a different ledger link"
-                )
-            existing_status = await self.session.scalar(
-                select(JournalEntry.status).where(
-                    JournalEntry.organization_id == organization_id,
-                    JournalEntry.id == existing.journal_entry_id,
-                )
-            )
-            if existing_status is None:
-                raise self._conflict("Linked journal entry is no longer available")
-            return self._serialize(existing, existing_status)
+        existing_response = await existing_link_response()
+        if existing_response is not None:
+            return existing_response
 
         latest_reconciliation_event = await self.session.scalar(
             select(BankReconciliationEvent)

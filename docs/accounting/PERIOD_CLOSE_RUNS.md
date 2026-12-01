@@ -123,3 +123,37 @@ ledger-link writers, still require the period-first protocol. Until those
 writers are aligned and the final close endpoint rechecks an approved current
 run under the period lock, an approved snapshot is not a mandatory close
 prerequisite.
+
+
+## Treasury reconciliation event and ledger-link locking
+
+Migration `20261201_0053` extends the period-first protocol to both reconciliation
+event streams and both reconciliation-to-ledger link registers:
+
+- `bank_reconciliation_events` (customer receipts);
+- `supplier_payment_bank_reconciliation_events` (supplier payments);
+- `bank_reconciliation_ledger_links`;
+- `supplier_payment_bank_reconciliation_ledger_links`.
+
+Each new event or link resolves its immutable bank transaction date and calls
+`fip_lock_open_periods_for_dates` in a PostgreSQL BEFORE INSERT trigger.
+The `trg_00_` prefix makes the period row lock precede the existing
+reconciliation triggers' bank-transaction and source-row locks. Direct SQL
+inserts are subject to the same guard.
+
+The application services follow the same order: unlocked reads resolve the
+transaction date, exact idempotent retries return read-only, then new mutations
+lock the configured fiscal period before the bank transaction and related
+event/payment rows. Both ledger-link services re-check idempotency after
+acquiring the serialization locks.
+
+Exact retries of already persisted reconciliation events and ledger links
+remain available after close. A new proposal, decision, reversal or ledger
+link is refused for a configured CLOSED period. A transaction date outside
+every configured fiscal period remains outside this protocol; FIP does not
+silently assign it to a neighbouring period.
+
+This closes the AR/AP reconciliation-writer gap for the current Treasury
+source model. It does not make an approved close run a mandatory close
+prerequisite; the final close command must still revalidate a current approved
+run under the period lock.

@@ -287,3 +287,26 @@ Customer-receipt and supplier-payment reconciliation events and both
 reconciliation-to-ledger link writers remain outside this increment. They must
 also acquire period locks before their bank/source row locks before sign-off
 can become a mandatory close prerequisite.
+
+
+### Period-close source locking — AR/AP reconciliation increment
+
+PR #177 extends the period-first protocol from bank-statement imports to both
+AR/AP reconciliation event streams and both reconciliation-to-ledger link
+registers. Migration `20261201_0053` adds four PostgreSQL BEFORE INSERT
+triggers that resolve the immutable bank transaction date and call the shared
+`fip_lock_open_periods_for_dates` guard before the existing reconciliation
+triggers acquire bank/source row locks.
+
+The four application services resolve exact idempotent retries before
+locking, then acquire the period lock before the bank transaction and related
+source rows for new mutations. Ledger-link services repeat the idempotency
+lookup after the serialization locks. PostgreSQL contracts cover exact
+retries after close, new service mutations refused with HTTP 409, and direct
+SQL event/link inserts rejected with SQLSTATE 23514.
+
+This closes the AR/AP reconciliation-event and ledger-link source-mutation
+gap for configured periods. Dates outside configured periods remain outside
+the protocol. An approved close run is still not a mandatory close gate; the
+final close command must revalidate a current approved run under the period
+lock. No OHADA/SYSCOHADA or tax treatment is introduced.

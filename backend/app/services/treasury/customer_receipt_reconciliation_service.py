@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 from app.audit.audit_context import AuditContext
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.treasury.bank_account import TreasuryBankAccount
@@ -141,6 +142,31 @@ class CustomerReceiptReconciliationService:
         receipt_id: str,
         idempotency_key: str,
     ) -> dict:
+        # Exact retries are read-only and must remain available after close.
+        transaction = await self.repository.get_transaction(
+            organization_id,
+            treasury_bank_account_id,
+            transaction_id,
+        )
+        if transaction is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bank transaction not found")
+
+        existing = await self.repository.get_by_idempotency_key(
+            organization_id,
+            transaction_id,
+            actor_id,
+            idempotency_key,
+        )
+        if existing is not None:
+            if existing.event_type == "PROPOSED" and existing.receipt_id == receipt_id:
+                return self._serialize(existing)
+            raise self._conflict("Idempotency key was already used for a different reconciliation event")
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [transaction.transaction_date],
+        )
         transaction = await self.repository.get_transaction_for_update(
             organization_id,
             treasury_bank_account_id,
@@ -149,6 +175,7 @@ class CustomerReceiptReconciliationService:
         if transaction is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bank transaction not found")
 
+        # Re-check after locking to serialize concurrent requests using the same key.
         existing = await self.repository.get_by_idempotency_key(
             organization_id,
             transaction_id,
@@ -247,6 +274,31 @@ class CustomerReceiptReconciliationService:
         action: str,
         reason: str | None = None,
     ) -> dict:
+        transaction = await self.repository.get_transaction(
+            organization_id,
+            treasury_bank_account_id,
+            transaction_id,
+        )
+        if transaction is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bank transaction not found")
+
+        existing = await self._existing_event(
+            organization_id,
+            transaction_id,
+            actor_id,
+            idempotency_key,
+            expected_type=event_type,
+            previous_event_id=previous_event_id,
+            reason=reason,
+        )
+        if existing is not None:
+            return existing
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [transaction.transaction_date],
+        )
         transaction = await self.repository.get_transaction_for_update(
             organization_id,
             treasury_bank_account_id,

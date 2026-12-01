@@ -3217,3 +3217,176 @@ async def test_postgres_cross_domain_ledger_link_claims_serialize_on_shared_jour
         if organization_id is not None:
             await cleanup_committed_test_tenant(engine, organization_id)
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_customer_reconciliation_events_and_ledger_links_obey_closed_period_lock():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = uuid4().hex
+        context = await create_bank_context(session, suffix)
+        transaction_id = f"match-transaction-{suffix}-initial"
+
+        # Create the fiscal period before any reconciliation event is written.
+        journal_entry_id, _ = await create_journal_entry_for_bank_receipt(
+            session, context, f"{suffix}-period-lock"
+        )
+        _, confirmation, confirmer_id = await create_confirmed_receipt_match(
+            session, context, suffix
+        )
+        linker_id = await add_matching_actor(
+            session,
+            context["organization_id"],
+            f"{suffix}-period-lock-linker",
+            role="ACCOUNTANT",
+        )
+
+        reconciliation_service = CustomerReceiptReconciliationService(session)
+        link_service = CustomerReceiptLedgerLinkService(session)
+        link = await link_service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-{suffix}-period-lock",
+        )
+
+        await session.execute(
+            text(
+                "UPDATE fiscal_periods SET status = 'CLOSED' "
+                "WHERE organization_id = :organization_id"
+            ),
+            {"organization_id": context["organization_id"]},
+        )
+        # Keep the CLOSED state across the service's nested transaction commits.
+        await session.commit()
+
+        # Exact retries remain read-only and are available after close.
+        confirmation_retry = await reconciliation_service.confirm(
+            context["organization_id"],
+            confirmer_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["previous_event_id"],
+            f"confirm-ledger-link-{suffix}",
+        )
+        assert confirmation_retry["id"] == confirmation["id"]
+
+        link_retry = await link_service.link_posted_entry(
+            context["organization_id"],
+            linker_id,
+            context["bank_account_id"],
+            transaction_id,
+            confirmation["id"],
+            journal_entry_id,
+            f"ledger-link-{suffix}-period-lock",
+        )
+        assert link_retry["id"] == link["id"]
+
+        with pytest.raises(HTTPException) as reversal_blocked:
+            await reconciliation_service.reverse(
+                context["organization_id"],
+                context["actor_id"],
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                f"ledger-link-{suffix}-closed-period-reversal",
+                "A new reconciliation reversal must not alter a closed period",
+            )
+        assert reversal_blocked.value.status_code == 409
+        assert reversal_blocked.value.detail == (
+            "Financial source records can only be changed while their fiscal period is OPEN"
+        )
+
+        with pytest.raises(HTTPException) as link_blocked:
+            await link_service.link_posted_entry(
+                context["organization_id"],
+                linker_id,
+                context["bank_account_id"],
+                transaction_id,
+                confirmation["id"],
+                journal_entry_id,
+                f"ledger-link-{suffix}-closed-period-new-key",
+            )
+        assert link_blocked.value.status_code == 409
+        assert link_blocked.value.detail == (
+            "Financial source records can only be changed while their fiscal period is OPEN"
+        )
+
+        async def assert_period_guard(statement_sql: str, params: dict[str, object]) -> None:
+            with pytest.raises(DBAPIError) as blocked:
+                async with session.begin_nested():
+                    await session.execute(text(statement_sql), params)
+            assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+            assert (
+                "Financial source records can only be changed while their fiscal period is OPEN"
+                in str(blocked.value.orig)
+            )
+
+        await assert_period_guard(
+            """
+            INSERT INTO bank_reconciliation_events (
+                id, organization_id, bank_transaction_id, receipt_id,
+                event_sequence, event_type, previous_event_id, actor_id,
+                idempotency_key, occurred_at, reason, matching_basis, evidence_json
+            ) VALUES (
+                :id, :organization_id, :transaction_id, :receipt_id,
+                3, 'REVERSED', :previous_event_id, :actor_id,
+                :idempotency_key, NOW(), 'Direct SQL closed-period reversal', NULL, NULL
+            )
+            """,
+            {
+                "id": f"closed-period-direct-event-{suffix}",
+                "organization_id": context["organization_id"],
+                "transaction_id": transaction_id,
+                "receipt_id": confirmation["receipt_id"],
+                "previous_event_id": confirmation["id"],
+                "actor_id": context["actor_id"],
+                "idempotency_key": f"closed-period-direct-event-key-{suffix}",
+            },
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO bank_reconciliation_ledger_links (
+                id, organization_id, reconciliation_event_id, journal_entry_id,
+                link_sequence, previous_link_id, actor_id, idempotency_key,
+                request_hash, linked_at, evidence_json
+            ) VALUES (
+                :id, :organization_id, :event_id, :journal_entry_id,
+                2, :previous_link_id, :actor_id, :idempotency_key,
+                :request_hash, NOW(), '{}'
+            )
+            """,
+            {
+                "id": f"closed-period-direct-link-{suffix}",
+                "organization_id": context["organization_id"],
+                "event_id": confirmation["id"],
+                "journal_entry_id": journal_entry_id,
+                "previous_link_id": link["id"],
+                "actor_id": linker_id,
+                "idempotency_key": f"closed-period-direct-link-key-{suffix}",
+                "request_hash": "a" * 64,
+            },
+        )
+
+        trigger_rows = await session.execute(
+            text(
+                """
+                SELECT tgname
+                  FROM pg_trigger
+                 WHERE NOT tgisinternal
+                   AND tgname IN (
+                       'trg_00_bank_reconciliation_event_period_lock',
+                       'trg_00_bank_reconciliation_ledger_link_period_lock'
+                   )
+                """
+            )
+        )
+        assert {row[0] for row in trigger_rows} == {
+            "trg_00_bank_reconciliation_event_period_lock",
+            "trg_00_bank_reconciliation_ledger_link_period_lock",
+        }

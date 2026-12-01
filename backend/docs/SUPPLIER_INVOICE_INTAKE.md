@@ -411,3 +411,18 @@ through pg_stat_activity / pg_blocking_pids, commits the deactivation, and
 requires the coding decision to fail while the coding remains DRAFT. The
 committed fixture rows are removed from the disposable integration database
 after each scenario.
+
+
+### Rapprochement bancaire fournisseur et clôture de période
+
+Les événements append-only de rapprochement d'un paiement fournisseur et
+leurs liens vers une écriture déjà POSTED acquièrent maintenant le verrou de
+la période fiscale correspondant à la date du mouvement bancaire avant les
+verrous du mouvement et du paiement. Les triggers PostgreSQL de la migration
+`20261201_0053` appliquent la même règle aux insertions SQL directes.
+
+Les répétitions exactes d'événements ou de liens existants restent des lectures
+idempotentes après clôture. Toute nouvelle proposition, décision, annulation
+ou liaison dans une période configurée CLOSED est refusée. Cette garantie
+concerne l'intégrité du processus de clôture ; elle ne prouve ni l'exécution
+d'un virement ni le règlement bancaire du fournisseur.
