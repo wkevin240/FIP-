@@ -24,8 +24,12 @@ async def lock_open_fiscal_periods_for_dates(
     this helper does not silently assign them to a neighbouring period.
     """
     for target_date in sorted(set(dates)):
-        period = await session.scalar(
-            select(FiscalPeriod)
+        # Select the status column rather than the ORM entity. The row lock
+        # still serializes writers, while the scalar projection always reads
+        # the current database value even if this session already has a stale
+        # FiscalPeriod instance in its identity map.
+        period_status = await session.scalar(
+            select(FiscalPeriod.status)
             .where(
                 FiscalPeriod.organization_id == organization_id,
                 FiscalPeriod.start_date <= target_date,
@@ -35,12 +39,6 @@ async def lock_open_fiscal_periods_for_dates(
             .limit(1)
             .with_for_update()
         )
-        if period is None:
-            continue
-
-        # Lightweight unit-test doubles may return a non-period object from a
-        # generic scalar mock. A real ORM result always has a status field.
-        period_status = getattr(period, "status", None)
         if period_status is None:
             continue
         status_value = getattr(period_status, "value", period_status)
