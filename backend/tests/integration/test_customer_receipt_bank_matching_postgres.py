@@ -1208,7 +1208,7 @@ async def test_postgres_ledger_link_is_idempotent_append_only_and_replaceable_af
             context["organization_id"]
         )
         assert audit_valid is True
-        assert audit_count == 9
+        assert audit_count == 11
 
 
 @pytest.mark.asyncio
