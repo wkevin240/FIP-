@@ -157,6 +157,95 @@ def upgrade() -> None:
         """
     )
 
+    # A POSTED status alone is not proof of a ledger posting. The approval
+    # contract also verifies a one-to-one, value-identical ledger projection for
+    # both the source journal and its reversal.
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION fip_assert_journal_ledger_postings_match(
+            p_organization_id text,
+            p_journal_entry_id text
+        )
+        RETURNS void
+        LANGUAGE plpgsql
+        AS $fip$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                  FROM journal_entries
+                 WHERE organization_id = p_organization_id
+                   AND id = p_journal_entry_id
+                   AND status::text IN ('POSTED', 'REVERSED')
+            ) THEN
+                RAISE EXCEPTION 'A ledger projection check requires a POSTED or REVERSED journal'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            IF EXISTS (
+                SELECT 1
+                  FROM (
+                      SELECT line.id AS journal_entry_line_id,
+                             line.line_number,
+                             line.account_id,
+                             line.debit,
+                             line.credit,
+                             entry.fiscal_period_id,
+                             entry.entry_date AS posting_date,
+                             entry.organization_id
+                        FROM journal_entry_lines line
+                        JOIN journal_entries entry
+                          ON entry.id = line.journal_entry_id
+                       WHERE entry.organization_id = p_organization_id
+                         AND entry.id = p_journal_entry_id
+                      EXCEPT
+                      SELECT posting.journal_entry_line_id,
+                             posting.line_number,
+                             posting.account_id,
+                             posting.debit,
+                             posting.credit,
+                             posting.fiscal_period_id,
+                             posting.posting_date,
+                             posting.organization_id
+                        FROM ledger_postings posting
+                       WHERE posting.journal_entry_id = p_journal_entry_id
+                  ) AS missing_or_changed
+            ) OR EXISTS (
+                SELECT 1
+                  FROM (
+                      SELECT posting.journal_entry_line_id,
+                             posting.line_number,
+                             posting.account_id,
+                             posting.debit,
+                             posting.credit,
+                             posting.fiscal_period_id,
+                             posting.posting_date,
+                             posting.organization_id
+                        FROM ledger_postings posting
+                       WHERE posting.journal_entry_id = p_journal_entry_id
+                      EXCEPT
+                      SELECT line.id AS journal_entry_line_id,
+                             line.line_number,
+                             line.account_id,
+                             line.debit,
+                             line.credit,
+                             entry.fiscal_period_id,
+                             entry.entry_date AS posting_date,
+                             entry.organization_id
+                        FROM journal_entry_lines line
+                        JOIN journal_entries entry
+                          ON entry.id = line.journal_entry_id
+                       WHERE entry.organization_id = p_organization_id
+                         AND entry.id = p_journal_entry_id
+                  ) AS extra_or_changed
+            ) THEN
+                RAISE EXCEPTION 'A posted journal must have one exact ledger posting for every journal line'
+                    USING ERRCODE = '23514';
+            END IF;
+        END;
+        $fip$;
+        """
+    )
+
     # An approval event is not durable unless its reversal journal and the
     # original REVERSED transition are committed with it in the same transaction.
     op.execute(
@@ -227,6 +316,14 @@ def upgrade() -> None:
                 NEW.organization_id,
                 NEW.journal_entry_id
             );
+            PERFORM fip_assert_journal_ledger_postings_match(
+                NEW.organization_id,
+                NEW.journal_entry_id
+            );
+            PERFORM fip_assert_journal_ledger_postings_match(
+                NEW.organization_id,
+                v_reversal_id
+            );
 
             RETURN NEW;
         END;
@@ -263,6 +360,7 @@ def downgrade() -> None:
         "DROP TRIGGER IF EXISTS trg_journal_reversal_approval_pair_integrity ON journal_entry_reversal_events"
     )
     op.execute("DROP FUNCTION IF EXISTS fip_guard_approved_journal_reversal_pair()")
+    op.execute("DROP FUNCTION IF EXISTS fip_assert_journal_ledger_postings_match(text, text)")
     op.execute("DROP FUNCTION IF EXISTS fip_assert_journal_reversal_pair_integrity(text, text)")
 
     # Restore the exact status guard from revision 20260913_0022.
