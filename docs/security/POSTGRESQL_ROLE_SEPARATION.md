@@ -215,9 +215,12 @@ run through `SET ROLE` or under a superuser, CREATEDB, CREATEROLE, REPLICATION
 or BYPASSRLS identity. It deliberately does not use an `IN SCHEMA` revoke: PostgreSQL adds per-schema defaults to global defaults,
 so a schema-scoped REVOKE cannot cancel the built-in or previously configured
 global PUBLIC EXECUTE grant. The migration also revokes PUBLIC EXECUTE from
-the seven non-trigger helper routines called by invoker-context database
-triggers and grants EXECUTE on those exact signatures to `fip_user`. It does
-not grant EXECUTE broadly on all routines. The Python service, API and
+all trigger entry points owned by the migration login and the seven
+non-trigger helper routines called by invoker-context database triggers. The
+API receives no EXECUTE grant on trigger entry points; it receives EXECUTE only
+on those seven helper signatures. Existing triggers continue to fire under
+the runtime role, as exercised by the PostgreSQL integration suites. The
+migration does not grant EXECUTE broadly on all routines. The Python service, API and
 repository layers were inspected for direct calls to these helpers; no direct
 application calls were found. New helper routines used by a trigger or by
 application SQL must receive an explicit, reviewed runtime grant.
