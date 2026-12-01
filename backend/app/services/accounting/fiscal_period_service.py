@@ -1166,6 +1166,7 @@ class FiscalPeriodService:
             payload={
                 "fiscal_period_id": period.id,
                 "snapshot_sha256": latest_run.snapshot_sha256,
+                "source_revision": latest_run.source_revision,
                 "approved_by_user_id": approval_event.actor_id,
                 "closed_by_user_id": actor_id,
                 "event": "CLOSED",
