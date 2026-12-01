@@ -338,6 +338,8 @@ async def test_legacy_fip_user_has_no_effective_runtime_acl_after_repair() -> No
                                AS runtime_truncate,
                            has_table_privilege(current_user, relation.oid, 'TRIGGER')
                                AS runtime_trigger,
+                           has_table_privilege(current_user, relation.oid, 'REFERENCES')
+                               AS runtime_references,
                            has_table_privilege('fip_user', relation.oid, 'SELECT')
                                AS legacy_select,
                            has_table_privilege('fip_user', relation.oid, 'INSERT')
@@ -386,6 +388,7 @@ async def test_legacy_fip_user_has_no_effective_runtime_acl_after_repair() -> No
                 "runtime_delete",
                 "runtime_truncate",
                 "runtime_trigger",
+                "runtime_references",
                 "legacy_select",
                 "legacy_insert",
                 "legacy_update",
