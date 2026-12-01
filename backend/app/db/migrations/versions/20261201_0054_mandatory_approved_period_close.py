@@ -115,13 +115,14 @@ def upgrade() -> None:
                    AND v_membership_role NOT IN ('ACCOUNTANT', 'OWNER', 'ADMIN') THEN
                     RAISE EXCEPTION 'Close-run creator role is not permitted' USING ERRCODE = '23514';
                 END IF;
-            ELSIF NEW.event_type = 'CLOSED' THEN
+            ELSIF NEW.event_type = 'CLOSED'
+               OR (NEW.event_type = 'STALE' AND NEW.sequence_number = 3) THEN
                 IF NEW.sequence_number <> 3
                    OR v_last_sequence <> 2
                    OR v_last_event_type <> 'APPROVED'
                    OR NEW.request_id <> v_last_request_id
                    OR v_period_status <> 'OPEN' THEN
-                    RAISE EXCEPTION 'Closing a period requires the latest approved close-run event'
+                    RAISE EXCEPTION 'Final close events require the latest approved close-run event'
                         USING ERRCODE = '23514';
                 END IF;
 
