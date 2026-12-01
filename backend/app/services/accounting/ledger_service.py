@@ -82,10 +82,14 @@ class LedgerService:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> list[object]:
-        """Return the authoritative journal scope for ledger reconciliation."""
+        """Return every journal that has ever contributed immutable ledger postings.
+
+        A REVERSED journal remains part of the ledger: its original postings are
+        retained and offset by a separate posted reversal journal.
+        """
         filters: list[object] = [
             JournalEntry.organization_id == organization_id,
-            JournalEntry.status == JournalEntryStatus.POSTED,
+            JournalEntry.status.in_((JournalEntryStatus.POSTED, JournalEntryStatus.REVERSED)),
         ]
         if fiscal_period_id is not None:
             filters.append(JournalEntry.fiscal_period_id == fiscal_period_id)
