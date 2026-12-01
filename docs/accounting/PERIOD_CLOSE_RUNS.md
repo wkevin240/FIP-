@@ -76,6 +76,16 @@ the final transition under the fiscal-period row lock:
 6. Append the immutable CLOSED close-run event, change the period status and
    append both audit records in the same transaction.
 
+
+When no latest approved run exists, the close endpoint still evaluates the
+current hard-readiness controls to return an actionable blocker (pending
+reversal request, draft journal, unreconciled posting set or unbalanced ledger).
+Passing those diagnostics never substitutes for independent approval: if the
+period is otherwise ready, closure is still rejected until a current approved
+run exists. When an approved run does exist, snapshot integrity and freshness
+are checked first; a changed approved snapshot is terminally marked STALE
+before any final readiness refusal, so the approval cannot be reused later.
+
 Each close run receives a monotonic sequence while holding the
 fiscal-period row lock. This avoids timestamp-tie ambiguity when a period is
 reopened and closed again, and the same sequence determines which run is

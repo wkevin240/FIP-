@@ -911,6 +911,35 @@ class FiscalPeriodService:
             "checks": checks,
         }
 
+    async def _require_close_readiness(
+        self, organization_id: str, period_id: str
+    ) -> dict[str, object]:
+        readiness = await self.close_readiness(organization_id, period_id)
+        if readiness["ready_to_close"]:
+            return readiness
+        if readiness["pending_journal_reversal_requests"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Fiscal period contains pending journal reversal requests",
+            )
+        if readiness["draft_journal_entries"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Fiscal period contains unposted journal entries",
+            )
+        if not readiness["ledger_reconciled"]:
+            reconciliation = readiness["reconciliation"]
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Fiscal period ledger is not reconciled: "
+                    f"missing={reconciliation['missing_postings']}, "
+                    f"orphan={reconciliation['orphan_postings']}, "
+                    f"mismatched={reconciliation['mismatched_postings']}"
+                ),
+            )
+        raise HTTPException(status_code=409, detail="Fiscal period ledger is not balanced")
+
     async def close_period(self, organization_id: str, period_id: str, actor_id: str) -> FiscalPeriod:
         period = await self.session.scalar(
             select(FiscalPeriod)
@@ -961,6 +990,9 @@ class FiscalPeriodService:
             .with_for_update()
         )
         if latest_run is None:
+            # Keep the close endpoint actionable when the period already has
+            # hard blockers, while never allowing readiness to replace sign-off.
+            await self._require_close_readiness(organization_id, period_id)
             raise HTTPException(
                 status_code=409,
                 detail="A current, independently approved close run is required before closing the fiscal period",
@@ -977,6 +1009,7 @@ class FiscalPeriodService:
             .with_for_update()
         )
         if approval_event is None or approval_event.event_type != "APPROVED":
+            await self._require_close_readiness(organization_id, period_id)
             raise HTTPException(
                 status_code=409,
                 detail="The latest close run must have an independent APPROVED decision before closing",
@@ -1059,24 +1092,7 @@ class FiscalPeriodService:
                 detail="The approved close run does not acknowledge the current review exceptions",
             )
 
-        readiness = await self.close_readiness(organization_id, period_id)
-        if not readiness["ready_to_close"]:
-            if readiness["pending_journal_reversal_requests"]:
-                raise HTTPException(status_code=409, detail="Fiscal period contains pending journal reversal requests")
-            if readiness["draft_journal_entries"]:
-                raise HTTPException(status_code=409, detail="Fiscal period contains unposted journal entries")
-            if not readiness["ledger_reconciled"]:
-                reconciliation = readiness["reconciliation"]
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "Fiscal period ledger is not reconciled: "
-                        f"missing={reconciliation['missing_postings']}, "
-                        f"orphan={reconciliation['orphan_postings']}, "
-                        f"mismatched={reconciliation['mismatched_postings']}"
-                    ),
-                )
-            raise HTTPException(status_code=409, detail="Fiscal period ledger is not balanced")
+        readiness = await self._require_close_readiness(organization_id, period_id)
 
         close_event = FiscalPeriodCloseRunEvent(
             organization_id=organization_id,

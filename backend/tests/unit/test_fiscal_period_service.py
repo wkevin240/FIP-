@@ -110,7 +110,7 @@ async def test_close_readiness_reports_unposted_entries_before_signoff(db_sessio
     with pytest.raises(HTTPException) as exc:
         await service.close_period("org-1", "p-1", "closer-1")
     assert exc.value.status_code == 409
-    assert "approved close run" in exc.value.detail.lower()
+    assert "unposted journal entries" in exc.value.detail.lower()
     assert period.status == FiscalPeriodStatus.OPEN
 
 
@@ -162,7 +162,7 @@ async def test_close_readiness_reports_orphan_ledger_postings_before_signoff(db_
         await service.close_period("org-orphan", "p-orphan", "closer-1")
 
     assert exc.value.status_code == 409
-    assert "approved close run" in exc.value.detail.lower()
+    assert "not reconciled" in exc.value.detail.lower()
     assert period.status == FiscalPeriodStatus.OPEN
 
 
@@ -188,7 +188,7 @@ async def test_close_readiness_reports_unbalanced_ledger_before_signoff(db_sessi
     with pytest.raises(HTTPException) as exc:
         await service.close_period("org-2", "p-2", "closer-1")
     assert exc.value.status_code == 409
-    assert "approved close run" in exc.value.detail.lower()
+    assert "not balanced" in exc.value.detail.lower()
     assert period.status == FiscalPeriodStatus.OPEN
 
 
