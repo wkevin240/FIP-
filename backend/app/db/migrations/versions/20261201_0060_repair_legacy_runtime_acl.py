@@ -24,11 +24,6 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 _LEGACY_RUNTIME_ROLE = "fip_user"
-_CLOSE_RUN_TABLES = (
-    "fiscal_period_close_runs",
-    "fiscal_period_close_run_events",
-)
-
 # Keep these signatures aligned with revision 0059. They are the only
 # non-trigger helper routines that invoker-context database triggers need.
 _RUNTIME_TRIGGER_HELPERS = (
@@ -204,6 +199,42 @@ def _assert_legacy_role_has_no_effective_access() -> None:
                )
                OR has_table_privilege(
                    'fip_user', 'public.fiscal_period_close_run_events', 'TRUNCATE'
+               )
+               OR has_table_privilege(
+                   'fip_user', 'public.fiscal_period_close_runs', 'REFERENCES'
+               )
+               OR has_table_privilege(
+                   'fip_user', 'public.fiscal_period_close_runs', 'TRIGGER'
+               )
+               OR has_table_privilege(
+                   'fip_user', 'public.fiscal_period_close_run_events', 'REFERENCES'
+               )
+               OR has_table_privilege(
+                   'fip_user', 'public.fiscal_period_close_run_events', 'TRIGGER'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_runs', 'SELECT'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_runs', 'INSERT'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_runs', 'UPDATE'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_runs', 'REFERENCES'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_run_events', 'SELECT'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_run_events', 'INSERT'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_run_events', 'UPDATE'
+               )
+               OR has_any_column_privilege(
+                   'fip_user', 'public.fiscal_period_close_run_events', 'REFERENCES'
                ) THEN
                 RAISE EXCEPTION
                     'Legacy role fip_user retains effective privileges on fiscal-period close evidence tables'
