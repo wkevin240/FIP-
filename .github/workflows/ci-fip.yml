@@ -592,7 +592,7 @@ jobs:
             echo "Expected migration 0060 to reject runtime membership in fip_user"
             exit 1
           fi
-          if ! grep -Fq "Configured API runtime role inherits legacy fip_user privileges" /tmp/fip-legacy-role-membership.log; then
+          if ! grep -Fq "Configured API runtime role is a member of legacy fip_user and can assume its privileges" /tmp/fip-legacy-role-membership.log; then
             cat /tmp/fip-legacy-role-membership.log
             echo "Migration failed for an unexpected reason"
             exit 1
