@@ -246,7 +246,7 @@ def upgrade() -> None:
                 sequence_number, request_id, event_type, reason, actor_id,
                 acknowledge_review_items
             ) VALUES (
-                NEW.id || ':created', now(), now(), NEW.organization_id, NEW.id,
+                NEW.id || '-created', now(), now(), NEW.organization_id, NEW.id,
                 1, NEW.request_id, 'CREATED', 'Close checklist snapshot captured',
                 NEW.created_by_user_id, false
             );
@@ -261,9 +261,11 @@ def upgrade() -> None:
     """)
     op.execute("""
         GRANT SELECT, INSERT ON fiscal_period_close_runs,
-            fiscal_period_close_run_events TO fip_user;
+            fiscal_period_close_run_events TO fip_user
+    """)
+    op.execute("""
         REVOKE UPDATE, DELETE, TRUNCATE ON fiscal_period_close_runs,
-            fiscal_period_close_run_events FROM fip_user;
+            fiscal_period_close_run_events FROM fip_user
     """)
 
 
