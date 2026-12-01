@@ -88,7 +88,10 @@ def _apply_function_acl_policy() -> None:
                   JOIN pg_namespace AS namespace
                     ON namespace.oid = routine.pronamespace
                  WHERE namespace.nspname = 'public'
-                   AND routine.prorettype = 'trigger'::regtype
+                   AND routine.prorettype IN (
+                       'trigger'::regtype,
+                       'event_trigger'::regtype
+                   )
                    AND routine.proowner = (
                        SELECT oid FROM pg_roles WHERE rolname = current_user
                    )
