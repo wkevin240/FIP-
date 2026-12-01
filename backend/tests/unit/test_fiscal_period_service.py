@@ -149,11 +149,15 @@ async def test_close_period_rejects_orphan_ledger_postings(db_session):
     db_session.add_all([year, period, posting])
     await db_session.commit()
 
+    service = FiscalPeriodService(db_session)
+    readiness = await service.close_readiness("org-orphan", "p-orphan")
+    assert readiness["ledger_reconciled"] is False
+
     with pytest.raises(HTTPException) as exc:
-        await FiscalPeriodService(db_session).close_period("org-orphan", "p-orphan", "closer-1")
+        await service.close_period("org-orphan", "p-orphan", "closer-1")
 
     assert exc.value.status_code == 409
-    assert "not reconciled" in exc.value.detail.lower()
+    assert "approved close run" in exc.value.detail.lower()
     assert period.status == FiscalPeriodStatus.OPEN
 
 
