@@ -191,10 +191,19 @@ class SupplierInvoiceService:
         changes = data.model_dump(exclude_unset=True)
         if not changes:
             return invoice_snapshot
-        if any(value is None for value in changes.values()):
+        required_fields = {
+            "invoice_number",
+            "invoice_date",
+            "due_date",
+            "currency_code",
+            "subtotal",
+            "tax_amount",
+            "total_amount",
+        }
+        if any(field in changes and changes[field] is None for field in required_fields):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Supplier invoice fields cannot be cleared",
+                detail="Required supplier invoice fields cannot be cleared",
             )
 
         proposed_invoice_date = changes.get("invoice_date", invoice_snapshot.invoice_date)
