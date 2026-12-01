@@ -131,6 +131,15 @@ This proves the configured role boundary in the CI PostgreSQL instance. It
 does not prove the production database has been provisioned the same way; the
 deployment must use the documented roles and secrets.
 
+The multi-connection integration tests commit short-lived tenant fixtures so
+independent runtime connections can observe the same rows. Their cleanup uses
+a separate CI-only DBA identity (`POSTGRES_CLEANUP_USER` /
+`POSTGRES_CLEANUP_PASSWORD`) to remove only the generated tenant after the
+assertions. The API/runtime connection remains `fip_user`; the cleanup
+credential is not configured in the application process or production
+deployment. If the cleanup identity is absent, those committed-fixture tests
+are skipped rather than leaving committed test data behind.
+
 ## Threat boundary
 
 A PostgreSQL superuser, database administrator, host administrator or
