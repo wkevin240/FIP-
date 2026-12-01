@@ -434,7 +434,7 @@ def upgrade() -> None:
                         WHERE account_id = OLD.id
                    )
                ) THEN
-                RAISE EXCEPTION 'An account referenced by ledger postings cannot move between organizations'
+                RAISE EXCEPTION 'An account referenced by journal lines or ledger postings cannot move between organizations'
                     USING ERRCODE = '23514';
             END IF;
             RETURN NEW;
