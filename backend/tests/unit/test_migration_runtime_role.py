@@ -16,7 +16,7 @@ def postgres_dialect():
         ("select", '"select"', "'select'"),
         ('fip"runtime', '"fip""runtime"', "'fip\"runtime'"),
         ("fip runtime", '"fip runtime"', "'fip runtime'"),
-        ("fip' runtime", '"fip\\' runtime"', "'fip'' runtime'"),
+        ("fip' runtime", "\"fip' runtime\"", "'fip'' runtime'"),
     ],
 )
 def test_runtime_role_is_quoted_for_identifier_and_literal_contexts(
@@ -55,7 +55,7 @@ def test_runtime_role_quoting_prevents_identifier_injection(postgres_dialect):
         "   ",
         " fip_runtime",
         "fip_runtime ",
-        "fip\\x00runtime",
+        "fip\x00runtime",
     ],
 )
 def test_invalid_runtime_role_names_fail_closed(postgres_dialect, role_name):
