@@ -9,15 +9,18 @@ REVOKE statements; ownership is not equivalent to an ordinary object grant.
 
 Use two distinct login roles:
 
-- **fip_user**: API/runtime identity. It performs the DML required by application
-  services and can SELECT/INSERT close-run evidence, but it must not own
-  application objects or be able to assume an owner role.
+- **Configured runtime role**: API/runtime identity selected by `POSTGRES_USER`
+  (default: `fip_user`). It performs the DML required by application services
+  and can SELECT/INSERT close-run evidence, but it must not own application
+  objects or be able to assume an owner role.
 - **fip_migrator**: deployment-only identity used by Alembic. It owns schema
   objects, can create/alter database objects and install triggers, and is not
   configured as the API connection.
 
 The runtime role must not be a member of the migration role or any role that
-owns application objects.
+owns application objects. `fip_user` is the default/example name, not a fixed
+schema requirement. CI deliberately uses `fip_runtime_ci` to prove that grants
+follow the configured `POSTGRES_USER` value.
 
 ## Required runtime boundary
 
@@ -105,15 +108,17 @@ close-run register is a deliberate exception: its ACL must remain
 SELECT/INSERT only, so any bulk DML grant must be followed by explicit revokes
 on both close-run tables.
 
-Migration-created close-run tables explicitly grant SELECT/INSERT to
-`fip_user` and revoke UPDATE/DELETE/TRUNCATE. Those ACLs are effective only
-when `fip_user` is not the owner and cannot assume the owner role. Column-level
+Migration-created close-run tables explicitly grant SELECT/INSERT to the
+configured runtime role (`POSTGRES_USER`) and revoke UPDATE/DELETE/TRUNCATE.
+Those ACLs are effective only when the runtime role is not the owner and cannot
+assume the owner role. Column-level
 UPDATE and TRIGGER grants are also rejected by the runtime guard. Database
 triggers remain a second line of defense for privileged maintenance sessions.
 
 ## Application configuration
 
-- API connection: `POSTGRES_USER=fip_user` and `POSTGRES_PASSWORD`.
+- API connection: `POSTGRES_USER=<runtime-role>` and `POSTGRES_PASSWORD`;
+  the default runtime-role value is `fip_user`.
 - Alembic connection: `POSTGRES_MIGRATION_USER=fip_migrator` and
   `POSTGRES_MIGRATION_PASSWORD`.
 - Both use the same server, port and database settings.
@@ -132,8 +137,8 @@ receives `POSTGRES_MIGRATION_USER` and `POSTGRES_MIGRATION_PASSWORD`.
 ## Verification
 
 The CI PostgreSQL service provisions non-superuser `fip_migrator` and
-`fip_user` roles. Alembic runs as `fip_migrator`; integration tests connect
-as `fip_user`. The runtime-role contract checks actual PostgreSQL ownership
+`fip_runtime_ci` roles. Alembic runs as `fip_migrator`; integration tests connect
+as the configured `fip_runtime_ci` runtime role. The runtime-role contract checks actual PostgreSQL ownership
 and privileges, rejects UPDATE/DELETE/TRUNCATE/DDL against protected evidence,
 rejects schema creation and `SET ROLE fip_migrator`, and verifies that the
 migration owner itself is rejected by the runtime guard. Unit tests cover
@@ -148,7 +153,7 @@ The multi-connection integration tests commit short-lived tenant fixtures so
 independent runtime connections can observe the same rows. Their cleanup uses
 a separate CI-only DBA identity (`POSTGRES_CLEANUP_USER` /
 `POSTGRES_CLEANUP_PASSWORD`) to remove only the generated tenant after the
-assertions. The API/runtime connection remains `fip_user`; the cleanup
+assertions. The API/runtime connection remains `fip_runtime_ci` in CI; the cleanup
 credential is not configured in the application process or production
 deployment. If the cleanup identity is absent, those committed-fixture tests
 are skipped rather than leaving committed test data behind.
@@ -225,7 +230,13 @@ quoted as a PostgreSQL identifier; it is not hard-coded to a particular role
 name. The migration fails closed if that runtime role is missing, equals the
 migration identity, or has elevated role attributes. CI deliberately uses the
 non-default name `fip_runtime_ci` so a regression to a hard-coded role is
-exercised by the full PostgreSQL suite. Existing triggers continue to fire under
+exercised by the full PostgreSQL suite.
+
+The shared Alembic helper rejects empty or whitespace-padded role names, NUL
+characters, and names that exceed the active PostgreSQL dialect's identifier
+byte limit. It quotes the role separately as an SQL identifier and as an SQL
+string literal; migrations fail closed rather than relying on PostgreSQL's
+identifier truncation. Existing triggers continue to fire under
 the runtime role, as exercised by the PostgreSQL integration suites. The
 migration does not grant EXECUTE broadly on all routines. The Python service, API and
 repository layers were inspected for direct calls to these helpers; no direct
