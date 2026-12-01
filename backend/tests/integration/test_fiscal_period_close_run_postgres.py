@@ -1817,3 +1817,167 @@ async def test_source_revision_invalidates_unchanged_snapshot_and_guards_supplie
                     )
             assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
 
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_cannot_mutate_or_own_close_run_evidence():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        identity = (
+            await session.execute(
+                text(
+                    """
+                    SELECT
+                        current_user AS runtime_role,
+                        runtime.rolcanlogin,
+                        runtime.rolsuper,
+                        runtime.rolcreatedb,
+                        runtime.rolcreaterole,
+                        runtime.rolreplication,
+                        runtime.rolbypassrls,
+                        pg_get_userbyid(database.datdba) AS database_owner,
+                        pg_get_userbyid(schema.nspowner) AS schema_owner,
+                        pg_get_userbyid(run_table.relowner) AS run_owner,
+                        pg_get_userbyid(event_table.relowner) AS event_owner,
+                        pg_has_role(current_user, 'fip_migrator', 'MEMBER')
+                            AS can_assume_migration_role,
+                        has_database_privilege(current_user, current_database(), 'CREATE')
+                            AS can_create_database_objects,
+                        has_schema_privilege(current_user, 'public', 'CREATE')
+                            AS can_create_schema_objects,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_runs', 'SELECT'
+                        ) AS can_read_runs,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_runs', 'INSERT'
+                        ) AS can_insert_runs,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_runs', 'UPDATE'
+                        ) AS can_update_runs,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_runs', 'DELETE'
+                        ) AS can_delete_runs,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_runs', 'TRUNCATE'
+                        ) AS can_truncate_runs,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_runs', 'TRIGGER'
+                        ) AS can_create_run_triggers,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_runs', 'REFERENCES'
+                        ) AS can_reference_runs,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_run_events', 'SELECT'
+                        ) AS can_read_events,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_run_events', 'INSERT'
+                        ) AS can_insert_events,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_run_events', 'UPDATE'
+                        ) AS can_update_events,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_run_events', 'DELETE'
+                        ) AS can_delete_events,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_run_events', 'TRUNCATE'
+                        ) AS can_truncate_events,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_run_events', 'TRIGGER'
+                        ) AS can_create_event_triggers,
+                        has_table_privilege(
+                            current_user, 'public.fiscal_period_close_run_events', 'REFERENCES'
+                        ) AS can_reference_events
+                    FROM pg_roles AS runtime
+                    CROSS JOIN pg_database AS database
+                    CROSS JOIN pg_namespace AS schema
+                    CROSS JOIN pg_class AS run_table
+                    CROSS JOIN pg_class AS event_table
+                    WHERE runtime.rolname = current_user
+                      AND database.datname = current_database()
+                      AND schema.nspname = 'public'
+                      AND run_table.oid = 'public.fiscal_period_close_runs'::regclass
+                      AND event_table.oid = 'public.fiscal_period_close_run_events'::regclass
+                    """
+                )
+            )
+        ).mappings().one()
+
+        assert identity["runtime_role"] == "fip_user"
+        assert identity["rolcanlogin"] is True
+        assert identity["rolsuper"] is False
+        assert identity["rolcreatedb"] is False
+        assert identity["rolcreaterole"] is False
+        assert identity["rolreplication"] is False
+        assert identity["rolbypassrls"] is False
+        assert identity["database_owner"] != "fip_user"
+        assert identity["schema_owner"] != "fip_user"
+        assert identity["run_owner"] != "fip_user"
+        assert identity["event_owner"] != "fip_user"
+        assert identity["can_assume_migration_role"] is False
+        assert identity["can_create_database_objects"] is False
+        assert identity["can_create_schema_objects"] is False
+        assert identity["can_read_runs"] is True
+        assert identity["can_insert_runs"] is True
+        assert identity["can_update_runs"] is False
+        assert identity["can_delete_runs"] is False
+        assert identity["can_truncate_runs"] is False
+        assert identity["can_create_run_triggers"] is False
+        assert identity["can_reference_runs"] is False
+        assert identity["can_read_events"] is True
+        assert identity["can_insert_events"] is True
+        assert identity["can_update_events"] is False
+        assert identity["can_delete_events"] is False
+        assert identity["can_truncate_events"] is False
+        assert identity["can_create_event_triggers"] is False
+        assert identity["can_reference_events"] is False
+
+        owned_relations = await session.scalar(
+            text(
+                """
+                SELECT count(*)
+                  FROM pg_class AS relation
+                  JOIN pg_namespace AS namespace
+                    ON namespace.oid = relation.relnamespace
+                 WHERE left(namespace.nspname, 3) <> 'pg_'
+                   AND namespace.nspname <> 'information_schema'
+                   AND relation.relowner = (
+                       SELECT oid FROM pg_roles WHERE rolname = current_user
+                   )
+                """
+            )
+        )
+        owned_functions = await session.scalar(
+            text(
+                """
+                SELECT count(*)
+                  FROM pg_proc AS procedure
+                  JOIN pg_namespace AS namespace
+                    ON namespace.oid = procedure.pronamespace
+                 WHERE left(namespace.nspname, 3) <> 'pg_'
+                   AND namespace.nspname <> 'information_schema'
+                   AND procedure.proowner = (
+                       SELECT oid FROM pg_roles WHERE rolname = current_user
+                   )
+                """
+            )
+        )
+        assert owned_relations == 0
+        assert owned_functions == 0
+
+        for table_name in (
+            "fiscal_period_close_runs",
+            "fiscal_period_close_run_events",
+        ):
+            statements = (
+                f"UPDATE public.{table_name} SET updated_at = updated_at WHERE FALSE",
+                f"DELETE FROM public.{table_name} WHERE FALSE",
+                f"TRUNCATE TABLE public.{table_name}",
+                f"ALTER TABLE public.{table_name} DISABLE TRIGGER ALL",
+            )
+            for statement in statements:
+                with pytest.raises(DBAPIError) as denied:
+                    async with session.begin_nested():
+                        await session.execute(text(statement))
+                assert getattr(denied.value.orig, "sqlstate", None) == "42501"

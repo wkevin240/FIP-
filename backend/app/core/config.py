@@ -10,7 +10,10 @@ class Settings(BaseSettings):
 
     POSTGRES_SERVER: str = "localhost"
     POSTGRES_USER: str = "fip_user"
-    POSTGRES_PASSWORD: str
+    POSTGRES_PASSWORD: str | None = None
+    # Only the Alembic/maintenance process receives these credentials.
+    POSTGRES_MIGRATION_USER: str | None = None
+    POSTGRES_MIGRATION_PASSWORD: str | None = None
     POSTGRES_DB: str = "fip_db"
     POSTGRES_PORT: str = "5432"
 
@@ -37,8 +40,38 @@ class Settings(BaseSettings):
 
     @property
     def async_database_uri(self) -> str:
+        """Connection URI used by the API/runtime identity."""
+        if not self.POSTGRES_PASSWORD:
+            raise ValueError("POSTGRES_PASSWORD is required for the API runtime")
         return (
             f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        )
+
+    @property
+    def async_migration_database_uri(self) -> str:
+        """Connection URI reserved for Alembic and controlled maintenance."""
+        if self.ENVIRONMENT == "production":
+            if not self.POSTGRES_MIGRATION_USER:
+                raise ValueError("POSTGRES_MIGRATION_USER is required for production migrations")
+            if self.POSTGRES_MIGRATION_USER == self.POSTGRES_USER:
+                raise ValueError("POSTGRES_MIGRATION_USER must differ from the runtime POSTGRES_USER")
+            if not self.POSTGRES_MIGRATION_PASSWORD:
+                raise ValueError("POSTGRES_MIGRATION_PASSWORD is required for production migrations")
+        if self.POSTGRES_MIGRATION_USER:
+            if not self.POSTGRES_MIGRATION_PASSWORD:
+                raise ValueError("POSTGRES_MIGRATION_PASSWORD is required when POSTGRES_MIGRATION_USER is set")
+            migration_user = self.POSTGRES_MIGRATION_USER
+            migration_password = self.POSTGRES_MIGRATION_PASSWORD
+        else:
+            if self.POSTGRES_MIGRATION_PASSWORD:
+                raise ValueError("POSTGRES_MIGRATION_USER is required when POSTGRES_MIGRATION_PASSWORD is set")
+            if not self.POSTGRES_PASSWORD:
+                raise ValueError("POSTGRES_PASSWORD is required when Alembic uses the runtime identity")
+            migration_user = self.POSTGRES_USER
+            migration_password = self.POSTGRES_PASSWORD
+        return (
+            f"postgresql+asyncpg://{migration_user}:{migration_password}"
             f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
         )
 

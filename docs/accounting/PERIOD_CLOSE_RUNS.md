@@ -53,8 +53,12 @@ them and provide a reason. Rejection is allowed with a mandatory reason.
 - The database enforces active tenant membership, creator/reviewer role
   boundaries, actor separation, event sequence, approval prerequisites and
   append-only UPDATE/DELETE/TRUNCATE protection.
-- Run and event tables are granted SELECT/INSERT to fip_user and deny UPDATE,
-  DELETE and TRUNCATE.
+- Run and event tables are granted SELECT/INSERT to the non-owner runtime role
+  `fip_user` and deny UPDATE, DELETE and TRUNCATE. This grant is meaningful only
+  when the API role does not own the tables, schema or database and is not a
+  member of the migration-owner role. Migration `20261201_0058` verifies those
+  conditions and removes PUBLIC access; CI runs migrations and API tests through
+  separate `fip_migrator` and `fip_user` identities.
 - AuditLog events are appended in the same transaction as run creation and
   decisions.
 
@@ -257,3 +261,22 @@ concurrency/integrity control, not an OHADA or tax rule. The database owner
 and the trusted application database role remain privileged infrastructure
 boundaries; this guard specifically prevents a stale approved run from being
 closed through a direct event insert.
+
+
+## PostgreSQL runtime and migration identities
+
+The API connects with `POSTGRES_USER` / `POSTGRES_PASSWORD`. Alembic connects
+with `POSTGRES_MIGRATION_USER` / `POSTGRES_MIGRATION_PASSWORD` through a
+separate URL. Only the Alembic/maintenance process needs the migration
+credentials; the API process must not receive them, and the migration process
+does not need the runtime password.
+
+Migration `20261201_0058` validates this boundary and fails closed when the
+database does not meet it. It does not create roles or generate credentials.
+Provision the two roles through the database operator and a secret manager
+before applying the migration. See
+[PostgreSQL runtime-role separation](../architecture/POSTGRESQL_RUNTIME_ROLE.md)
+for fresh-install and existing-database procedures.
+
+The privilege hardening is intentionally monotonic: downgrading the schema
+migration does not re-grant PUBLIC access, runtime ownership or DDL privileges.

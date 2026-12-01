@@ -7,7 +7,10 @@ on:
 
 env:
   SECRET_KEY: "ci-only-signing-key-not-for-deployment-00000001"
-  POSTGRES_PASSWORD: "ci-only-database-password"
+  POSTGRES_USER: fip_user
+  POSTGRES_PASSWORD: "ci-only-runtime-password"
+  POSTGRES_MIGRATION_USER: fip_migrator
+  POSTGRES_MIGRATION_PASSWORD: "ci-only-database-password"
 
 permissions:
   contents: read
@@ -19,13 +22,13 @@ jobs:
       postgres:
         image: postgres:15
         env:
-          POSTGRES_USER: fip_user
+          POSTGRES_USER: postgres
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U fip_user -d fip_db"
+          --health-cmd "pg_isready -U postgres -d fip_db"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -35,6 +38,25 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+      - name: Bootstrap separate PostgreSQL migration and runtime roles
+        env:
+          PGPASSWORD: "ci-only-database-password"
+        run: |
+          psql -h localhost -p 5432 -U postgres -d fip_db -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE fip_migrator LOGIN PASSWORD 'ci-only-database-password'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+          CREATE ROLE fip_user LOGIN PASSWORD 'ci-only-runtime-password'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+          ALTER SCHEMA public OWNER TO fip_migrator;
+          GRANT CONNECT ON DATABASE fip_db TO fip_migrator, fip_user;
+          REVOKE CREATE ON DATABASE fip_db FROM PUBLIC, fip_user;
+          GRANT USAGE ON SCHEMA public TO fip_user;
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+          ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO fip_user;
+          ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
+            GRANT USAGE, SELECT ON SEQUENCES TO fip_user;
+          SQL
       - name: Install project dependencies
         run: |
           python -m pip install --upgrade pip
@@ -52,7 +74,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: alembic upgrade head
       - name: Verify balance-sheet PostgreSQL invariants
@@ -60,7 +82,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_balance_sheet_postgres_integrity.py
       - name: Verify audit-log PostgreSQL invariants
@@ -68,7 +90,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_audit_log_postgres_integrity.py
       - name: Verify ledger PostgreSQL invariants
@@ -76,7 +98,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_ledger_postgres_integrity.py
       - name: Verify ledger provenance PostgreSQL invariants
@@ -84,7 +106,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_ledger_provenance_postgres_integrity.py
       - name: Verify posted journal PostgreSQL invariants
@@ -92,7 +114,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_balance_postgres_integrity.py
       - name: Verify fiscal-period PostgreSQL invariants
@@ -100,7 +122,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_fiscal_period_postgres_integrity.py
       - name: Verify journal fiscal-period PostgreSQL invariants
@@ -108,7 +130,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_fiscal_period_postgres_integrity.py
       - name: Verify journal-entry date PostgreSQL invariants
@@ -116,7 +138,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_entry_date_postgres_integrity.py
       - name: Verify account hierarchy PostgreSQL invariants
@@ -124,7 +146,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_account_hierarchy_postgres_integrity.py
       - name: Verify journal-entry-line account tenant PostgreSQL invariants
@@ -132,7 +154,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_entry_line_account_tenant_postgres_integrity.py
       - name: Verify fiscal-year PostgreSQL invariants
@@ -140,7 +162,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_fiscal_year_postgres_integrity.py
       - name: Verify journal reversal tenant PostgreSQL invariants
@@ -148,7 +170,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_reversal_tenant_postgres_integrity.py
       - name: Verify journal reversal status PostgreSQL invariants
@@ -156,7 +178,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_reversal_status_postgres_integrity.py
       - name: Verify posted journal metadata PostgreSQL invariants
@@ -164,7 +186,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_posted_metadata_postgres_integrity.py
       - name: Verify journal creator segregation PostgreSQL invariants
@@ -172,7 +194,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_journal_creator_segregation_postgres_integrity.py
       - name: Verify accounting journal API PostgreSQL contract
@@ -180,7 +202,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_accounting_api_postgres.py
       - name: Verify ledger reporting PostgreSQL contract
@@ -188,7 +210,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_ledger_reporting_postgres.py
       - name: Verify customer PostgreSQL invariants
@@ -196,7 +218,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_postgres_integrity.py
       - name: Verify customer invoice PostgreSQL invariants
@@ -204,7 +226,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_invoice_postgres_integrity.py
       - name: Verify customer invoice journal provenance PostgreSQL contract
@@ -212,7 +234,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_invoice_journal_provenance_postgres.py
       - name: Verify customer invoice journal void lifecycle PostgreSQL contract
@@ -220,7 +242,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_invoice_journal_void_lifecycle_postgres.py
       - name: Verify customer receipt allocation PostgreSQL invariants
@@ -228,7 +250,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_receipt_postgres_integrity.py
       - name: Verify bank statement import PostgreSQL invariants
@@ -236,7 +258,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_bank_statement_import_postgres_integrity.py
       - name: Verify fiscal-period close checklist PostgreSQL contract
@@ -244,7 +266,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_fiscal_period_close_checklist_postgres.py
       - name: Verify persisted period-close run PostgreSQL contract
@@ -252,7 +274,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_fiscal_period_close_run_postgres.py
       - name: Verify customer receipt bank matching PostgreSQL contract
@@ -260,7 +282,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py -k "not ledger_link"
       - name: Verify reconciliation-to-ledger provenance PostgreSQL contract
@@ -268,7 +290,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py -k ledger_link
       - name: Verify supplier invoice and payment PostgreSQL contracts
@@ -276,7 +298,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: |
           pytest -q \
@@ -293,7 +315,7 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: |
           alembic downgrade 20261129_0030
@@ -303,6 +325,6 @@ jobs:
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: fip_user
-          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_PASSWORD: "ci-only-runtime-password"
           POSTGRES_DB: fip_db
         run: alembic check
