@@ -21,7 +21,6 @@ def upgrade() -> None:
         "customer_invoice_journal_entries",
         sa.Column("version_number", sa.Integer(), nullable=False, server_default="1"),
     )
-    op.alter_column("customer_invoice_journal_entries", "version_number", server_default=None)
     op.drop_constraint(
         "uq_customer_invoice_journal_entries_org_invoice",
         "customer_invoice_journal_entries",
