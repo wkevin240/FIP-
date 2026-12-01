@@ -10,7 +10,8 @@ least-privilege function ACLs instead of restoring PUBLIC EXECUTE.
 from typing import Sequence, Union
 
 from alembic import op
-from sqlalchemy import literal
+
+from app.db.migration_runtime_role import configured_runtime_role_sql
 
 
 revision: str = "20261201_0059"
@@ -32,25 +33,6 @@ _RUNTIME_TRIGGER_HELPERS = (
     "public.fip_assert_journal_reversal_pair_integrity(text, text)",
     "public.fip_assert_journal_ledger_postings_match(text, text)",
 )
-
-
-def _configured_runtime_role() -> tuple[str, str, str]:
-    """Return the configured runtime role as a safely quoted SQL identifier/literal."""
-    runtime_role = op.get_context().config.attributes.get("fip_runtime_role")
-    if not isinstance(runtime_role, str) or not runtime_role or runtime_role != runtime_role.strip():
-        raise RuntimeError(
-            "Alembic must receive the configured API role through POSTGRES_USER"
-        )
-
-    dialect = op.get_bind().dialect
-    identifier = dialect.identifier_preparer.quote(runtime_role)
-    role_literal = str(
-        literal(runtime_role).compile(
-            dialect=dialect,
-            compile_kwargs={"literal_binds": True},
-        )
-    )
-    return runtime_role, identifier, role_literal
 
 
 def _assert_dedicated_migration_identity(runtime_role_literal: str) -> None:
@@ -105,7 +87,7 @@ def _assert_dedicated_migration_identity(runtime_role_literal: str) -> None:
                OR v_runtime_role.rolcreaterole
                OR v_runtime_role.rolreplication
                OR v_runtime_role.rolbypassrls
-               OR pg_has_role(v_runtime_role_name, current_user, 'MEMBER') THEN
+               OR pg_has_role(v_runtime_role_name::name, current_user::text, 'MEMBER') THEN
                 RAISE EXCEPTION
                     'Configured API runtime role % is not distinct and least-privileged',
                     v_runtime_role_name
@@ -121,7 +103,7 @@ def _apply_function_acl_policy() -> None:
     # With no FOR ROLE clause, PostgreSQL applies this default-ACL change to
     # the current migration role. The identity guard above ensures this is the
     # dedicated non-superuser Alembic login, not a SET ROLE or superuser session.
-    _, runtime_role_identifier, runtime_role_literal = _configured_runtime_role()
+    _, runtime_role_identifier, runtime_role_literal = configured_runtime_role_sql()
     _assert_dedicated_migration_identity(runtime_role_literal)
     op.execute(
         "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
