@@ -182,7 +182,8 @@ async def collect_runtime_database_inventory(
     routines = await _fetch_rows(
         connection,
         """
-        SELECT namespace.nspname AS schema_name,
+        SELECT procedure.oid AS routine_oid,
+               namespace.nspname AS schema_name,
                procedure.proname AS routine_name,
                pg_get_userbyid(procedure.proowner) AS owner_role,
                pg_has_role(current_user, procedure.proowner, 'MEMBER') AS member_of_owner,
@@ -202,6 +203,48 @@ async def collect_runtime_database_inventory(
          ORDER BY namespace.nspname, procedure.proname
         """,
         {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    trigger_routines = await _fetch_rows(
+        connection,
+        """
+        SELECT trigger_row.tgfoid AS routine_oid,
+               namespace.nspname AS table_schema,
+               relation.relname AS table_name,
+               trigger_row.tgname AS trigger_name,
+               trigger_row.tgisinternal AS is_internal,
+               has_table_privilege(current_user, relation.oid, 'INSERT') AS can_insert,
+               has_table_privilege(current_user, relation.oid, 'UPDATE') AS can_update,
+               has_table_privilege(current_user, relation.oid, 'DELETE') AS can_delete,
+               has_table_privilege(current_user, relation.oid, 'TRUNCATE') AS can_truncate
+          FROM pg_trigger AS trigger_row
+          JOIN pg_class AS relation
+            ON relation.oid = trigger_row.tgrelid
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname !~ :system_schema_pattern
+           AND namespace.nspname <> 'information_schema'
+           AND (
+               has_table_privilege(current_user, relation.oid, 'INSERT')
+               OR has_table_privilege(current_user, relation.oid, 'UPDATE')
+               OR has_table_privilege(current_user, relation.oid, 'DELETE')
+               OR has_table_privilege(current_user, relation.oid, 'TRUNCATE')
+           )
+         ORDER BY namespace.nspname, relation.relname, trigger_row.tgname
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    event_trigger_routines = await _fetch_rows(
+        connection,
+        """
+        SELECT event_trigger.evtfoid AS routine_oid,
+               event_trigger.evtname AS event_trigger_name,
+               event_trigger.evtenabled AS enabled_mode
+          FROM pg_event_trigger AS event_trigger
+         WHERE event_trigger.evtenabled IN ('O', 'A')
+         ORDER BY event_trigger.evtname
+        """,
     )
 
     types = await _fetch_rows(
@@ -274,6 +317,78 @@ async def collect_runtime_database_inventory(
         """,
     )
 
+    default_function_privileges = await _fetch_rows(
+        connection,
+        """
+        WITH creator_schemas AS (
+            SELECT role.oid AS owner_oid,
+                   role.rolname AS owner_role,
+                   namespace.oid AS schema_oid,
+                   namespace.nspname AS schema_name
+              FROM pg_roles AS role
+              CROSS JOIN pg_namespace AS namespace
+             WHERE role.rolname !~ '^pg_'
+               AND NOT role.rolsuper
+               AND namespace.nspname !~ :system_schema_pattern
+               AND namespace.nspname <> 'information_schema'
+               AND has_schema_privilege(role.oid, namespace.oid, 'CREATE')
+               AND has_schema_privilege(current_user, namespace.oid, 'USAGE')
+        ),
+        effective_defaults AS (
+            SELECT creator.owner_role,
+                   creator.schema_name,
+                   creator.owner_oid,
+                   (
+                       COALESCE(
+                           global_acl.defaclacl,
+                           acldefault('f', creator.owner_oid)
+                       )
+                       || COALESCE(schema_acl.defaclacl, ARRAY[]::aclitem[])
+                   ) AS effective_acl,
+                   global_acl.defaclrole IS NOT NULL AS has_global_default_acl,
+                   schema_acl.defaclrole IS NOT NULL AS has_schema_default_acl,
+                   pg_has_role(
+                       current_user, creator.owner_oid, 'MEMBER'
+                   ) AS member_of_owner
+              FROM creator_schemas AS creator
+              LEFT JOIN pg_default_acl AS global_acl
+                ON global_acl.defaclrole = creator.owner_oid
+               AND global_acl.defaclnamespace = 0
+               AND global_acl.defaclobjtype = 'f'
+              LEFT JOIN pg_default_acl AS schema_acl
+                ON schema_acl.defaclrole = creator.owner_oid
+               AND schema_acl.defaclnamespace = creator.schema_oid
+               AND schema_acl.defaclobjtype = 'f'
+        )
+        SELECT defaults.owner_role,
+               defaults.schema_name,
+               CASE
+                   WHEN expanded_acl.grantee = 0 THEN 'PUBLIC'
+                   ELSE grantee.rolname
+               END AS grantee,
+               expanded_acl.privilege_type,
+               expanded_acl.is_grantable,
+               defaults.has_global_default_acl,
+               defaults.has_schema_default_acl,
+               defaults.member_of_owner
+          FROM effective_defaults AS defaults
+          CROSS JOIN LATERAL aclexplode(defaults.effective_acl) AS expanded_acl
+          LEFT JOIN pg_roles AS grantee
+            ON grantee.oid = expanded_acl.grantee
+         WHERE expanded_acl.privilege_type = 'EXECUTE'
+           AND CASE
+                   WHEN expanded_acl.grantee = 0 THEN TRUE
+                   ELSE pg_has_role(
+                       current_user, expanded_acl.grantee, 'MEMBER'
+                   )
+               END
+         ORDER BY defaults.schema_name,
+                  defaults.owner_role,
+                  3
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
     protected_tables = await _fetch_rows(
         connection,
         """
@@ -309,11 +424,164 @@ async def collect_runtime_database_inventory(
         "relations": relations,
         "sequences": sequences,
         "routines": routines,
+        "trigger_routines": trigger_routines,
+        "event_trigger_routines": event_trigger_routines,
         "types": types,
         "extensions": extensions,
         "default_privileges": default_privileges,
+        "default_function_privileges": default_function_privileges,
         "protected_tables": protected_tables,
     }
+
+
+def _parse_search_path_setting(proconfig: Any) -> list[str] | None:
+    """Parse a routine's stored search_path setting without guessing on malformed input."""
+    values: list[str] = []
+    for setting in proconfig or []:
+        key, separator, value = str(setting).partition("=")
+        if separator and key.strip().lower() == "search_path":
+            values.append(value.strip())
+    if len(values) != 1 or not values[0]:
+        return None
+
+    raw = values[0]
+    parts: list[str] = []
+    current: list[str] = []
+    quoted = False
+    index = 0
+    while index < len(raw):
+        character = raw[index]
+        if character == '"':
+            current.append(character)
+            if quoted and index + 1 < len(raw) and raw[index + 1] == '"':
+                current.append(raw[index + 1])
+                index += 2
+                continue
+            quoted = not quoted
+        elif character == "," and not quoted:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(character)
+        index += 1
+
+    if quoted:
+        return None
+    parts.append("".join(current).strip())
+
+    tokens: list[str] = []
+    for part in parts:
+        if not part:
+            return None
+        if part.startswith('"'):
+            if not part.endswith('"') or len(part) < 2:
+                return None
+            inner = part[1:-1]
+            identifier: list[str] = []
+            cursor = 0
+            while cursor < len(inner):
+                if inner[cursor] == '"':
+                    if cursor + 1 >= len(inner) or inner[cursor + 1] != '"':
+                        return None
+                    identifier.append('"')
+                    cursor += 2
+                else:
+                    identifier.append(inner[cursor])
+                    cursor += 1
+            token = "".join(identifier)
+        else:
+            if '"' in part:
+                return None
+            token = part.lower()
+        if not token:
+            return None
+        tokens.append(token)
+    return tokens
+
+
+def _security_definer_search_path_findings(
+    routine: dict[str, Any],
+    *,
+    schemas: dict[str, dict[str, Any]],
+    current_role: str | None,
+) -> list[tuple[str, str, str]]:
+    """Return conservative findings for an executable SECURITY DEFINER routine."""
+    tokens = _parse_search_path_setting(routine.get("proconfig"))
+    if tokens is None:
+        return [
+            (
+                "SECURITY_DEFINER_UNPINNED_SEARCH_PATH",
+                "critical",
+                "The executable SECURITY DEFINER routine has no single parseable function-level search_path",
+            )
+        ]
+
+    unsafe_reasons: list[str] = []
+    if "pg_catalog" in tokens and (
+        tokens[0] != "pg_catalog" or tokens.count("pg_catalog") != 1
+    ):
+        unsafe_reasons.append("when explicitly listed, pg_catalog must appear exactly once and first")
+    if not tokens or tokens[-1] != "pg_temp" or tokens.count("pg_temp") != 1:
+        unsafe_reasons.append("pg_temp must appear exactly once and last")
+    if any(
+        token in {"public", "$user"}
+        or token.startswith("pg_temp_")
+        or (token.startswith("pg_") and token not in {"pg_catalog", "pg_temp"})
+        for token in tokens
+    ):
+        unsafe_reasons.append("public, $user and other pg_* schemas are not accepted in a SECURITY DEFINER search_path")
+
+    if unsafe_reasons:
+        return [
+            (
+                "SECURITY_DEFINER_UNSAFE_SEARCH_PATH",
+                "critical",
+                "; ".join(unsafe_reasons),
+            )
+        ]
+
+    custom_schemas = [token for token in tokens if token not in {"pg_catalog", "pg_temp"}]
+    review_schemas: list[str] = []
+    for schema_name in custom_schemas:
+        schema = schemas.get(schema_name)
+        if schema is None:
+            return [
+                (
+                    "SECURITY_DEFINER_SEARCH_PATH_SCHEMA_MISSING",
+                    "critical",
+                    f"The function search_path references non-system schema {schema_name!r}, which is absent from the inventory",
+                )
+            ]
+        if (
+            schema.get("can_create") is True
+            or schema.get("owner_role") == current_role
+            or schema.get("member_of_owner") is True
+        ):
+            return [
+                (
+                    "SECURITY_DEFINER_WRITABLE_SEARCH_PATH",
+                    "critical",
+                    f"The runtime role can create objects in or assume ownership of search_path schema {schema_name!r}",
+                )
+            ]
+        review_schemas.append(schema_name)
+
+    if review_schemas:
+        return [
+            (
+                "SECURITY_DEFINER_CUSTOM_SCHEMA_REVIEW",
+                "warning",
+                "Review the function body and all CREATE grants on trusted search_path schemas: "
+                + ", ".join(review_schemas),
+            )
+        ]
+    return [
+        (
+            "SECURITY_DEFINER_EXECUTABLE",
+            "warning",
+            "A SECURITY DEFINER routine is executable by the runtime role; review its body and owner even though its search_path is pinned to pg_catalog, pg_temp",
+        )
+    ]
 
 
 def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
@@ -463,6 +731,21 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 object_name=name,
             )
 
+    schemas_by_name = {
+        schema["schema_name"]: schema
+        for schema in inventory.get("schemas", [])
+    }
+    trigger_contexts: dict[int, list[str]] = {}
+    for trigger in inventory.get("trigger_routines", []):
+        trigger_contexts.setdefault(trigger["routine_oid"], []).append(
+            f'{trigger["table_schema"]}.{trigger["table_name"]}.{trigger["trigger_name"]}'
+        )
+    event_trigger_contexts: dict[int, list[str]] = {}
+    for event_trigger in inventory.get("event_trigger_routines", []):
+        event_trigger_contexts.setdefault(event_trigger["routine_oid"], []).append(
+            event_trigger["event_trigger_name"]
+        )
+
     for routine in inventory.get("routines", []):
         name = f'{routine["schema_name"]}.{routine["routine_name"]}'
         if routine.get("owner_role") == current_role or routine.get("member_of_owner") is True:
@@ -471,22 +754,36 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 "The runtime role owns or can assume the routine owner role",
                 object_name=name,
             )
-        if (
-            routine.get("security_definer") is True
-            and routine.get("executable_by_runtime") is True
+        directly_executable = (
+            routine.get("executable_by_runtime") is True
             and routine.get("return_type") not in {"trigger", "event_trigger"}
+        )
+        routine_oid = routine.get("routine_oid")
+        trigger_sources = trigger_contexts.get(routine_oid, [])
+        event_trigger_sources = event_trigger_contexts.get(routine_oid, [])
+        if routine.get("security_definer") is True and (
+            directly_executable or trigger_sources or event_trigger_sources
         ):
-            config = routine.get("proconfig") or []
-            has_search_path = any(str(item).lower().startswith("search_path=") for item in config)
-            add(
-                "SECURITY_DEFINER_EXECUTABLE",
-                (
-                    "A SECURITY DEFINER routine is executable by the runtime role; review its owner, "
-                    "body and fixed search_path"
-                ),
-                severity="warning" if has_search_path else "critical",
-                object_name=name,
+            path_findings = _security_definer_search_path_findings(
+                routine,
+                schemas=schemas_by_name,
+                current_role=current_role,
             )
+            invocation_contexts = []
+            if directly_executable:
+                invocation_contexts.append("directly executable by the runtime role")
+            if trigger_sources:
+                invocation_contexts.append(
+                    "invoked by DML triggers on " + ", ".join(trigger_sources)
+                )
+            if event_trigger_sources:
+                invocation_contexts.append(
+                    "invoked by enabled event triggers " + ", ".join(event_trigger_sources)
+                )
+            for code, severity, detail in path_findings:
+                if trigger_sources or event_trigger_sources:
+                    detail = detail + "; reachability: " + "; ".join(invocation_contexts)
+                add(code, detail, severity=severity, object_name=name)
 
     for item in inventory.get("types", []):
         if item.get("owner_role") == current_role or item.get("member_of_owner") is True:
@@ -518,6 +815,25 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 f'{"tables" if grant["object_type"] == "r" else "sequences"}'
             ),
             object_name=f'{grant["schema_name"]} (owner: {grant["owner_role"]})',
+        )
+
+    for grant in inventory.get("default_function_privileges", []):
+        object_name = f'{grant["schema_name"]} (creator: {grant["owner_role"]})'
+        if grant.get("member_of_owner") is True:
+            add(
+                "DEFAULT_FUNCTION_OWNER_ACCESS",
+                "The runtime role can assume the role that creates future routines in this schema",
+                object_name=object_name,
+            )
+        grantee = grant.get("grantee", "unknown role")
+        add(
+            "DEFAULT_FUNCTION_EXECUTE",
+            (
+                f'Future functions/procedures created by {grant["owner_role"]} '
+                f'in schema {grant["schema_name"]} grant EXECUTE to {grantee}'
+            ),
+            severity="warning",
+            object_name=object_name,
         )
 
     protected = {row["table_name"]: row for row in inventory.get("protected_tables", [])}
@@ -576,6 +892,9 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             "extensions": len(inventory.get("extensions", [])),
             "role_memberships": len(inventory.get("memberships", [])),
             "dangerous_default_privileges": len(inventory.get("default_privileges", [])),
+            "default_function_execute_grants": len(inventory.get("default_function_privileges", [])),
+            "runtime_reachable_triggers": len(inventory.get("trigger_routines", [])),
+            "enabled_event_triggers": len(inventory.get("event_trigger_routines", [])),
         },
         "findings": findings,
     }
@@ -619,7 +938,10 @@ def _render_text(report: dict[str, Any]) -> str:
             "Inventory: "
             f'{summary["schemas"]} schemas, {summary["relations"]} relations, '
             f'{summary["sequences"]} sequences, {summary["routines"]} routines, '
-            f'{summary["extensions"]} extensions'
+            f'{summary["extensions"]} extensions, '
+            f'{summary["default_function_execute_grants"]} future function EXECUTE grants, '
+            f'{summary["runtime_reachable_triggers"]} runtime-reachable table triggers, '
+            f'{summary["enabled_event_triggers"]} enabled event triggers'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
