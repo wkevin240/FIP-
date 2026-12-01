@@ -45,8 +45,12 @@ def _assert_dedicated_migration_identity() -> None:
               FROM pg_roles
              WHERE rolname = current_user;
 
-            IF NOT FOUND
-               OR current_user IS DISTINCT FROM session_user
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Current migration role was not found'
+                    USING ERRCODE = '42501';
+            END IF;
+
+            IF current_user IS DISTINCT FROM session_user
                OR NOT v_role.rolcanlogin
                OR v_role.rolsuper
                OR v_role.rolcreatedb
