@@ -86,7 +86,8 @@ Each slice must reuse the existing ledger, tenant, audit and calculation boundar
 
 - [ ] Fixed-asset lifecycle and depreciation calculation boundary
 - [ ] Inventory movement and valuation boundary
-- [ ] Treasury cash position and cash forecasting primitives
+- [x] Read-only latest imported statement-balance position per active bank account and currency, with explicit missing/ambiguous coverage (branch-level; not bank-confirmed or forecast)
+- [ ] Cash forecasting primitives
 - [ ] Financial statement foundation: P&L, balance sheet and cash-flow projections where source coverage is sufficient
 - [ ] Tax-rule model: jurisdiction, authority, tax type, legal reference, effective dates, version and provenance
 - [ ] First verified Cameroon tax rules only after official-source review

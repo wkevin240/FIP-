@@ -18,6 +18,7 @@ from app.api.v1.suppliers import router as suppliers_router
 from app.api.v1.supplier_invoices import router as supplier_invoices_router
 from app.api.v1.supplier_payments import router as supplier_payments_router
 from app.api.v1.treasury.bank_accounts import router as treasury_bank_accounts_router
+from app.api.v1.treasury.cash_position import router as treasury_cash_position_router
 from app.api.v1.treasury.bank_statement_imports import router as bank_statement_imports_router
 from app.api.v1.treasury.customer_receipt_matching import router as customer_receipt_matching_router
 from app.api.v1.treasury.customer_receipt_reconciliation import router as customer_receipt_reconciliation_router
@@ -48,6 +49,11 @@ api_router.include_router(
     treasury_bank_accounts_router,
     prefix="/treasury/bank-accounts",
     tags=["Treasury - Bank Accounts"],
+)
+api_router.include_router(
+    treasury_cash_position_router,
+    prefix="/treasury/cash-position",
+    tags=["Treasury - Cash Position"],
 )
 api_router.include_router(
     bank_statement_imports_router,
