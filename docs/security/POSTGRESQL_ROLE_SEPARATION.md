@@ -178,6 +178,7 @@ only `public`. It reports:
 - database and schema ownership plus effective CREATE privileges;
 - relation, routine, type and extension ownership;
 - effective TRUNCATE/TRIGGER rights on relations and UPDATE rights on sequences;
+- direct EXECUTE privileges on trigger-only entry points, which are critical findings;
 - dangerous default ACL grants to the runtime role or PUBLIC;
 - effective default EXECUTE grants for future functions/procedures, including PostgreSQL's
   built-in PUBLIC EXECUTE default when no global function default ACL exists;
