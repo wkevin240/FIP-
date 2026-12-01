@@ -196,10 +196,10 @@ The default mode preserves the discovery workflow: warnings are printed but do
 not fail the command. Use `--strict` in a release/deployment gate. Strict mode
 does not whitelist warning codes or suppress findings; every warning blocks
 until its underlying database condition is resolved and the preflight is rerun.
-The current CI database has a documented future-function EXECUTE warning for
-`fip_migrator`; therefore a strict run is expected to return 1 until a DBA
-reviews and remediates that default ACL. Do not convert that warning into an
-automatic approval merely to make the gate green.
+Migration `20261201_0059` removes the future-function PUBLIC EXECUTE default for
+the dedicated Alembic login. The CI workflow now runs the strict command
+directly, so any remaining warning or critical finding fails the job. Unit
+tests separately verify that strict mode returns 1 when a warning is present.
 
 A `PASS_WITH_WARNINGS` result is not an automatic approval. In particular,
 review every future-function EXECUTE grant and every executable
