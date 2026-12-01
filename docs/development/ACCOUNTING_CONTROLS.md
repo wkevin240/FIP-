@@ -24,15 +24,17 @@ Posting creates one immutable `LedgerPosting` per journal line and changes the j
 
 Financial commands carry an idempotency key scoped to the organisation. Reusing a key with a different canonical request payload is rejected with a conflict. This prevents retrying an API request from silently creating a second financial event.
 
+For journal reversals, the key is also bound to the target original journal through the persisted `reversal_of_id`. A retry against the same original returns the existing reversal only when the request hash matches, the reversal is `POSTED`, and the original is `REVERSED`. Reusing the key against another original journal, an ordinary journal, or a changed reversal payload returns HTTP 409. This makes a retry after the successful status transition deterministic without allowing an unrelated reversal to be returned.
+
 ## Reversal
 
 A posted entry is never edited to undo its financial effect. The reversal command creates a new journal entry with the debit and credit sides swapped, posts that entry, and links it to the original through `reversal_of_id`.
 
 Reversal creation, reversal ledger posting and marking the original entry `REVERSED` are committed as one database transaction. If a database integrity error occurs, the transaction is rolled back rather than leaving a posted reversal without the corresponding lifecycle update on the original entry.
 
-Only one reversal is allowed for an original entry. A reversal requires an open fiscal period and a date inside that period. The original entry is then marked `REVERSED` for lifecycle visibility; its original ledger postings remain intact.
+Only one reversal is allowed for an original entry. A reversal requires an open fiscal period and a date inside that same period. The original entry is then marked `REVERSED` for lifecycle visibility; its original ledger postings remain intact. The reversal actor must differ from the original journal creator, and the operation writes a durable `JOURNAL_ENTRY_REVERSED` AuditLog event in the same transaction.
 
-The current implementation intentionally does not pretend that reversal approval, segregation of duties, durable audit events, or cross-period reversal policy are complete. Those are separate control layers still required for production accounting operations.
+The current command posts the reversal immediately; it does not yet provide a separate maker-checker approval step for posted-journal reversals. Cross-period reversal and correction policy also remain unsupported and require a separately approved accounting policy before implementation.
 
 ## Period closing
 
