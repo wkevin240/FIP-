@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit.audit_context import AuditContext
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.customer_invoice_journal_entry import CustomerInvoiceJournalEntry
 from app.models.customer_invoice_journal_entry_void_event import CustomerInvoiceJournalEntryVoidEvent
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
@@ -239,6 +240,23 @@ class CustomerInvoiceService:
         invoice_id: str,
         mapping: CustomerInvoiceAccountingEntryCreate,
     ):
+        invoice_snapshot = await self.repository.get(organization_id, invoice_id)
+        if invoice_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+
+        # Keep the same lock order as posting and void-event database triggers:
+        # fiscal period -> journal -> invoice -> source link.
+        period = await self.session.scalar(
+            select(FiscalPeriod)
+            .where(
+                FiscalPeriod.organization_id == organization_id,
+                FiscalPeriod.id == mapping.fiscal_period_id,
+            )
+            .with_for_update()
+        )
+        if period is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fiscal period not found")
+
         invoice = await self.repository.get_for_update(organization_id, invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
@@ -499,7 +517,26 @@ class CustomerInvoiceService:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice journal version not found")
 
-        # Match the database trigger lock order: journal -> invoice -> immutable source link.
+        # Match the database trigger and posting lock order: period -> journal -> invoice -> source link.
+        journal_period_id = await self.session.scalar(
+            select(JournalEntry.fiscal_period_id).where(
+                JournalEntry.organization_id == organization_id,
+                JournalEntry.id == source_ref.journal_entry_id,
+            )
+        )
+        if journal_period_id is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Linked journal entry is missing")
+        period = await self.session.scalar(
+            select(FiscalPeriod)
+            .where(
+                FiscalPeriod.organization_id == organization_id,
+                FiscalPeriod.id == journal_period_id,
+            )
+            .with_for_update()
+        )
+        if period is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Linked journal fiscal period is missing")
+
         journal = await self.session.scalar(
             select(JournalEntry)
             .where(
