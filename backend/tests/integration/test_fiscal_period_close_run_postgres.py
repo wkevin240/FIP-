@@ -1673,3 +1673,177 @@ async def test_database_rejects_close_event_after_source_revision_and_ledger_gat
             {"org": organization_id, "period": period_id},
         )
         assert period_status == "OPEN"
+
+@pytest.mark.asyncio
+async def test_source_revision_invalidates_unchanged_snapshot_and_guards_bank_updates_after_close():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        organization_id = tenant["organization_id"]
+        suffix = uuid4().hex
+        ledger_account_id = f"close-run-revision-bank-ledger-{suffix}"
+        bank_account_id = f"close-run-revision-bank-account-{suffix}"
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active, account_type, level, path
+                ) VALUES (
+                    :id, :organization_id, :code, 'Close-run revision bank ledger',
+                    TRUE, 'ASSET', 1, '/BANK/'
+                )
+                """
+            ),
+            {
+                "id": ledger_account_id,
+                "organization_id": organization_id,
+                "code": f"R{suffix[:10].upper()}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO treasury_bank_accounts (
+                    id, organization_id, ledger_account_id, bank_name, account_name,
+                    currency_code, is_active, created_by
+                ) VALUES (
+                    :id, :organization_id, :ledger_account_id, 'Integration bank',
+                    'Revision fence account', 'XAF', TRUE, :created_by
+                )
+                """
+            ),
+            {
+                "id": bank_account_id,
+                "organization_id": organization_id,
+                "ledger_account_id": ledger_account_id,
+                "created_by": tenant["creator_id"],
+            },
+        )
+
+        statement = (
+            "external_id,transaction_date,value_date,amount,description,reference\\n"
+            "REVISION-FENCE-1,2026-12-10,,100.00,Original description,REVISION-FENCE-1\\n"
+        ).encode("utf-8")
+        imported = await BankStatementImportService(session).import_csv(
+            organization_id,
+            tenant["creator_id"],
+            bank_account_id,
+            f"revision-fence-import-{suffix}",
+            "revision-fence.csv",
+            statement,
+        )
+        transaction_id = await session.scalar(
+            text(
+                """
+                SELECT id FROM bank_transactions
+                 WHERE organization_id = :org
+                   AND source_import_id = :import_id
+                """
+            ),
+            {"org": organization_id, "import_id": imported["id"]},
+        )
+        assert transaction_id is not None
+
+        close_service = FiscalPeriodCloseRunService(session)
+        run = await close_service.create(
+            organization_id,
+            tenant["period_id"],
+            tenant["creator_id"],
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+        assert run.source_revision is not None
+
+        # The description is not part of the close checklist, so its canonical
+        # digest remains identical. The source revision must still invalidate
+        # the approval candidate.
+        await session.execute(
+            text(
+                """
+                UPDATE bank_transactions
+                   SET description = 'Corrected source description'
+                 WHERE organization_id = :org
+                   AND id = :transaction_id
+                """
+            ),
+            {"org": organization_id, "transaction_id": transaction_id},
+        )
+        current_revision = await session.scalar(
+            text(
+                "SELECT source_revision FROM fiscal_periods "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": organization_id, "period": tenant["period_id"]},
+        )
+        assert current_revision > run.source_revision
+
+        stale_candidate = await close_service.get(
+            organization_id, tenant["period_id"], run.id
+        )
+        assert stale_candidate.current_snapshot_sha256 == run.snapshot_sha256
+        assert stale_candidate.is_current is False
+
+        with pytest.raises(HTTPException) as stale_approval:
+            await close_service.decide(
+                organization_id,
+                tenant["period_id"],
+                run.id,
+                tenant["reviewer_id"],
+                FiscalPeriodCloseRunDecision(
+                    request_id=uuid4(),
+                    approve=True,
+                    reason="Reject approval after a source-only change",
+                    acknowledge_review_items=True,
+                ),
+            )
+        assert stale_approval.value.status_code == 409
+        stale_run = await close_service.get(
+            organization_id, tenant["period_id"], run.id
+        )
+        assert stale_run.status == "STALE"
+        assert stale_run.events[-1].event_type == "STALE"
+
+        fresh_run = await close_service.create(
+            organization_id,
+            tenant["period_id"],
+            tenant["creator_id"],
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+        approved = await close_service.decide(
+            organization_id,
+            tenant["period_id"],
+            fresh_run.id,
+            tenant["reviewer_id"],
+            FiscalPeriodCloseRunDecision(
+                request_id=uuid4(),
+                approve=True,
+                reason="Approve the current source revision",
+                acknowledge_review_items=True,
+            ),
+        )
+        assert approved.status == "APPROVED"
+        closed = await FiscalPeriodService(session).close_period(
+            organization_id, tenant["period_id"], tenant["owner_id"]
+        )
+        assert closed.status.value == "CLOSED"
+
+        for statement_sql in (
+            """
+            UPDATE bank_transactions
+               SET description = 'Post-close direct mutation'
+             WHERE organization_id = :org AND id = :transaction_id
+            """,
+            """
+            DELETE FROM bank_transactions
+             WHERE organization_id = :org AND id = :transaction_id
+            """,
+        ):
+            with pytest.raises(DBAPIError) as blocked:
+                async with session.begin_nested():
+                    await session.execute(
+                        text(statement_sql),
+                        {"org": organization_id, "transaction_id": transaction_id},
+                    )
+            assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+
