@@ -330,6 +330,7 @@ STALE event and remains is_current=false; a new run and independent approval
 are required. Direct insertion of a CLOSED period is rejected.
 Reopening does not reactivate the previous close run.
 Historical CLOSED runs remain readable but are not reported current after a later reopen/re-close cycle.
+Close runs receive a database-assigned per-period sequence under the period lock; the latest sequence, not timestamp tie-breaking, determines which run can close the period.
 This mandatory-close increment supersedes the earlier roadmap notes above that described the approved run as non-mandatory while AR/AP/Treasury source locks were incomplete.
 
 This increment does not introduce accounting cut-off rules, OHADA/SYSCOHADA
