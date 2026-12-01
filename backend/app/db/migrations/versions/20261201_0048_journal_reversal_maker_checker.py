@@ -237,11 +237,49 @@ def upgrade() -> None:
             v_event_type text;
             v_event_actor text;
             v_original_period_id text;
+            v_original_status text;
             v_reversal_status text;
             v_reversal_creator text;
             v_reversal_poster text;
         BEGIN
+            IF TG_OP = 'UPDATE'
+               AND NEW.reversal_of_id IS DISTINCT FROM OLD.reversal_of_id THEN
+                RAISE EXCEPTION 'A journal reversal source link is immutable'
+                    USING ERRCODE = '55000';
+            END IF;
+
             IF TG_OP = 'INSERT' AND NEW.reversal_of_id IS NOT NULL THEN
+                SELECT fiscal_period_id
+                  INTO v_original_period_id
+                  FROM journal_entries
+                 WHERE organization_id = NEW.organization_id
+                   AND id = NEW.reversal_of_id;
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Original journal entry for reversal was not found'
+                        USING ERRCODE = '23503';
+                END IF;
+
+                PERFORM 1
+                  FROM fiscal_periods
+                 WHERE organization_id = NEW.organization_id
+                   AND id = v_original_period_id
+                 FOR UPDATE;
+                IF NOT FOUND OR NEW.fiscal_period_id IS DISTINCT FROM v_original_period_id THEN
+                    RAISE EXCEPTION 'A reversal journal must remain in the original fiscal period'
+                        USING ERRCODE = '23514';
+                END IF;
+
+                SELECT status::text
+                  INTO v_original_status
+                  FROM journal_entries
+                 WHERE organization_id = NEW.organization_id
+                   AND id = NEW.reversal_of_id
+                 FOR UPDATE;
+                IF NOT FOUND OR v_original_status <> 'POSTED' OR NEW.status::text <> 'DRAFT' THEN
+                    RAISE EXCEPTION 'A reversal journal can only be created for a currently POSTED source'
+                        USING ERRCODE = '23514';
+                END IF;
+
                 SELECT event_type, actor_id
                   INTO v_event_type, v_event_actor
                   FROM journal_entry_reversal_events
@@ -254,22 +292,22 @@ def upgrade() -> None:
                     RAISE EXCEPTION 'A reversal journal requires an approved request by its creator'
                         USING ERRCODE = '23514';
                 END IF;
-
-                SELECT fiscal_period_id
-                  INTO v_original_period_id
-                  FROM journal_entries
-                 WHERE organization_id = NEW.organization_id
-                   AND id = NEW.reversal_of_id;
-                IF NOT FOUND OR NEW.fiscal_period_id IS DISTINCT FROM v_original_period_id THEN
-                    RAISE EXCEPTION 'A reversal journal must remain in the original fiscal period'
-                        USING ERRCODE = '23514';
-                END IF;
             END IF;
 
             IF TG_OP = 'UPDATE'
                AND OLD.reversal_of_id IS NOT NULL
                AND OLD.status::text = 'DRAFT'
                AND NEW.status::text = 'POSTED' THEN
+                PERFORM 1
+                  FROM fiscal_periods
+                 WHERE organization_id = NEW.organization_id
+                   AND id = NEW.fiscal_period_id
+                 FOR UPDATE;
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Reversal journal fiscal period was not found'
+                        USING ERRCODE = '23503';
+                END IF;
+
                 SELECT event_type, actor_id
                   INTO v_event_type, v_event_actor
                   FROM journal_entry_reversal_events
@@ -289,6 +327,16 @@ def upgrade() -> None:
                AND OLD.reversal_of_id IS NULL
                AND OLD.status::text = 'POSTED'
                AND NEW.status::text = 'REVERSED' THEN
+                PERFORM 1
+                  FROM fiscal_periods
+                 WHERE organization_id = OLD.organization_id
+                   AND id = OLD.fiscal_period_id
+                 FOR UPDATE;
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Original journal fiscal period was not found'
+                        USING ERRCODE = '23503';
+                END IF;
+
                 SELECT event_type, actor_id
                   INTO v_event_type, v_event_actor
                   FROM journal_entry_reversal_events
