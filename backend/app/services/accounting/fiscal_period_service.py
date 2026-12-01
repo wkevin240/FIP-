@@ -773,7 +773,7 @@ class FiscalPeriodService:
                 "count": reconciliation_exception_count,
                 "passed": ledger_reconciled,
                 "blocks_close": True,
-                "message": "Every posted journal line must have exactly one matching ledger posting.",
+                "message": "Every line from a POSTED or REVERSED journal must have exactly one matching retained ledger posting.",
                 "details": reconciliation,
             },
             {
