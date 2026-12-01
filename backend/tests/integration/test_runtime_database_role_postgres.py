@@ -116,6 +116,8 @@ async def test_runtime_role_is_not_owner_of_application_objects_and_cannot_rewri
             "TRUNCATE fiscal_period_close_run_events",
             "CREATE TABLE public.fip_runtime_role_probe (id integer)",
             "ALTER TABLE journal_entries ADD COLUMN fip_runtime_role_probe integer",
+            "SELECT id FROM fiscal_period_close_runs FOR UPDATE",
+            "SELECT id FROM fiscal_period_close_run_events FOR UPDATE",
         ):
             with pytest.raises(DBAPIError) as denied:
                 async with session.begin_nested():

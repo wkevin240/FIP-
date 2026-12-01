@@ -987,7 +987,6 @@ class FiscalPeriodService:
             )
             .order_by(FiscalPeriodCloseRun.sequence_number.desc())
             .limit(1)
-            .with_for_update()
         )
         if latest_run is None:
             # Keep the close endpoint actionable when the period already has
@@ -1006,7 +1005,6 @@ class FiscalPeriodService:
             )
             .order_by(FiscalPeriodCloseRunEvent.sequence_number.desc())
             .limit(1)
-            .with_for_update()
         )
         if approval_event is None or approval_event.event_type != "APPROVED":
             await self._require_close_readiness(organization_id, period_id)

@@ -52,6 +52,15 @@ For both `fiscal_period_close_runs` and
 For public sequences, the runtime role may use and read sequence values, but
 must not have UPDATE (which would allow `setval`).
 
+Close-run creation, approval and final closure serialize on the
+`fiscal_periods` row. The service and database triggers acquire that period
+row lock before reading or appending close-run evidence. They deliberately do
+not issue `SELECT ... FOR UPDATE` against the immutable close-run registers:
+PostgreSQL requires UPDATE privilege for that row-lock mode, which would
+undermine the read/append-only ACL boundary. A PostgreSQL integration contract
+checks that the runtime role is denied those row-lock queries while the
+complete close workflow continues to run.
+
 The production application checks these conditions during startup and at
 `/ready`. A violation prevents production startup or returns HTTP 503 from
 readiness. The guard is intentionally an operational safety check; it does not
