@@ -45,6 +45,7 @@ def upgrade() -> None:
             v_last_sequence integer;
             v_last_event_type text;
             v_last_request_id text;
+            v_last_acknowledge_review_items boolean;
             v_actor_active boolean;
             v_actor_superuser boolean;
             v_membership_active boolean;
@@ -78,8 +79,8 @@ def upgrade() -> None:
              WHERE organization_id = NEW.organization_id AND id = NEW.close_run_id
              FOR UPDATE;
 
-            SELECT sequence_number, event_type, request_id
-              INTO v_last_sequence, v_last_event_type, v_last_request_id
+            SELECT sequence_number, event_type, request_id, acknowledge_review_items
+              INTO v_last_sequence, v_last_event_type, v_last_request_id, v_last_acknowledge_review_items
               FROM fiscal_period_close_run_events
              WHERE organization_id = NEW.organization_id AND close_run_id = NEW.close_run_id
              ORDER BY sequence_number DESC LIMIT 1;
@@ -121,6 +122,7 @@ def upgrade() -> None:
                    OR v_last_sequence <> 2
                    OR v_last_event_type <> 'APPROVED'
                    OR NEW.request_id <> v_last_request_id
+                   OR NEW.acknowledge_review_items IS DISTINCT FROM v_last_acknowledge_review_items
                    OR v_period_status <> 'OPEN' THEN
                     RAISE EXCEPTION 'Final close events require the latest approved close-run event'
                         USING ERRCODE = '23514';
