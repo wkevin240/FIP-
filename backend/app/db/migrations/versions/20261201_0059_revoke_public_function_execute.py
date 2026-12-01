@@ -11,6 +11,8 @@ from typing import Sequence, Union
 
 from alembic import op
 
+from app.db.migration_runtime_role import configured_runtime_role_sql
+
 
 revision: str = "20261201_0059"
 down_revision: Union[str, None] = "20261201_0058"
@@ -33,16 +35,18 @@ _RUNTIME_TRIGGER_HELPERS = (
 )
 
 
-def _assert_dedicated_migration_identity() -> None:
+def _assert_dedicated_migration_identity(runtime_role_literal: str) -> None:
     op.execute(
-        """
+        f"""
         DO $fip$
         DECLARE
-            v_role record;
+            v_migration_role record;
+            v_runtime_role record;
+            v_runtime_role_name text := {runtime_role_literal};
         BEGIN
             SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
                    rolreplication, rolbypassrls
-              INTO v_role
+              INTO v_migration_role
               FROM pg_roles
              WHERE rolname = current_user;
 
@@ -52,14 +56,41 @@ def _assert_dedicated_migration_identity() -> None:
             END IF;
 
             IF current_user IS DISTINCT FROM session_user
-               OR NOT v_role.rolcanlogin
-               OR v_role.rolsuper
-               OR v_role.rolcreatedb
-               OR v_role.rolcreaterole
-               OR v_role.rolreplication
-               OR v_role.rolbypassrls THEN
+               OR NOT v_migration_role.rolcanlogin
+               OR v_migration_role.rolsuper
+               OR v_migration_role.rolcreatedb
+               OR v_migration_role.rolcreaterole
+               OR v_migration_role.rolreplication
+               OR v_migration_role.rolbypassrls THEN
                 RAISE EXCEPTION
                     'Function ACL hardening must run as a dedicated non-superuser migration LOGIN without SET ROLE'
+                    USING ERRCODE = '42501';
+            END IF;
+
+            SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                   rolreplication, rolbypassrls
+              INTO v_runtime_role
+              FROM pg_roles
+             WHERE rolname = v_runtime_role_name;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION
+                    'Configured API runtime role % does not exist',
+                    v_runtime_role_name
+                    USING ERRCODE = '42704';
+            END IF;
+
+            IF v_runtime_role_name = current_user
+               OR NOT v_runtime_role.rolcanlogin
+               OR v_runtime_role.rolsuper
+               OR v_runtime_role.rolcreatedb
+               OR v_runtime_role.rolcreaterole
+               OR v_runtime_role.rolreplication
+               OR v_runtime_role.rolbypassrls
+               OR pg_has_role(v_runtime_role_name::name, current_user::text, 'MEMBER') THEN
+                RAISE EXCEPTION
+                    'Configured API runtime role % is not distinct and least-privileged',
+                    v_runtime_role_name
                     USING ERRCODE = '42501';
             END IF;
         END;
@@ -72,7 +103,8 @@ def _apply_function_acl_policy() -> None:
     # With no FOR ROLE clause, PostgreSQL applies this default-ACL change to
     # the current migration role. The identity guard above ensures this is the
     # dedicated non-superuser Alembic login, not a SET ROLE or superuser session.
-    _assert_dedicated_migration_identity()
+    _, runtime_role_identifier, runtime_role_literal = configured_runtime_role_sql()
+    _assert_dedicated_migration_identity(runtime_role_literal)
     op.execute(
         "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
     )
@@ -108,7 +140,9 @@ def _apply_function_acl_policy() -> None:
 
     for signature in _RUNTIME_TRIGGER_HELPERS:
         op.execute(f"REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC")
-        op.execute(f"GRANT EXECUTE ON FUNCTION {signature} TO fip_user")
+        op.execute(
+            f"GRANT EXECUTE ON FUNCTION {signature} TO {runtime_role_identifier}"
+        )
 
 
 def upgrade() -> None:

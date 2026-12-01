@@ -49,6 +49,9 @@ config.set_main_option(
     "sqlalchemy.url", settings.migration_async_database_uri.replace("%", "%%")
 )
 
+# Make the API identity explicit to migrations that must grant narrowly to runtime.
+config.attributes["fip_runtime_role"] = settings.POSTGRES_USER
+
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 

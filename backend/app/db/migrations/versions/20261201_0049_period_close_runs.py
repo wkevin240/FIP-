@@ -7,6 +7,8 @@ Revises: 20261201_0048
 from typing import Sequence, Union
 
 from alembic import op
+
+from app.db.migration_runtime_role import configured_runtime_role_sql
 import sqlalchemy as sa
 
 
@@ -259,13 +261,14 @@ def upgrade() -> None:
         AFTER INSERT ON fiscal_period_close_runs
         FOR EACH ROW EXECUTE FUNCTION fip_create_fiscal_period_close_run_event();
     """)
-    op.execute("""
+    _, runtime_role_identifier, _ = configured_runtime_role_sql()
+    op.execute(f"""
         GRANT SELECT, INSERT ON fiscal_period_close_runs,
-            fiscal_period_close_run_events TO fip_user
+            fiscal_period_close_run_events TO {runtime_role_identifier}
     """)
-    op.execute("""
+    op.execute(f"""
         REVOKE UPDATE, DELETE, TRUNCATE ON fiscal_period_close_runs,
-            fiscal_period_close_run_events FROM fip_user
+            fiscal_period_close_run_events FROM {runtime_role_identifier}
     """)
 
 
