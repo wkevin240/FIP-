@@ -93,6 +93,11 @@ class FiscalPeriodCloseRunService:
             )
         )
         if existing is not None:
+            if existing.created_by_user_id != actor_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Close-run request identifier is already owned by another creator",
+                )
             return await self.get(organization_id, period_id, existing.id)
         if period.status != FiscalPeriodStatus.OPEN:
             raise HTTPException(
@@ -290,6 +295,7 @@ class FiscalPeriodCloseRunService:
         if existing is not None:
             if (
                 existing.event_type in allowed_retry_types
+                and existing.actor_id == actor_id
                 and existing.reason == reason
                 and existing.acknowledge_review_items == data.acknowledge_review_items
             ):

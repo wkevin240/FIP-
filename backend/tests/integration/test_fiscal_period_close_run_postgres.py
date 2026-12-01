@@ -175,6 +175,13 @@ async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
         assert retried.id == run.id
         assert len(retried.events) == 1
 
+        with pytest.raises(HTTPException) as reused_by_other_actor:
+            await service.create(
+                tenant["organization_id"], tenant["period_id"],
+                tenant["reviewer_id"], create_request,
+            )
+        assert reused_by_other_actor.value.status_code == 409
+
         decision = FiscalPeriodCloseRunDecision(
             request_id=uuid4(),
             approve=True,
@@ -228,7 +235,7 @@ async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
             "DELETE FROM fiscal_period_close_run_events WHERE close_run_id = :id",
             {"id": run.id},
         )
-        await assert_immutable("TRUNCATE fiscal_period_close_runs")
+        await assert_immutable("TRUNCATE fiscal_period_close_runs CASCADE")
 
 
 @pytest.mark.asyncio
