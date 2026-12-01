@@ -208,6 +208,11 @@ preflight. Resolve critical findings through a DBA-reviewed provisioning
 change, then rerun the audit. The command intentionally does not generate or
 apply corrective SQL.
 
+A future-function EXECUTE finding describes the default applied to objects
+created later; it does not by itself assert that an existing routine is
+currently exposed. Existing executable SECURITY DEFINER routines are assessed
+separately from their actual ACL and function-level configuration.
+
 The preflight is a current-database inventory, not a complete infrastructure
 security assessment. It does not inspect server-level configuration, secrets,
 network policy, backups, host access, objects hidden outside the current
