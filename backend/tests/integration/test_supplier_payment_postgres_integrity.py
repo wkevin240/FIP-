@@ -3009,8 +3009,6 @@ async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requir
     from sqlalchemy.exc import DBAPIError
 
     from app.repositories.audit.audit_log_repository import AuditLogRepository
-    from app.schemas.accounting.journal_entry import JournalEntryReverse
-    from app.services.accounting.journal_entry_service import JournalEntryService
     from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
     from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
 
@@ -3269,8 +3267,6 @@ async def test_supplier_payment_ledger_link_rejects_draft_wrong_direction_and_am
 @pytest.mark.asyncio
 async def test_supplier_payment_reconciliation_status_tracks_latest_event_and_ledger_link():
     from app.repositories.audit.audit_log_repository import AuditLogRepository
-    from app.schemas.accounting.journal_entry import JournalEntryReverse
-    from app.services.accounting.journal_entry_service import JournalEntryService
     from app.services.supplier_payment_ledger_link_service import SupplierPaymentLedgerLinkService
     from app.services.supplier_payment_reconciliation_service import SupplierPaymentReconciliationService
     from app.services.supplier_payment_reconciliation_status_service import (
