@@ -281,7 +281,7 @@ def upgrade() -> None:
                     RAISE EXCEPTION 'Fiscal periods must be created OPEN'
                         USING ERRCODE = '23514';
                 END IF;
-            ELSIF OLD.status::text = 'OPEN' AND NEW.status::text = 'CLOSED' THEN
+            ELSIF NEW.status::text = 'CLOSED' AND OLD.status::text <> 'CLOSED' THEN
                 SELECT id INTO v_latest_run_id
                   FROM fiscal_period_close_runs
                  WHERE organization_id = NEW.organization_id

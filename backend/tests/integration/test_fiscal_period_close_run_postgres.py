@@ -420,6 +420,50 @@ async def test_period_status_cannot_be_closed_by_direct_sql_without_close_event(
         assert status == "OPEN"
 
 
+@pytest.mark.parametrize("intermediate_status", ["CLOSING", "LOCKED"])
+@pytest.mark.asyncio
+async def test_period_status_cannot_be_closed_from_intermediate_state_without_close_event(
+    intermediate_status: str,
+):
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        await session.execute(
+            text(
+                "UPDATE fiscal_periods SET status = :status "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {
+                "status": intermediate_status,
+                "org": tenant["organization_id"],
+                "period": tenant["period_id"],
+            },
+        )
+
+        with pytest.raises(DBAPIError) as blocked:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        "UPDATE fiscal_periods SET status = 'CLOSED' "
+                        "WHERE organization_id = :org AND id = :period"
+                    ),
+                    {
+                        "org": tenant["organization_id"],
+                        "period": tenant["period_id"],
+                    },
+                )
+        assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+        status = await session.scalar(
+            text(
+                "SELECT status::text FROM fiscal_periods "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": tenant["organization_id"], "period": tenant["period_id"]},
+        )
+        assert status == intermediate_status
+
+
 @pytest.mark.asyncio
 async def test_close_refuses_an_approved_snapshot_that_changes_before_final_close():
     async with postgres_session() as session:
