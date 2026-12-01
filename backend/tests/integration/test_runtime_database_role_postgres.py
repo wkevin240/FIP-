@@ -223,6 +223,9 @@ async def test_migration_role_does_not_grant_public_execute_to_new_functions() -
             )
         ).mappings().one()
         assert identity["current_user"] == identity["session_user"]
+        assert identity["current_user"] == os.getenv(
+            "POSTGRES_MIGRATION_USER", "fip_migrator"
+        )
         assert identity["rolcanlogin"] is True
         assert identity["rolsuper"] is False
         assert identity["rolcreatedb"] is False
