@@ -27,6 +27,7 @@ from app.schemas.supplier_payment import (
     SupplierPaymentReverse,
     SupplierPaymentWorklistStatus,
 )
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 
 CENT = Decimal("0.01")
 
@@ -505,6 +506,7 @@ class SupplierPaymentService:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency-Key was already used with a different payment")
             return await self._payment_response(organization_id, existing.id)
 
+        await lock_open_fiscal_periods_for_dates(self.session, organization_id, [data.payment_date])
         supplier = await self.supplier_repository.get_for_update(organization_id, data.supplier_id)
         if supplier is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier not found")
@@ -604,6 +606,29 @@ class SupplierPaymentService:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency-Key was already used with a different allocation")
             return existing
 
+        payment_snapshot = await self.session.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.id == payment_id,
+            )
+        )
+        if payment_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+        invoice_snapshot = await self.session.scalar(
+            select(SupplierInvoice).where(
+                SupplierInvoice.organization_id == organization_id,
+                SupplierInvoice.id == data.invoice_id,
+            )
+        )
+        if invoice_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [payment_snapshot.payment_date, invoice_snapshot.invoice_date],
+        )
+
         payment = await self.session.scalar(
             select(SupplierPayment).where(
                 SupplierPayment.organization_id == organization_id,
@@ -612,6 +637,11 @@ class SupplierPaymentService:
         )
         if payment is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+        if payment.payment_date != payment_snapshot.payment_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier payment date changed concurrently; reload the payment and retry",
+            )
         existing = await self.session.scalar(
             select(SupplierPaymentAllocation).where(
                 SupplierPaymentAllocation.organization_id == organization_id,
@@ -639,6 +669,11 @@ class SupplierPaymentService:
         )
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+        if invoice.invoice_date != invoice_snapshot.invoice_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier invoice date changed concurrently; reload the invoice and retry",
+            )
         if invoice.status != SupplierInvoiceStatus.APPROVED:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only approved supplier invoices can receive allocations")
         if invoice.supplier_id != payment.supplier_id:
@@ -747,6 +782,36 @@ class SupplierPaymentService:
                 detail="Idempotency-Key must contain between 1 and 128 non-whitespace characters",
             )
 
+        payment_snapshot = await self.session.scalar(
+            select(SupplierPayment).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.id == payment_id,
+            )
+        )
+        if payment_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+        if payment_snapshot.created_by == actor_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Payment creator cannot reverse the same payment")
+
+        existing_by_key = await self.session.scalar(
+            select(SupplierPaymentReversal).where(
+                SupplierPaymentReversal.organization_id == organization_id,
+                SupplierPaymentReversal.idempotency_key == key,
+            )
+        )
+        if existing_by_key is not None:
+            if not self._same_reversal(existing_by_key, payment_id, data):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency-Key was already used with a different supplier payment reversal",
+                )
+            return await self._payment_response(organization_id, payment_id)
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [payment_snapshot.payment_date],
+        )
         payment = await self.session.scalar(
             select(SupplierPayment).where(
                 SupplierPayment.organization_id == organization_id,
@@ -755,6 +820,11 @@ class SupplierPaymentService:
         )
         if payment is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier payment not found")
+        if payment.payment_date != payment_snapshot.payment_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier payment date changed concurrently; reload the payment and retry",
+            )
         if payment.created_by == actor_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Payment creator cannot reverse the same payment")
 
