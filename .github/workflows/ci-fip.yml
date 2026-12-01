@@ -51,7 +51,9 @@ jobs:
               NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
           CREATE ROLE fip_runtime_ci LOGIN PASSWORD 'ci-only-database-password'
               NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
-          GRANT CONNECT ON DATABASE fip_db TO fip_migrator, fip_runtime_ci;
+          CREATE ROLE fip_user LOGIN PASSWORD 'ci-only-legacy-runtime-password'
+              NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          GRANT CONNECT ON DATABASE fip_db TO fip_migrator, fip_runtime_ci, fip_user;
           GRANT CREATE ON DATABASE fip_db TO fip_migrator;
           REVOKE CREATE ON SCHEMA public FROM PUBLIC;
           GRANT USAGE, CREATE ON SCHEMA public TO fip_migrator;
@@ -374,7 +376,7 @@ jobs:
           CREATE ROLE "fip runtime ""quoted' ci" LOGIN PASSWORD 'ci-only-quoted-runtime-password'
               NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
           GRANT CONNECT ON DATABASE fip_quoted_role_db
-              TO fip_migrator, "fip runtime ""quoted' ci";
+              TO fip_migrator, "fip runtime ""quoted' ci", fip_user;
           GRANT CREATE ON DATABASE fip_quoted_role_db TO fip_migrator;
           SQL
           psql -h localhost -U postgres -d fip_quoted_role_db -v ON_ERROR_STOP=1 <<'SQL'
@@ -420,3 +422,93 @@ jobs:
           POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
           POSTGRES_DB: fip_quoted_role_db
         run: alembic check
+
+
+      - name: Recreate pre-0060 legacy runtime ACL state and verify forward repair
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+          PGPASSWORD: "ci-only-migration-password"
+        run: |
+          alembic downgrade 20261201_0059
+          psql -h localhost -U fip_migrator -d fip_quoted_role_db \
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          DO $fip$
+          DECLARE
+              v_runtime_role name := current_setting('fip.runtime_role')::name;
+              v_function regprocedure;
+          BEGIN
+              EXECUTE format(
+                  'REVOKE ALL PRIVILEGES ON TABLE public.fiscal_period_close_runs, public.fiscal_period_close_run_events FROM %I',
+                  v_runtime_role
+              );
+              GRANT SELECT, INSERT ON TABLE
+                  public.fiscal_period_close_runs,
+                  public.fiscal_period_close_run_events
+                  TO fip_user;
+
+              FOREACH v_function IN ARRAY ARRAY[
+                  'public.fip_assert_active_organization_actor(character varying, character varying)'::regprocedure,
+                  'public.fip_assert_ap_coding_subtotal(text, text)'::regprocedure,
+                  'public.fip_lock_open_periods_for_dates(text, date[])'::regprocedure,
+                  'public.fip_touch_fiscal_period_source_revisions(text, text[])'::regprocedure,
+                  'public.fip_period_ledger_gate_passed(text, text)'::regprocedure,
+                  'public.fip_assert_journal_reversal_pair_integrity(text, text)'::regprocedure,
+                  'public.fip_assert_journal_ledger_postings_match(text, text)'::regprocedure
+              ]
+              LOOP
+                  EXECUTE format(
+                      'REVOKE EXECUTE ON FUNCTION %s FROM %I',
+                      v_function,
+                      v_runtime_role
+                  );
+                  EXECUTE format(
+                      'GRANT EXECUTE ON FUNCTION %s TO fip_user',
+                      v_function
+                  );
+              END LOOP;
+
+              IF NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_runs', 'SELECT'
+                     )
+                 OR NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_runs', 'INSERT'
+                     )
+                 OR has_table_privilege(
+                         v_runtime_role, 'public.fiscal_period_close_runs', 'SELECT'
+                     )
+                 OR has_table_privilege(
+                         v_runtime_role, 'public.fiscal_period_close_run_events', 'INSERT'
+                     ) THEN
+                  RAISE EXCEPTION 'Legacy table ACL precondition was not established';
+              END IF;
+
+              FOREACH v_function IN ARRAY ARRAY[
+                  'public.fip_assert_active_organization_actor(character varying, character varying)'::regprocedure,
+                  'public.fip_assert_ap_coding_subtotal(text, text)'::regprocedure,
+                  'public.fip_lock_open_periods_for_dates(text, date[])'::regprocedure,
+                  'public.fip_touch_fiscal_period_source_revisions(text, text[])'::regprocedure,
+                  'public.fip_period_ledger_gate_passed(text, text)'::regprocedure,
+                  'public.fip_assert_journal_reversal_pair_integrity(text, text)'::regprocedure,
+                  'public.fip_assert_journal_ledger_postings_match(text, text)'::regprocedure
+              ]
+              LOOP
+                  IF NOT has_function_privilege('fip_user', v_function, 'EXECUTE')
+                     OR has_function_privilege(v_runtime_role, v_function, 'EXECUTE') THEN
+                      RAISE EXCEPTION
+                          'Legacy function ACL precondition was not established for %',
+                          v_function;
+                  END IF;
+              END LOOP;
+          END;
+          $fip$;
+          SQL
+          alembic upgrade head
+          pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
+          pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
+          python -m app.db.runtime_role_preflight --format json --strict
+          alembic check
