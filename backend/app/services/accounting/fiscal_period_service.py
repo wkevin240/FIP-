@@ -930,10 +930,7 @@ class FiscalPeriodService:
                     FiscalPeriodCloseRun.organization_id == organization_id,
                     FiscalPeriodCloseRun.fiscal_period_id == period_id,
                 )
-                .order_by(
-                    FiscalPeriodCloseRun.created_at.desc(),
-                    FiscalPeriodCloseRun.id.desc(),
-                )
+                .order_by(FiscalPeriodCloseRun.sequence_number.desc())
                 .limit(1)
             )
             if latest_closed_run_id is not None:
@@ -959,7 +956,7 @@ class FiscalPeriodService:
                 FiscalPeriodCloseRun.organization_id == organization_id,
                 FiscalPeriodCloseRun.fiscal_period_id == period_id,
             )
-            .order_by(FiscalPeriodCloseRun.created_at.desc(), FiscalPeriodCloseRun.id.desc())
+            .order_by(FiscalPeriodCloseRun.sequence_number.desc())
             .limit(1)
             .with_for_update()
         )
