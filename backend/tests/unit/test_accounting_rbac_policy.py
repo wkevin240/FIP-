@@ -17,7 +17,6 @@ CRITICAL_ACCOUNTING_MUTATIONS = (
     "journal_entry:update",
     "journal_entry:post",
     "journal_entry:reverse",
-    "journal_entry:decide_reversal",
     "fiscal_period:close",
     "fiscal_period:reopen",
 )
@@ -43,6 +42,7 @@ def test_manager_and_auditor_are_read_only_for_core_accounting_lifecycle() -> No
             assert not PermissionService.role_allows(role, permission)
     assert PermissionService.role_allows(MembershipRole.MANAGER.value, "journal_entry:decide_reversal")
     assert not PermissionService.role_allows(MembershipRole.MANAGER.value, "journal_entry:request_reversal")
+    assert not PermissionService.role_allows(MembershipRole.AUDITOR.value, "journal_entry:decide_reversal")
 
 
 def test_owner_and_admin_retain_explicit_administrative_override() -> None:
@@ -52,7 +52,10 @@ def test_owner_and_admin_retain_explicit_administrative_override() -> None:
 
 
 def test_unknown_role_fails_closed() -> None:
-    for permission in ACCOUNTING_READ_PERMISSIONS + CRITICAL_ACCOUNTING_MUTATIONS:
+    for permission in ACCOUNTING_READ_PERMISSIONS + CRITICAL_ACCOUNTING_MUTATIONS + (
+        "journal_entry:request_reversal",
+        "journal_entry:decide_reversal",
+    ):
         assert not PermissionService.role_allows("UNKNOWN_ROLE", permission)
 
 
