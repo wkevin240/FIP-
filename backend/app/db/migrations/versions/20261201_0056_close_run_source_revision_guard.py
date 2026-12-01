@@ -416,7 +416,7 @@ def upgrade() -> None:
 
     op.execute(
         """
-        CREATE OR REPLACE FUNCTION fip_guard_account_organization_with_ledger()
+        CREATE OR REPLACE FUNCTION fip_guard_account_organization_with_references()
         RETURNS trigger
         LANGUAGE plpgsql
         AS $$
@@ -424,6 +424,15 @@ def upgrade() -> None:
             IF NEW.organization_id IS DISTINCT FROM OLD.organization_id
                AND (
                    EXISTS (
+                       SELECT 1
+                         FROM accounts AS dependent
+                        WHERE dependent.id <> OLD.id
+                          AND (
+                              dependent.parent_id = OLD.id
+                              OR dependent.collective_account_id = OLD.id
+                          )
+                   )
+                   OR EXISTS (
                        SELECT 1
                          FROM journal_entry_lines
                         WHERE account_id = OLD.id
@@ -434,7 +443,7 @@ def upgrade() -> None:
                         WHERE account_id = OLD.id
                    )
                ) THEN
-                RAISE EXCEPTION 'An account referenced by journal lines or ledger postings cannot move between organizations'
+                RAISE EXCEPTION 'An account referenced by another account, a journal line or a ledger posting cannot move between organizations'
                     USING ERRCODE = '23514';
             END IF;
             RETURN NEW;
@@ -444,9 +453,9 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        CREATE TRIGGER trg_00_account_ledger_tenant_immutable
+        CREATE TRIGGER trg_00_account_reference_tenant_immutable
         BEFORE UPDATE OF organization_id ON accounts
-        FOR EACH ROW EXECUTE FUNCTION fip_guard_account_organization_with_ledger();
+        FOR EACH ROW EXECUTE FUNCTION fip_guard_account_organization_with_references();
         """
     )
 
@@ -875,9 +884,9 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION IF EXISTS fip_guard_close_run_source_revision()")
     op.execute("DROP FUNCTION IF EXISTS fip_period_ledger_gate_passed(text, text)")
     op.execute(
-        "DROP TRIGGER IF EXISTS trg_00_account_ledger_tenant_immutable ON accounts"
+        "DROP TRIGGER IF EXISTS trg_00_account_reference_tenant_immutable ON accounts"
     )
-    op.execute("DROP FUNCTION IF EXISTS fip_guard_account_organization_with_ledger()")
+    op.execute("DROP FUNCTION IF EXISTS fip_guard_account_organization_with_references()")
     op.execute(
         "DROP TRIGGER IF EXISTS trg_00_fiscal_period_source_revision_monotonic ON fiscal_periods"
     )
