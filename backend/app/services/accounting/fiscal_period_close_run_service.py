@@ -136,6 +136,7 @@ class FiscalPeriodCloseRunService:
                 "fiscal_period_id": period_id,
                 "checklist_version": self.CHECKLIST_VERSION,
                 "snapshot_sha256": digest,
+                "source_revision": run.source_revision,
                 "event": "CREATED",
             },
         )
@@ -281,6 +282,7 @@ class FiscalPeriodCloseRunService:
             payload={
                 "fiscal_period_id": run.fiscal_period_id,
                 "snapshot_sha256": run.snapshot_sha256,
+                "source_revision": run.source_revision,
                 "event": event_type,
                 "reason": reason,
                 "acknowledge_review_items": acknowledge_review_items,
