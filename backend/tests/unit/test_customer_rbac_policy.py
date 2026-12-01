@@ -51,3 +51,22 @@ def test_unknown_role_fails_closed_for_customer_invoice_permissions() -> None:
         "customer_invoice:issue",
     ):
         assert not PermissionService.role_allows("UNKNOWN_ROLE", permission)
+
+
+
+def test_accountant_can_request_customer_invoice_journal_void_but_not_decide() -> None:
+    role = MembershipRole.ACCOUNTANT.value
+    assert PermissionService.role_allows(role, "customer_invoice:request_accounting_entry_void")
+    assert not PermissionService.role_allows(role, "customer_invoice:decide_accounting_entry_void")
+
+
+def test_manager_can_decide_customer_invoice_journal_void_but_not_request() -> None:
+    role = MembershipRole.MANAGER.value
+    assert PermissionService.role_allows(role, "customer_invoice:decide_accounting_entry_void")
+    assert not PermissionService.role_allows(role, "customer_invoice:request_accounting_entry_void")
+
+
+def test_auditor_cannot_change_customer_invoice_journal_lifecycle() -> None:
+    role = MembershipRole.AUDITOR.value
+    assert not PermissionService.role_allows(role, "customer_invoice:request_accounting_entry_void")
+    assert not PermissionService.role_allows(role, "customer_invoice:decide_accounting_entry_void")

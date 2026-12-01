@@ -9,6 +9,7 @@ from app.models.audit.audit_log import AuditLog
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_invoice_journal_entry import CustomerInvoiceJournalEntry
+from app.models.customer_invoice_journal_entry_void_event import CustomerInvoiceJournalEntryVoidEvent
 from app.models.customer_receipt import CustomerReceipt
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
@@ -55,6 +56,7 @@ __all__ = [
     "CustomerInvoice",
     "CustomerInvoiceStatus",
     "CustomerInvoiceJournalEntry",
+    "CustomerInvoiceJournalEntryVoidEvent",
     "CustomerReceipt",
     "CustomerReceiptAllocation",
     "CustomerReceiptAllocationReversal",

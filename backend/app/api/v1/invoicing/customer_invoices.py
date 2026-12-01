@@ -10,6 +10,10 @@ from app.models.customer_invoice import CustomerInvoiceStatus
 from app.schemas.accounting.journal_entry import JournalEntryResponse
 from app.schemas.invoicing.customer_invoice import (
     CustomerInvoiceAccountingEntryCreate,
+    CustomerInvoiceAccountingEntryVoidDecision,
+    CustomerInvoiceAccountingEntryVoidEventResponse,
+    CustomerInvoiceAccountingEntryVoidLifecycleResponse,
+    CustomerInvoiceAccountingEntryVoidRequest,
     CustomerInvoiceCreate,
     CustomerInvoiceResponse,
     CustomerInvoiceUpdate,
@@ -101,6 +105,54 @@ async def read_customer_invoice_accounting_entry(
     service: CustomerInvoiceService = Depends(get_customer_invoice_service),
 ):
     return await service.get_accounting_entry(tenant.organization_id, invoice_id)
+
+
+@router.post(
+    "/{invoice_id}/accounting-entry/{journal_entry_id}/void-request",
+    response_model=CustomerInvoiceAccountingEntryVoidEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def request_customer_invoice_accounting_entry_void(
+    invoice_id: str,
+    journal_entry_id: str,
+    data: CustomerInvoiceAccountingEntryVoidRequest,
+    tenant: CurrentTenant = Depends(require_permission("customer_invoice:request_accounting_entry_void")),
+    service: CustomerInvoiceService = Depends(get_customer_invoice_service),
+):
+    return await service.request_accounting_entry_void(
+        tenant.organization_id, tenant.user_id, invoice_id, journal_entry_id, data.reason
+    )
+
+
+@router.post(
+    "/{invoice_id}/accounting-entry/{journal_entry_id}/void-decision",
+    response_model=CustomerInvoiceAccountingEntryVoidEventResponse,
+)
+async def decide_customer_invoice_accounting_entry_void(
+    invoice_id: str,
+    journal_entry_id: str,
+    data: CustomerInvoiceAccountingEntryVoidDecision,
+    tenant: CurrentTenant = Depends(require_permission("customer_invoice:decide_accounting_entry_void")),
+    service: CustomerInvoiceService = Depends(get_customer_invoice_service),
+):
+    return await service.decide_accounting_entry_void(
+        tenant.organization_id, tenant.user_id, invoice_id, journal_entry_id, data.approve, data.reason
+    )
+
+
+@router.get(
+    "/{invoice_id}/accounting-entry/{journal_entry_id}/void-lifecycle",
+    response_model=CustomerInvoiceAccountingEntryVoidLifecycleResponse,
+)
+async def read_customer_invoice_accounting_entry_void_lifecycle(
+    invoice_id: str,
+    journal_entry_id: str,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:read")),
+    service: CustomerInvoiceService = Depends(get_customer_invoice_service),
+):
+    return await service.get_accounting_entry_void_lifecycle(
+        tenant.organization_id, invoice_id, journal_entry_id
+    )
 
 
 @router.post("/{invoice_id}/issue", response_model=CustomerInvoiceResponse)

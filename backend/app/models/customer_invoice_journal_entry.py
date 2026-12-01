@@ -3,6 +3,7 @@ from sqlalchemy import (
     Column,
     ForeignKey,
     ForeignKeyConstraint,
+    Integer,
     String,
     UniqueConstraint,
 )
@@ -24,7 +25,12 @@ class CustomerInvoiceJournalEntry(Base):
         UniqueConstraint(
             "organization_id",
             "invoice_id",
-            name="uq_customer_invoice_journal_entries_org_invoice",
+            "version_number",
+            name="uq_customer_invoice_journal_entries_org_invoice_version",
+        ),
+        CheckConstraint(
+            "version_number > 0",
+            name="ck_customer_invoice_journal_entries_version_positive",
         ),
         UniqueConstraint(
             "organization_id",
@@ -93,6 +99,7 @@ class CustomerInvoiceJournalEntry(Base):
         index=True,
     )
     invoice_id = Column(String, nullable=False, index=True)
+    version_number = Column(Integer, nullable=False, default=1, server_default="1")
     journal_entry_id = Column(String, nullable=False, index=True)
     receivable_account_id = Column(String, nullable=False)
     revenue_account_id = Column(String, nullable=False)

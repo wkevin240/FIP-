@@ -98,6 +98,54 @@ class CustomerInvoiceAccountingEntryCreate(BaseModel):
         return value
 
 
+class CustomerInvoiceAccountingEntryVoidRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("A non-blank void reason is required")
+        return normalized
+
+
+class CustomerInvoiceAccountingEntryVoidDecision(BaseModel):
+    approve: bool
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("A non-blank decision reason is required")
+        return normalized
+
+
+class CustomerInvoiceAccountingEntryVoidEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    organization_id: str
+    source_link_id: str
+    sequence_number: int
+    request_id: str
+    event_type: str
+    reason: str
+    actor_id: str
+    created_at: datetime | None = None
+
+
+class CustomerInvoiceAccountingEntryVoidLifecycleResponse(BaseModel):
+    source_link_id: str
+    version_number: int
+    journal_entry_id: str
+    journal_status: str
+    lifecycle_status: str
+    events: list[CustomerInvoiceAccountingEntryVoidEventResponse]
+
+
 class CustomerInvoiceResponse(BaseModel):
     id: str
     organization_id: str

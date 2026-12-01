@@ -60,7 +60,7 @@ Priority is executable business capability, not empty module scaffolding.
 
 - [x] Customer master data foundation
 - [x] Customer invoice draft / issue boundary
-- [x] Customer invoice -> immutable source-linked journal draft and POSTED-ledger provenance (branch-level; disposable PostgreSQL API fixtures only; no real-company accounting verification)
+- [x] Customer invoice -> immutable, versioned source-linked journal drafts with maker-checker void/replacement and POSTED-ledger provenance (branch-level; disposable PostgreSQL API fixtures only; no real-company accounting verification)
 - [x] Customer receipt capture, allocation and append-only allocation reversal
 - [x] Supplier master data foundation
 - [x] Supplier invoice intake, approval segregation and UTC approval provenance

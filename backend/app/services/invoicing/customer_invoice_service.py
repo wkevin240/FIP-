@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
@@ -11,7 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit.audit_context import AuditContext
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.customer_invoice_journal_entry import CustomerInvoiceJournalEntry
+from app.models.customer_invoice_journal_entry_void_event import CustomerInvoiceJournalEntryVoidEvent
+from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.organization import Organization
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.invoicing.customer_invoice_repository import CustomerInvoiceRepository
@@ -19,6 +23,8 @@ from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntr
 from app.services.accounting.journal_entry_service import JournalEntryService
 from app.schemas.invoicing.customer_invoice import (
     CustomerInvoiceAccountingEntryCreate,
+    CustomerInvoiceAccountingEntryVoidDecision,
+    CustomerInvoiceAccountingEntryVoidRequest,
     CustomerInvoiceCreate,
     CustomerInvoiceUpdate,
 )
@@ -234,22 +240,22 @@ class CustomerInvoiceService:
         invoice_id: str,
         mapping: CustomerInvoiceAccountingEntryCreate,
     ):
-        invoice = await self.repository.get_for_update(organization_id, invoice_id)
-        if invoice is None:
+        invoice_snapshot = await self.repository.get(organization_id, invoice_id)
+        if invoice_snapshot is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
-        if invoice.status != CustomerInvoiceStatus.ISSUED:
+        if invoice_snapshot.status != CustomerInvoiceStatus.ISSUED:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Only issued invoices can be transferred to accounting",
             )
-        if actor_id in {invoice.created_by, invoice.issued_by}:
+        if actor_id in {invoice_snapshot.created_by, invoice_snapshot.issued_by}:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invoice creator and issuer cannot create its accounting journal",
             )
 
         account_ids = [mapping.receivable_account_id, mapping.revenue_account_id]
-        if invoice.tax_amount > 0:
+        if invoice_snapshot.tax_amount > 0:
             if not mapping.tax_account_id:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -271,10 +277,49 @@ class CustomerInvoiceService:
         functional_currency = await self.session.scalar(
             select(Organization.functional_currency_code).where(Organization.id == organization_id)
         )
-        if functional_currency is None or functional_currency != invoice.currency_code:
+        if functional_currency is None or functional_currency != invoice_snapshot.currency_code:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Customer invoice currency must equal the configured organization functional currency",
+            )
+
+        # Lock order: fiscal period -> invoice -> journal/source link. The
+        # posting and void-event triggers use the same fiscal-period-first order.
+        period = await self.session.scalar(
+            select(FiscalPeriod)
+            .where(
+                FiscalPeriod.organization_id == organization_id,
+                FiscalPeriod.id == mapping.fiscal_period_id,
+            )
+            .with_for_update()
+        )
+        if period is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fiscal period not found")
+
+        invoice = await self.repository.get_for_update(organization_id, invoice_id)
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        if invoice.status != CustomerInvoiceStatus.ISSUED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer invoice status changed before accounting journal creation",
+            )
+        if actor_id in {invoice.created_by, invoice.issued_by}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invoice creator and issuer cannot create its accounting journal",
+            )
+        if (
+            invoice.invoice_number != invoice_snapshot.invoice_number
+            or invoice.invoice_date != invoice_snapshot.invoice_date
+            or invoice.currency_code != invoice_snapshot.currency_code
+            or invoice.subtotal != invoice_snapshot.subtotal
+            or invoice.tax_amount != invoice_snapshot.tax_amount
+            or invoice.total_amount != invoice_snapshot.total_amount
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer invoice financial fields changed during accounting journal preparation",
             )
 
         lines = [
@@ -304,29 +349,91 @@ class CustomerInvoiceService:
                 )
             )
 
+        latest_link = await self.session.scalar(
+            select(CustomerInvoiceJournalEntry)
+            .where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == invoice.id,
+            )
+            .order_by(CustomerInvoiceJournalEntry.version_number.desc())
+            .limit(1)
+        )
+        journal_service = JournalEntryService(self.session)
+        version_number = 1
+
+        if latest_link is not None:
+            latest_event_type = await self.session.scalar(
+                select(CustomerInvoiceJournalEntryVoidEvent.event_type)
+                .where(
+                    CustomerInvoiceJournalEntryVoidEvent.organization_id == organization_id,
+                    CustomerInvoiceJournalEntryVoidEvent.source_link_id == latest_link.id,
+                )
+                .order_by(CustomerInvoiceJournalEntryVoidEvent.sequence_number.desc())
+                .limit(1)
+            )
+            latest_journal = await journal_service.get(organization_id, latest_link.journal_entry_id)
+
+            if latest_event_type == "VOID_REQUESTED":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Customer-invoice journal void request is awaiting a decision",
+                )
+
+            if latest_event_type == "VOID_APPROVED":
+                if latest_journal.status != JournalEntryStatus.DRAFT:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Only an approved, unposted customer-invoice journal can be replaced",
+                    )
+                prior_actor_ids = list(
+                    await self.session.scalars(
+                        select(CustomerInvoiceJournalEntryVoidEvent.actor_id)
+                        .where(
+                            CustomerInvoiceJournalEntryVoidEvent.organization_id == organization_id,
+                            CustomerInvoiceJournalEntryVoidEvent.source_link_id == latest_link.id,
+                        )
+                        .order_by(CustomerInvoiceJournalEntryVoidEvent.sequence_number.desc())
+                        .limit(2)
+                    )
+                )
+                if actor_id in {latest_link.created_by, *prior_actor_ids}:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Replacement journal creator must differ from the prior creator, requester and decision maker",
+                    )
+                version_number = latest_link.version_number + 1
+            else:
+                version_number = latest_link.version_number
+                existing_request = JournalEntryCreate(
+                    fiscal_period_id=mapping.fiscal_period_id,
+                    entry_date=invoice.invoice_date,
+                    reference=invoice.invoice_number,
+                    description=f"Accounting recognition of customer invoice {invoice.invoice_number}",
+                    idempotency_key=f"customer-invoice:{invoice.id}:recognition:v{version_number}",
+                    lines=lines,
+                )
+                request_hash = JournalEntryService._request_hash(existing_request)
+                if latest_link.request_hash != request_hash:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Customer invoice already has a source-linked journal with a different accounting mapping",
+                    )
+                if latest_journal.status == JournalEntryStatus.REVERSED:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="A reversed posted customer-invoice journal requires a separate correction workflow",
+                    )
+                return latest_journal
+
         entry_data = JournalEntryCreate(
             fiscal_period_id=mapping.fiscal_period_id,
             entry_date=invoice.invoice_date,
             reference=invoice.invoice_number,
             description=f"Accounting recognition of customer invoice {invoice.invoice_number}",
-            idempotency_key=f"customer-invoice:{invoice.id}:recognition:v1",
+            idempotency_key=f"customer-invoice:{invoice.id}:recognition:v{version_number}",
             lines=lines,
         )
         request_hash = JournalEntryService._request_hash(entry_data)
-        existing_link = await self.session.scalar(
-            select(CustomerInvoiceJournalEntry).where(
-                CustomerInvoiceJournalEntry.organization_id == organization_id,
-                CustomerInvoiceJournalEntry.invoice_id == invoice.id,
-            )
-        )
-        journal_service = JournalEntryService(self.session)
-        if existing_link is not None:
-            if existing_link.request_hash != request_hash:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Customer invoice already has a source-linked journal with a different accounting mapping",
-                )
-            return await journal_service.get(organization_id, existing_link.journal_entry_id)
 
         try:
             entry = await journal_service.create(
@@ -344,6 +451,7 @@ class CustomerInvoiceService:
             source_link = CustomerInvoiceJournalEntry(
                 organization_id=organization_id,
                 invoice_id=invoice.id,
+                version_number=version_number,
                 journal_entry_id=entry.id,
                 receivable_account_id=mapping.receivable_account_id,
                 revenue_account_id=mapping.revenue_account_id,
@@ -365,6 +473,8 @@ class CustomerInvoiceService:
                 payload={
                     "invoice_id": invoice.id,
                     "journal_entry_id": entry.id,
+                    "version_number": version_number,
+                    "supersedes_source_link_id": latest_link.id if latest_link is not None else None,
                     "fiscal_period_id": entry.fiscal_period_id,
                     "receivable_account_id": mapping.receivable_account_id,
                     "revenue_account_id": mapping.revenue_account_id,
@@ -390,10 +500,13 @@ class CustomerInvoiceService:
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
         source_link = await self.session.scalar(
-            select(CustomerInvoiceJournalEntry).where(
+            select(CustomerInvoiceJournalEntry)
+            .where(
                 CustomerInvoiceJournalEntry.organization_id == organization_id,
                 CustomerInvoiceJournalEntry.invoice_id == invoice_id,
             )
+            .order_by(CustomerInvoiceJournalEntry.version_number.desc())
+            .limit(1)
         )
         if source_link is None:
             raise HTTPException(
@@ -401,6 +514,267 @@ class CustomerInvoiceService:
                 detail="Customer invoice has no source-linked accounting journal",
             )
         return await JournalEntryService(self.session).get(organization_id, source_link.journal_entry_id)
+
+    async def _lock_accounting_entry_void_context(
+        self,
+        organization_id: str,
+        invoice_id: str,
+        journal_entry_id: str,
+    ):
+        source_ref = await self.session.scalar(
+            select(CustomerInvoiceJournalEntry).where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == invoice_id,
+                CustomerInvoiceJournalEntry.journal_entry_id == journal_entry_id,
+            )
+        )
+        if source_ref is None:
+            invoice_exists = await self.session.scalar(
+                select(CustomerInvoice.id).where(
+                    CustomerInvoice.organization_id == organization_id,
+                    CustomerInvoice.id == invoice_id,
+                )
+            )
+            if invoice_exists is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice journal version not found")
+
+        # Match the database trigger and posting lock order: period -> journal -> invoice -> source link.
+        journal_period_id = await self.session.scalar(
+            select(JournalEntry.fiscal_period_id).where(
+                JournalEntry.organization_id == organization_id,
+                JournalEntry.id == source_ref.journal_entry_id,
+            )
+        )
+        if journal_period_id is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Linked journal entry is missing")
+        period = await self.session.scalar(
+            select(FiscalPeriod)
+            .where(
+                FiscalPeriod.organization_id == organization_id,
+                FiscalPeriod.id == journal_period_id,
+            )
+            .with_for_update()
+        )
+        if period is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Linked journal fiscal period is missing")
+
+        journal = await self.session.scalar(
+            select(JournalEntry)
+            .where(
+                JournalEntry.organization_id == organization_id,
+                JournalEntry.id == source_ref.journal_entry_id,
+            )
+            .with_for_update()
+        )
+        if journal is None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Linked journal entry is missing")
+
+        invoice = await self.repository.get_for_update(organization_id, invoice_id)
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+
+        source_link = await self.session.scalar(
+            select(CustomerInvoiceJournalEntry)
+            .where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == invoice_id,
+                CustomerInvoiceJournalEntry.journal_entry_id == journal_entry_id,
+            )
+            .with_for_update()
+        )
+        if source_link is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice journal version not found")
+
+        events = list(
+            await self.session.scalars(
+                select(CustomerInvoiceJournalEntryVoidEvent)
+                .where(
+                    CustomerInvoiceJournalEntryVoidEvent.organization_id == organization_id,
+                    CustomerInvoiceJournalEntryVoidEvent.source_link_id == source_link.id,
+                )
+                .order_by(CustomerInvoiceJournalEntryVoidEvent.sequence_number.asc())
+            )
+        )
+        return source_link, journal, invoice, events
+
+    async def request_accounting_entry_void(
+        self,
+        organization_id: str,
+        actor_id: str,
+        invoice_id: str,
+        journal_entry_id: str,
+        reason: str,
+    ) -> CustomerInvoiceJournalEntryVoidEvent:
+        source_link, journal, _invoice, events = await self._lock_accounting_entry_void_context(
+            organization_id, invoice_id, journal_entry_id
+        )
+        if journal.status != JournalEntryStatus.DRAFT:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only an unposted customer-invoice journal can be voided")
+        last_event = events[-1] if events else None
+        if last_event is not None and last_event.event_type != "VOID_REJECTED":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A void request is already pending or approved")
+        if actor_id == source_link.created_by:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Journal creator cannot request its own void")
+
+        event = CustomerInvoiceJournalEntryVoidEvent(
+            id=str(uuid.uuid4()),
+            organization_id=organization_id,
+            source_link_id=source_link.id,
+            sequence_number=(last_event.sequence_number + 1) if last_event else 1,
+            request_id=str(uuid.uuid4()),
+            event_type="VOID_REQUESTED",
+            reason=reason.strip(),
+            actor_id=actor_id,
+        )
+        self.session.add(event)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="CUSTOMER_INVOICE_ACCOUNTING_ENTRY_VOID_REQUESTED",
+                ),
+                entity_type="customer_invoice_journal_entry",
+                entity_id=source_link.id,
+                payload={
+                    "invoice_id": invoice_id,
+                    "journal_entry_id": journal_entry_id,
+                    "version_number": source_link.version_number,
+                    "event_id": event.id,
+                    "request_id": event.request_id,
+                    "sequence_number": event.sequence_number,
+                    "reason": event.reason,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Customer-invoice journal void request conflicts with its current state") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        return event
+
+    async def decide_accounting_entry_void(
+        self,
+        organization_id: str,
+        actor_id: str,
+        invoice_id: str,
+        journal_entry_id: str,
+        approve: bool,
+        reason: str,
+    ) -> CustomerInvoiceJournalEntryVoidEvent:
+        source_link, journal, _invoice, events = await self._lock_accounting_entry_void_context(
+            organization_id, invoice_id, journal_entry_id
+        )
+        if journal.status != JournalEntryStatus.DRAFT:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only an unposted customer-invoice journal can receive a void decision")
+        last_event = events[-1] if events else None
+        if last_event is None or last_event.event_type != "VOID_REQUESTED":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="There is no pending customer-invoice journal void request")
+        if actor_id in {source_link.created_by, last_event.actor_id}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Void decision maker must differ from the journal creator and requester",
+            )
+
+        event = CustomerInvoiceJournalEntryVoidEvent(
+            id=str(uuid.uuid4()),
+            organization_id=organization_id,
+            source_link_id=source_link.id,
+            sequence_number=last_event.sequence_number + 1,
+            request_id=last_event.request_id,
+            event_type="VOID_APPROVED" if approve else "VOID_REJECTED",
+            reason=reason.strip(),
+            actor_id=actor_id,
+        )
+        self.session.add(event)
+        try:
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action=(
+                        "CUSTOMER_INVOICE_ACCOUNTING_ENTRY_VOID_APPROVED"
+                        if approve
+                        else "CUSTOMER_INVOICE_ACCOUNTING_ENTRY_VOID_REJECTED"
+                    ),
+                ),
+                entity_type="customer_invoice_journal_entry",
+                entity_id=source_link.id,
+                payload={
+                    "invoice_id": invoice_id,
+                    "journal_entry_id": journal_entry_id,
+                    "version_number": source_link.version_number,
+                    "event_id": event.id,
+                    "request_id": event.request_id,
+                    "sequence_number": event.sequence_number,
+                    "reason": event.reason,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Customer-invoice journal void decision conflicts with its current state") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        return event
+
+    async def get_accounting_entry_void_lifecycle(
+        self,
+        organization_id: str,
+        invoice_id: str,
+        journal_entry_id: str,
+    ) -> dict:
+        source_link = await self.session.scalar(
+            select(CustomerInvoiceJournalEntry).where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == invoice_id,
+                CustomerInvoiceJournalEntry.journal_entry_id == journal_entry_id,
+            )
+        )
+        if source_link is None:
+            invoice_exists = await self.session.scalar(
+                select(CustomerInvoice.id).where(
+                    CustomerInvoice.organization_id == organization_id,
+                    CustomerInvoice.id == invoice_id,
+                )
+            )
+            if invoice_exists is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice journal version not found")
+
+        journal = await JournalEntryService(self.session).get(organization_id, journal_entry_id)
+        events = list(
+            await self.session.scalars(
+                select(CustomerInvoiceJournalEntryVoidEvent)
+                .where(
+                    CustomerInvoiceJournalEntryVoidEvent.organization_id == organization_id,
+                    CustomerInvoiceJournalEntryVoidEvent.source_link_id == source_link.id,
+                )
+                .order_by(CustomerInvoiceJournalEntryVoidEvent.sequence_number.asc())
+            )
+        )
+        last_event = events[-1] if events else None
+        if last_event is None or last_event.event_type == "VOID_REJECTED":
+            lifecycle_status = "ACTIVE"
+        elif last_event.event_type == "VOID_REQUESTED":
+            lifecycle_status = "VOID_REQUESTED"
+        else:
+            lifecycle_status = "VOIDED"
+
+        return {
+            "source_link_id": source_link.id,
+            "version_number": source_link.version_number,
+            "journal_entry_id": journal_entry_id,
+            "journal_status": journal.status.value if hasattr(journal.status, "value") else str(journal.status),
+            "lifecycle_status": lifecycle_status,
+            "events": events,
+        }
 
     async def _persist_with_audit(
         self,
