@@ -215,7 +215,7 @@ async def test_accounting_entry_uses_explicit_accounts_and_persists_source_link(
         "app.services.invoicing.customer_invoice_service.JournalEntryService",
         FakeJournalEntryService,
     )
-    service.session.scalar = AsyncMock(side_effect=["XAF", None])
+    service.session.scalar = AsyncMock(side_effect=[SimpleNamespace(id="period-1"), "XAF", None])
     service.session.add = lambda value: captured.update(source_link=value)
 
     result = await service.create_accounting_entry(
