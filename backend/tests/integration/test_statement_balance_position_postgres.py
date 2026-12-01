@@ -1,0 +1,180 @@
+import hashlib
+import os
+from datetime import date
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from app.models.accounting.account import Account
+from app.models.membership import OrganizationMembership
+from app.models.organization import Organization
+from app.models.treasury.bank_account import TreasuryBankAccount
+from app.models.treasury.bank_statement_import import BankStatementImport, BankStatementImportLine
+from app.models.treasury.bank_transaction import BankTransaction
+from app.models.user import User
+from app.services.treasury.statement_balance_position_service import (
+    TreasuryStatementBalancePositionService,
+)
+
+
+@pytest.mark.asyncio
+async def test_statement_balance_position_query_runs_on_postgres_without_cross_currency_summing():
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+
+    url = URL.create(
+        "postgresql+asyncpg",
+        username=os.getenv("POSTGRES_USER", "fip_runtime_ci"),
+        password=os.getenv("POSTGRES_PASSWORD", ""),
+        host=server,
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as connection:
+            outer_transaction = await connection.begin()
+            session = AsyncSession(bind=connection, expire_on_commit=False)
+            try:
+                suffix = uuid4().hex
+                organization = Organization(
+                    name=f"Statement balance PostgreSQL {suffix}",
+                    is_active=True,
+                )
+                actor = User(
+                    email=f"statement-balance-{suffix}@example.invalid",
+                    full_name="Statement balance PostgreSQL actor",
+                    hashed_password="not-a-real-password-hash",
+                    is_active=True,
+                    is_superuser=False,
+                )
+                session.add_all([organization, actor])
+                await session.flush()
+                session.add(
+                    OrganizationMembership(
+                        user_id=actor.id,
+                        organization_id=organization.id,
+                        role="ACCOUNTANT",
+                        is_active=True,
+                    )
+                )
+
+                xaf_ledger = Account(
+                    organization_id=organization.id,
+                    code=f"XAF-{suffix[:10].upper()}",
+                    name="XAF bank ledger",
+                    is_active=True,
+                    account_type="ASSET",
+                    level=1,
+                    path="/XAF/",
+                )
+                usd_ledger = Account(
+                    organization_id=organization.id,
+                    code=f"USD-{suffix[:10].upper()}",
+                    name="USD bank ledger",
+                    is_active=True,
+                    account_type="ASSET",
+                    level=1,
+                    path="/USD/",
+                )
+                session.add_all([xaf_ledger, usd_ledger])
+                await session.flush()
+
+                xaf_bank = TreasuryBankAccount(
+                    organization_id=organization.id,
+                    ledger_account_id=xaf_ledger.id,
+                    bank_name="Integration bank",
+                    account_name="XAF operating account",
+                    currency_code="XAF",
+                    is_active=True,
+                    created_by=actor.id,
+                )
+                usd_bank = TreasuryBankAccount(
+                    organization_id=organization.id,
+                    ledger_account_id=usd_ledger.id,
+                    bank_name="Integration bank",
+                    account_name="USD reserve account",
+                    currency_code="USD",
+                    is_active=True,
+                    created_by=actor.id,
+                )
+                session.add_all([xaf_bank, usd_bank])
+                await session.flush()
+
+                source_bytes = b"rollback-scoped statement evidence"
+                content_hash = hashlib.sha256(source_bytes).hexdigest()
+                row_hash = hashlib.sha256(b"rollback-scoped statement row").hexdigest()
+                statement_import = BankStatementImport(
+                    organization_id=organization.id,
+                    treasury_bank_account_id=xaf_bank.id,
+                    imported_by_user_id=actor.id,
+                    idempotency_key=f"statement-position-{suffix}",
+                    content_hash=content_hash,
+                    source_filename="integration.csv",
+                    format_version="CSV_V2",
+                    opening_balance=Decimal("100.00"),
+                    closing_balance=Decimal("110.00"),
+                    row_count=1,
+                    imported_count=1,
+                    duplicate_count=0,
+                    status="COMPLETED",
+                )
+                session.add(statement_import)
+                await session.flush()
+
+                transaction = BankTransaction(
+                    organization_id=organization.id,
+                    treasury_bank_account_id=xaf_bank.id,
+                    source_import_id=statement_import.id,
+                    transaction_date=date(2026, 11, 30),
+                    value_date=None,
+                    amount=Decimal("10.00"),
+                    running_balance=Decimal("110.00"),
+                    description="Integration statement movement",
+                    reference=None,
+                    external_id=f"TX-{suffix[:12]}",
+                    row_hash=row_hash,
+                )
+                session.add(transaction)
+                await session.flush()
+                session.add(
+                    BankStatementImportLine(
+                        organization_id=organization.id,
+                        statement_import_id=statement_import.id,
+                        line_number=3,
+                        external_id=transaction.external_id,
+                        bank_transaction_id=transaction.id,
+                        row_hash=row_hash,
+                        status="IMPORTED",
+                    )
+                )
+                await session.flush()
+
+                position = await TreasuryStatementBalancePositionService(
+                    session
+                ).get_position(organization.id)
+                by_currency = {
+                    item.currency_code: item for item in position.currency_totals
+                }
+                by_account = {
+                    item.bank_account_id: item for item in position.accounts
+                }
+
+                assert position.active_bank_accounts == 2
+                assert position.accounts_with_balance == 1
+                assert position.coverage_complete is False
+                assert by_account[xaf_bank.id].reported_closing_balance == Decimal("110.00")
+                assert by_currency["XAF"].known_reported_balance_total == Decimal("110.00")
+                assert by_currency["USD"].known_reported_balance_total is None
+                assert by_currency["XAF"].coverage_complete is True
+                assert by_currency["USD"].coverage_complete is False
+            finally:
+                await session.close()
+                if outer_transaction.is_active:
+                    await outer_transaction.rollback()
+    finally:
+        await engine.dispose()

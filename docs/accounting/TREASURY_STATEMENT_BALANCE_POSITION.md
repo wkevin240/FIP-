@@ -1,0 +1,47 @@
+# Position des soldes issus des relevés bancaires
+
+## Endpoint
+
+\`GET /api/v1/treasury/cash-position/statement-balances\`
+
+Permission : \`bank_statement:read\`. La réponse est strictement limitée à l'organisation du tenant authentifié.
+
+Ce point de lecture expose les derniers soldes de clôture **rapportés par les relevés importés**. Il ne prétend pas fournir un solde bancaire en temps réel, une confirmation directe de la banque, un rapprochement comptable, ni une prévision de trésorerie.
+
+## Règle de sélection
+
+Pour chaque compte bancaire actif, FIP :
+
+1. Détermine la date de la dernière transaction selon la dernière ligne source du lot (plus grand \`line_number\`), et non selon le maximum de date des mouvements. Le CSV_V2 conserve l'ordre du relevé ; la date de la dernière ligne est donc la borne d'évidence la moins ambiguë.
+2. Retient le lot dont cette date est la plus récente.
+3. Si plusieurs contenus différents ont la même dernière date de transaction, classe le compte \`AMBIGUOUS_LATEST_STATEMENT\` et ne publie aucun solde.
+4. Les réimports byte-for-byte identiques (même SHA-256) ne créent pas d'ambiguïté.
+5. Un dernier lot CSV_V1 ne contient pas de solde de clôture ; FIP ne réutilise donc jamais le solde d'un lot CSV_V2 plus ancien.
+
+Les statuts sont :
+
+- \`NO_IMPORTED_STATEMENT\` : aucun lot exploitable n'existe pour le compte.
+- \`BALANCE_NOT_PROVIDED\` : le dernier lot est CSV_V1 ou ne porte pas de solde de clôture.
+- \`AMBIGUOUS_LATEST_STATEMENT\` : plusieurs contenus différents partagent la dernière date de transaction.
+- \`BALANCE_AVAILABLE\` : un seul contenu distinct est présent à la dernière date et le lot est CSV_V2 avec un solde de clôture.
+
+Le champ \`reported_closing_balance\` est renseigné uniquement pour \`BALANCE_AVAILABLE\`. Les références du lot candidat et son hash SHA-256 permettent de retrouver la preuve source.
+
+## Totaux et couverture
+
+Les totaux sont calculés séparément par devise du compte bancaire. Aucune conversion FX et aucun total multidevise ne sont produits.
+
+\`known_reported_balance_total\` additionne uniquement les comptes de la devise dont le solde est disponible. Il vaut \`null\` si aucun compte de cette devise n'a de solde publiable. Il peut être partiel : \`coverage_complete\` indique si tous les comptes bancaires actifs de cette devise ont un solde disponible.
+
+La couverture globale est complète uniquement si l'organisation possède au moins un compte bancaire actif et si chacun de ces comptes dispose d'un solde publiable. Les comptes sans relevé, avec CSV_V1 ou avec une dernière date ambiguë restent visibles et réduisent la couverture.
+
+## Limites explicites
+
+- L'import est une preuve de provenance fournie par l'opérateur. Le hash garantit l'intégrité des octets conservés, pas l'origine bancaire.
+- La date exposée est la date de transaction de la dernière ligne source, pas une date officielle de relevé ni une garantie d'exhaustivité de la période.
+- Une absence de relevé plus récent ne prouve pas que le solde est actuel.
+- Les soldes rapportés ne sont pas rapprochés automatiquement avec le grand livre.
+- Aucun flux futur, facture non échue, paiement attendu, chèque en circulation ou prévision n'est inclus.
+- Le endpoint ne crée ni ne modifie aucune donnée et ne remplace pas les contrôles de rapprochement bancaire.
+
+Les tests utilisent uniquement des données de mécanique synthétiques, transactionnelles et rollback-scoped. Ils ne prouvent ni l'exactitude d'un relevé réel ni la position de trésorerie d'une entreprise. Aucune règle OHADA, SYSCOHADA ou fiscale n'est encodée dans cette fonctionnalité.
