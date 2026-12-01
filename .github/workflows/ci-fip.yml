@@ -57,7 +57,7 @@ jobs:
           GRANT CREATE ON DATABASE fip_db TO fip_migrator;
           REVOKE CREATE ON SCHEMA public FROM PUBLIC;
           GRANT USAGE, CREATE ON SCHEMA public TO fip_migrator;
-          GRANT USAGE ON SCHEMA public TO fip_runtime_ci;
+          GRANT USAGE ON SCHEMA public TO fip_runtime_ci, fip_user;
           ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
               GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO fip_runtime_ci;
           ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
@@ -382,7 +382,7 @@ jobs:
           psql -h localhost -U postgres -d fip_quoted_role_db -v ON_ERROR_STOP=1 <<'SQL'
           REVOKE CREATE ON SCHEMA public FROM PUBLIC;
           GRANT USAGE, CREATE ON SCHEMA public TO fip_migrator;
-          GRANT USAGE ON SCHEMA public TO "fip runtime ""quoted' ci";
+          GRANT USAGE ON SCHEMA public TO "fip runtime ""quoted' ci", fip_user;
           ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
               GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "fip runtime ""quoted' ci";
           ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
@@ -423,6 +423,57 @@ jobs:
           POSTGRES_DB: fip_quoted_role_db
         run: alembic check
 
+
+      - name: Verify fip_user remains valid when configured as runtime
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-legacy-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+          PGPASSWORD: "ci-only-database-password"
+        run: |
+          alembic downgrade 20261201_0059
+          psql -h localhost -U postgres -d fip_quoted_role_db -v ON_ERROR_STOP=1 <<'SQL'
+          DO $fip$
+          DECLARE
+              v_function regprocedure;
+          BEGIN
+              IF NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_runs', 'SELECT'
+                     )
+                 OR NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_runs', 'INSERT'
+                     )
+                 OR NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_run_events', 'SELECT'
+                     )
+                 OR NOT has_table_privilege(
+                         'fip_user', 'public.fiscal_period_close_run_events', 'INSERT'
+                     ) THEN
+                  RAISE EXCEPTION 'Configured fip_user runtime lost close-run table access';
+              END IF;
+
+              FOREACH v_function IN ARRAY ARRAY[
+                  'public.fip_assert_active_organization_actor(character varying, character varying)'::regprocedure,
+                  'public.fip_assert_ap_coding_subtotal(text, text)'::regprocedure,
+                  'public.fip_lock_open_periods_for_dates(text, date[])'::regprocedure,
+                  'public.fip_touch_fiscal_period_source_revisions(text, text[])'::regprocedure,
+                  'public.fip_period_ledger_gate_passed(text, text)'::regprocedure,
+                  'public.fip_assert_journal_reversal_pair_integrity(text, text)'::regprocedure,
+                  'public.fip_assert_journal_ledger_postings_match(text, text)'::regprocedure
+              ]
+              LOOP
+                  IF NOT has_function_privilege('fip_user', v_function, 'EXECUTE') THEN
+                      RAISE EXCEPTION
+                          'Configured fip_user runtime lost helper EXECUTE on %',
+                          v_function;
+                  END IF;
+              END LOOP;
+          END;
+          $fip$;
+          SQL
+          python -m app.db.runtime_role_preflight --format json --strict
 
       - name: Recreate pre-0060 legacy runtime ACL state and verify forward repair
         env:
