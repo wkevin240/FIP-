@@ -243,36 +243,19 @@ class CustomerInvoiceService:
         invoice_snapshot = await self.repository.get(organization_id, invoice_id)
         if invoice_snapshot is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
-
-        # Keep the same lock order as posting and void-event database triggers:
-        # fiscal period -> journal -> invoice -> source link.
-        period = await self.session.scalar(
-            select(FiscalPeriod)
-            .where(
-                FiscalPeriod.organization_id == organization_id,
-                FiscalPeriod.id == mapping.fiscal_period_id,
-            )
-            .with_for_update()
-        )
-        if period is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fiscal period not found")
-
-        invoice = await self.repository.get_for_update(organization_id, invoice_id)
-        if invoice is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
-        if invoice.status != CustomerInvoiceStatus.ISSUED:
+        if invoice_snapshot.status != CustomerInvoiceStatus.ISSUED:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Only issued invoices can be transferred to accounting",
             )
-        if actor_id in {invoice.created_by, invoice.issued_by}:
+        if actor_id in {invoice_snapshot.created_by, invoice_snapshot.issued_by}:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invoice creator and issuer cannot create its accounting journal",
             )
 
         account_ids = [mapping.receivable_account_id, mapping.revenue_account_id]
-        if invoice.tax_amount > 0:
+        if invoice_snapshot.tax_amount > 0:
             if not mapping.tax_account_id:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -294,10 +277,49 @@ class CustomerInvoiceService:
         functional_currency = await self.session.scalar(
             select(Organization.functional_currency_code).where(Organization.id == organization_id)
         )
-        if functional_currency is None or functional_currency != invoice.currency_code:
+        if functional_currency is None or functional_currency != invoice_snapshot.currency_code:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Customer invoice currency must equal the configured organization functional currency",
+            )
+
+        # Lock order: fiscal period -> invoice -> journal/source link. The
+        # posting and void-event triggers use the same fiscal-period-first order.
+        period = await self.session.scalar(
+            select(FiscalPeriod)
+            .where(
+                FiscalPeriod.organization_id == organization_id,
+                FiscalPeriod.id == mapping.fiscal_period_id,
+            )
+            .with_for_update()
+        )
+        if period is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fiscal period not found")
+
+        invoice = await self.repository.get_for_update(organization_id, invoice_id)
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        if invoice.status != CustomerInvoiceStatus.ISSUED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer invoice status changed before accounting journal creation",
+            )
+        if actor_id in {invoice.created_by, invoice.issued_by}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invoice creator and issuer cannot create its accounting journal",
+            )
+        if (
+            invoice.invoice_number != invoice_snapshot.invoice_number
+            or invoice.invoice_date != invoice_snapshot.invoice_date
+            or invoice.currency_code != invoice_snapshot.currency_code
+            or invoice.subtotal != invoice_snapshot.subtotal
+            or invoice.tax_amount != invoice_snapshot.tax_amount
+            or invoice.total_amount != invoice_snapshot.total_amount
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer invoice financial fields changed during accounting journal preparation",
             )
 
         lines = [
