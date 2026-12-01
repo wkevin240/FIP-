@@ -14,6 +14,7 @@ from app.models.treasury.bank_statement_import import BankStatementImport, BankS
 from app.models.treasury.bank_transaction import BankTransaction
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.treasury.bank_statement_import_repository import BankStatementImportRepository
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 
 CSV_V1_HEADERS = (
     "external_id",
@@ -355,6 +356,13 @@ class BankStatementImportService:
             ) from exc
 
         try:
+            # Acquire fiscal-period locks before advisory import-resource locks
+            # and the bank-account row, matching the period-close lock order.
+            await lock_open_fiscal_periods_for_dates(
+                self.session,
+                organization_id,
+                [row["transaction_date"] for row in rows],
+            )
             lock_resources = {
                 f"import-key:{organization_id}:{idempotency_key}",
                 *{

@@ -97,3 +97,29 @@ No OHADA/SYSCOHADA account mapping, tax treatment, cut-off rule, accrual or
 provision is inferred. Synthetic fixtures prove persistence, authorization,
 idempotency, freshness and database mechanics only; they do not prove
 real-company accounting correctness or regulatory compliance.
+
+## Treasury bank-statement import locking
+
+The Treasury import path now participates in the persisted period-close lock
+protocol. After parsing a statement, `BankStatementImportService` locks every
+distinct transaction date in chronological order before taking advisory import
+resource locks or the bank-account row lock. This prevents a new import from
+racing with close-run creation or approval.
+
+Exact retries of an already persisted import remain read-only and are returned
+before acquiring period locks. A new import is guarded even when all its rows
+would otherwise be classified as duplicates, because it would still create new
+import and source-line evidence for those dates.
+
+Migration `20261201_0052` adds PostgreSQL BEFORE INSERT guards to
+`bank_transactions` and `bank_statement_import_lines`. The shared
+`fip_lock_open_periods_for_dates` function is called by both triggers, so
+direct SQL inserts cannot bypass the configured OPEN-period check. A movement
+date outside every configured fiscal period remains outside this protocol.
+
+This increment covers bank-statement import evidence only. Customer-receipt
+and supplier-payment reconciliation event writers, plus both reconciliation
+ledger-link writers, still require the period-first protocol. Until those
+writers are aligned and the final close endpoint rechecks an approved current
+run under the period lock, an approved snapshot is not a mandatory close
+prerequisite.
