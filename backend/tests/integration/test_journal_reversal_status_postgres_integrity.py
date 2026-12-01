@@ -77,6 +77,16 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                     """
                 )
 
+                await connection.execute(
+                    """
+                    UPDATE journal_entries
+                    SET status = 'POSTED',
+                        posted_at = TIMESTAMPTZ '2026-01-10 12:00:00+00',
+                        posted_by = 'journal-reversal-status-test-actor'
+                    WHERE id = 'reversal-status-original'
+                    """
+                )
+
                 with pytest.raises(asyncpg.PostgresError) as error:
                     async with connection.transaction():
                         await connection.execute(
@@ -87,19 +97,59 @@ async def test_reversed_status_requires_posted_reversal() -> None:
 
                 await connection.execute(
                     """
-                    UPDATE journal_entries
-                    SET status = 'POSTED',
-                        posted_at = TIMESTAMPTZ '2026-01-10 12:00:00+00',
-                        posted_by = 'journal-reversal-status-test-actor'
-                    WHERE id = 'reversal-status-original'
+                    INSERT INTO users
+                        (id, email, hashed_password, is_active, is_superuser, created_at, updated_at)
+                    VALUES
+                        ('reversal-status-requester', 'reversal-status-requester@example.invalid', 'integration-only', TRUE, FALSE, NOW(), NOW()),
+                        ('reversal-status-manager', 'reversal-status-manager@example.invalid', 'integration-only', TRUE, FALSE, NOW(), NOW())
                     """
                 )
                 await connection.execute(
                     """
-                    INSERT INTO journal_entries
-                        (id, organization_id, fiscal_period_id, entry_date, description, status, idempotency_key, idempotency_hash, reversal_of_id, created_by, created_at, updated_at)
+                    INSERT INTO organization_memberships
+                        (id, user_id, organization_id, role, is_active, created_at, updated_at)
                     VALUES
-                        ('reversal-status-reversal', 'reversal-status-org', 'reversal-status-period', '2026-01-10', 'integration-only', 'DRAFT', 'reversal-status-reversal-key', repeat('b', 64), 'reversal-status-original', 'journal-reversal-status-test-creator', NOW(), NOW())
+                        ('reversal-status-membership-requester', 'reversal-status-requester', 'reversal-status-org', 'ACCOUNTANT', TRUE, NOW(), NOW()),
+                        ('reversal-status-membership-manager', 'reversal-status-manager', 'reversal-status-org', 'MANAGER', TRUE, NOW(), NOW())
+                    """
+                )
+                request_id = "00000000-0000-4000-8000-000000000049"
+                await connection.execute(
+                    """
+                    INSERT INTO journal_entry_reversal_events
+                        (id, created_at, updated_at, organization_id, journal_entry_id,
+                         sequence_number, request_id, event_type, reason, actor_id)
+                    VALUES
+                        ('reversal-status-event-requested', NOW(), NOW(), 'reversal-status-org',
+                         'reversal-status-original', 1, $1, 'REVERSAL_REQUESTED',
+                         'Integration-only reversal request', 'reversal-status-requester')
+                    """,
+                    request_id,
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO journal_entry_reversal_events
+                        (id, created_at, updated_at, organization_id, journal_entry_id,
+                         sequence_number, request_id, event_type, reason, actor_id)
+                    VALUES
+                        ('reversal-status-event-approved', NOW(), NOW(), 'reversal-status-org',
+                         'reversal-status-original', 2, $1, 'REVERSAL_APPROVED',
+                         'Integration-only independent approval', 'reversal-status-manager')
+                    """,
+                    request_id,
+                )
+
+                await connection.execute(
+                    """
+                    INSERT INTO journal_entries
+                        (id, organization_id, fiscal_period_id, entry_date, description, status,
+                         idempotency_key, idempotency_hash, reversal_of_id, created_by,
+                         created_at, updated_at)
+                    VALUES
+                        ('reversal-status-reversal', 'reversal-status-org', 'reversal-status-period',
+                         '2026-01-10', 'integration-only', 'DRAFT',
+                         'reversal-status-reversal-key', repeat('b', 64),
+                         'reversal-status-original', 'reversal-status-manager', NOW(), NOW())
                     """
                 )
                 await connection.execute(
@@ -116,7 +166,7 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                     UPDATE journal_entries
                     SET status = 'POSTED',
                         posted_at = TIMESTAMPTZ '2026-01-10 12:05:00+00',
-                        posted_by = 'journal-reversal-status-test-actor'
+                        posted_by = 'reversal-status-manager'
                     WHERE id = 'reversal-status-reversal'
                     """
                 )
