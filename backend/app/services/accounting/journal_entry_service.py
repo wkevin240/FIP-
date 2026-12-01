@@ -83,7 +83,14 @@ class JournalEntryService:
             raise HTTPException(status_code=404, detail="Journal entry not found")
         return entry
 
-    async def create(self, organization_id: str, actor_id: str, data: JournalEntryCreate) -> JournalEntry:
+    async def create(
+        self,
+        organization_id: str,
+        actor_id: str,
+        data: JournalEntryCreate,
+        *,
+        commit: bool = True,
+    ) -> JournalEntry:
         request_hash = self._request_hash(data)
         existing = await self.repository.get_by_idempotency_key(organization_id, data.idempotency_key)
         if existing:
@@ -153,12 +160,14 @@ class JournalEntryService:
                 entity_id=entry.id,
                 payload=self._audit_payload(entry),
             )
-            await self.session.commit()
+            if commit:
+                await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()
-            existing = await self.repository.get_by_idempotency_key(organization_id, data.idempotency_key)
-            if existing and existing.idempotency_hash == request_hash:
-                return await self._load_with_lines(organization_id, existing.id)
+            if commit:
+                existing = await self.repository.get_by_idempotency_key(organization_id, data.idempotency_key)
+                if existing and existing.idempotency_hash == request_hash:
+                    return await self._load_with_lines(organization_id, existing.id)
             raise HTTPException(status_code=409, detail="Journal entry conflicts with an existing idempotency key") from exc
         except Exception:
             await self.session.rollback()

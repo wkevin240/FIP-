@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit.audit_context import AuditContext
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.customer_invoice_journal_entry import CustomerInvoiceJournalEntry
+from app.models.organization import Organization
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.invoicing.customer_invoice_repository import CustomerInvoiceRepository
 from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntryLineCreate
@@ -232,11 +234,27 @@ class CustomerInvoiceService:
         invoice_id: str,
         mapping: CustomerInvoiceAccountingEntryCreate,
     ):
-        invoice = await self.get(organization_id, invoice_id)
+        invoice = await self.repository.get_for_update(organization_id, invoice_id)
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
         if invoice.status != CustomerInvoiceStatus.ISSUED:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Only issued invoices can be transferred to accounting",
+            )
+        if actor_id in {invoice.created_by, invoice.issued_by}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invoice creator and issuer cannot create its accounting journal",
+            )
+
+        functional_currency = await self.session.scalar(
+            select(Organization.functional_currency_code).where(Organization.id == organization_id)
+        )
+        if functional_currency is None or functional_currency != invoice.currency_code:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer invoice currency must equal the configured organization functional currency",
             )
 
         account_ids = [mapping.receivable_account_id, mapping.revenue_account_id]
@@ -294,7 +312,95 @@ class CustomerInvoiceService:
             idempotency_key=f"customer-invoice:{invoice.id}:recognition:v1",
             lines=lines,
         )
-        return await JournalEntryService(self.session).create(organization_id, actor_id, entry_data)
+        request_hash = JournalEntryService._request_hash(entry_data)
+        existing_link = await self.session.scalar(
+            select(CustomerInvoiceJournalEntry).where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == invoice.id,
+            )
+        )
+        journal_service = JournalEntryService(self.session)
+        if existing_link is not None:
+            if existing_link.request_hash != request_hash:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Customer invoice already has a source-linked journal with a different accounting mapping",
+                )
+            return await journal_service.get(organization_id, existing_link.journal_entry_id)
+
+        try:
+            entry = await journal_service.create(
+                organization_id,
+                actor_id,
+                entry_data,
+                commit=False,
+            )
+            if entry.created_by != actor_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An existing unlinked customer-invoice journal was created by another user",
+                )
+
+            source_link = CustomerInvoiceJournalEntry(
+                organization_id=organization_id,
+                invoice_id=invoice.id,
+                journal_entry_id=entry.id,
+                receivable_account_id=mapping.receivable_account_id,
+                revenue_account_id=mapping.revenue_account_id,
+                tax_account_id=mapping.tax_account_id,
+                idempotency_key=entry_data.idempotency_key,
+                request_hash=request_hash,
+                created_by=actor_id,
+            )
+            self.session.add(source_link)
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="CUSTOMER_INVOICE_ACCOUNTING_ENTRY_LINKED",
+                ),
+                entity_type="customer_invoice_journal_entry",
+                entity_id=source_link.id,
+                payload={
+                    "invoice_id": invoice.id,
+                    "journal_entry_id": entry.id,
+                    "fiscal_period_id": entry.fiscal_period_id,
+                    "receivable_account_id": mapping.receivable_account_id,
+                    "revenue_account_id": mapping.revenue_account_id,
+                    "tax_account_id": mapping.tax_account_id,
+                    "request_hash": request_hash,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer invoice accounting provenance conflicts with existing data",
+            ) from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        return await journal_service.get(organization_id, entry.id)
+
+    async def get_accounting_entry(self, organization_id: str, invoice_id: str):
+        invoice = await self.repository.get(organization_id, invoice_id)
+        if invoice is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        source_link = await self.session.scalar(
+            select(CustomerInvoiceJournalEntry).where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == invoice_id,
+            )
+        )
+        if source_link is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Customer invoice has no source-linked accounting journal",
+            )
+        return await JournalEntryService(self.session).get(organization_id, source_link.journal_entry_id)
 
     async def _persist_with_audit(
         self,

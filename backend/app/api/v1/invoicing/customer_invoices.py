@@ -91,6 +91,18 @@ async def create_customer_invoice_accounting_entry(
     )
 
 
+@router.get(
+    "/{invoice_id}/accounting-entry",
+    response_model=JournalEntryResponse,
+)
+async def read_customer_invoice_accounting_entry(
+    invoice_id: str,
+    tenant: CurrentTenant = Depends(require_permission("journal_entry:read")),
+    service: CustomerInvoiceService = Depends(get_customer_invoice_service),
+):
+    return await service.get_accounting_entry(tenant.organization_id, invoice_id)
+
+
 @router.post("/{invoice_id}/issue", response_model=CustomerInvoiceResponse)
 async def issue_customer_invoice(
     invoice_id: str,
