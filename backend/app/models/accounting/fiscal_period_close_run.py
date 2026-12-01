@@ -1,4 +1,5 @@
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -37,6 +38,10 @@ class FiscalPeriodCloseRun(Base):
             name="ck_fiscal_period_close_runs_sequence_positive",
         ),
         CheckConstraint(
+            "source_revision IS NULL OR source_revision >= 0",
+            name="ck_fiscal_period_close_runs_source_revision_nonnegative",
+        ),
+        CheckConstraint(
             "length(request_id) = 36",
             name="ck_fiscal_period_close_runs_request_id_length",
         ),
@@ -62,6 +67,7 @@ class FiscalPeriodCloseRun(Base):
     )
     request_id = Column(String(36), nullable=False)
     sequence_number = Column(Integer, nullable=False)
+    source_revision = Column(BigInteger, nullable=True)
     checklist_version = Column(String(64), nullable=False)
     snapshot_json = Column(Text, nullable=False)
     snapshot_sha256 = Column(String(64), nullable=False)

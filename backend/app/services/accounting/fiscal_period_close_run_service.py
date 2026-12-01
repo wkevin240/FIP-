@@ -83,6 +83,7 @@ class FiscalPeriodCloseRunService:
                 FiscalPeriod.id == period_id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if period is None:
             raise HTTPException(status_code=404, detail="Fiscal period not found")
@@ -115,10 +116,12 @@ class FiscalPeriodCloseRunService:
             checklist_version=self.CHECKLIST_VERSION,
             snapshot_json=canonical,
             snapshot_sha256=digest,
+            source_revision=period.source_revision,
             created_by_user_id=actor_id,
         )
         self.session.add(run)
         await self.session.flush()
+        await self.session.refresh(run, attribute_names=["source_revision"])
 
         await self.audit_repository.append(
             AuditContext(
@@ -133,6 +136,7 @@ class FiscalPeriodCloseRunService:
                 "fiscal_period_id": period_id,
                 "checklist_version": self.CHECKLIST_VERSION,
                 "snapshot_sha256": digest,
+                "source_revision": run.source_revision,
                 "event": "CREATED",
             },
         )
@@ -153,10 +157,12 @@ class FiscalPeriodCloseRunService:
             raise HTTPException(status_code=404, detail="Fiscal period close run not found")
 
         period = await self.session.scalar(
-            select(FiscalPeriod).where(
+            select(FiscalPeriod)
+            .where(
                 FiscalPeriod.organization_id == organization_id,
                 FiscalPeriod.id == period_id,
             )
+            .execution_options(populate_existing=True)
         )
         events = list(
             (
@@ -186,6 +192,8 @@ class FiscalPeriodCloseRunService:
             and period.status == FiscalPeriodStatus.CLOSED
             and latest_type == "CLOSED"
             and latest_period_run_id == run.id
+            and run.source_revision is not None
+            and run.source_revision == period.source_revision
         ):
             # The immutable CLOSED event records that this exact snapshot was
             # used for the successful status transition. Only the latest run
@@ -199,10 +207,17 @@ class FiscalPeriodCloseRunService:
                     raise
 
         if period is not None and period.status == FiscalPeriodStatus.CLOSED:
-            is_current = latest_type == "CLOSED" and latest_period_run_id == run.id
+            is_current = (
+                latest_type == "CLOSED"
+                and latest_period_run_id == run.id
+                and run.source_revision is not None
+                and run.source_revision == period.source_revision
+            )
         elif period is not None and period.status == FiscalPeriodStatus.OPEN:
             is_current = (
                 current_digest == run.snapshot_sha256
+                and run.source_revision is not None
+                and run.source_revision == period.source_revision
                 and latest_type not in {"STALE", "CLOSED"}
             )
         else:
@@ -217,6 +232,7 @@ class FiscalPeriodCloseRunService:
             request_id=run.request_id,
             checklist_version=run.checklist_version,
             snapshot_sha256=run.snapshot_sha256,
+            source_revision=run.source_revision,
             snapshot=snapshot,
             created_by_user_id=run.created_by_user_id,
             created_at=run.created_at,
@@ -266,6 +282,7 @@ class FiscalPeriodCloseRunService:
             payload={
                 "fiscal_period_id": run.fiscal_period_id,
                 "snapshot_sha256": run.snapshot_sha256,
+                "source_revision": run.source_revision,
                 "event": event_type,
                 "reason": reason,
                 "acknowledge_review_items": acknowledge_review_items,
@@ -292,6 +309,7 @@ class FiscalPeriodCloseRunService:
                 FiscalPeriod.id == period_id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if period is None:
             raise HTTPException(status_code=404, detail="Fiscal period not found")
@@ -362,6 +380,30 @@ class FiscalPeriodCloseRunService:
                 raise HTTPException(
                     status_code=409,
                     detail="The fiscal period is no longer OPEN; the close-run snapshot is stale",
+                )
+
+            if (
+                run.source_revision is None
+                or run.source_revision != period.source_revision
+            ):
+                await self._append_decision(
+                    organization_id=organization_id,
+                    run=run,
+                    actor_id=actor_id,
+                    request_id=str(data.request_id),
+                    event_type="STALE",
+                    reason=reason,
+                    acknowledge_review_items=data.acknowledge_review_items,
+                    audit_payload={
+                        "stale_reason": "SOURCE_REVISION_CHANGED",
+                        "captured_source_revision": run.source_revision,
+                        "current_source_revision": period.source_revision,
+                    },
+                )
+                await self.session.commit()
+                raise HTTPException(
+                    status_code=409,
+                    detail="Financial source data changed after snapshot capture; create a new close run",
                 )
 
             current, _, current_digest = await self._capture(organization_id, period_id)

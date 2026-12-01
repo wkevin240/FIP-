@@ -337,3 +337,25 @@ This increment does not introduce accounting cut-off rules, OHADA/SYSCOHADA
 mappings, accruals, provisions or tax treatment. Dates outside configured
 fiscal periods remain outside the period-lock protocol and need a separately
 approved policy before they can be included in a close boundary.
+
+### Database freshness fence for mandatory period close — current increment
+
+Migration `20261201_0056` adds a monotonic source revision to each fiscal
+period and captures it on every newly created close run under the period row
+lock. Existing date-based AR/AP/Treasury guards advance the revision, and new
+PostgreSQL triggers cover journal entries, journal lines, ledger postings,
+posted-journal reversal events and invoice-to-journal provenance links. Period
+boundary edits also advance the revision.
+
+The database rejects APPROVED/CLOSED close-run events when the captured
+revision is no longer current and independently re-evaluates the hard GL gate.
+The period status trigger repeats these checks at the OPEN-to-CLOSED
+transition. The close service marks a changed run STALE and requires a new
+snapshot and independent approval. A PostgreSQL integration contract mutates
+the GL after approval, proves the direct SQL CLOSED-event insert is rejected,
+and verifies that the service leaves the period OPEN.
+
+This is a database concurrency and integrity guarantee, not an accounting
+classification or regulatory interpretation. The canonical application
+snapshot remains separately SHA-256 verified; the trusted database owner and
+application role remain privileged infrastructure boundaries.
