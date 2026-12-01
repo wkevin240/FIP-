@@ -155,13 +155,15 @@ def upgrade() -> None:
                     USING ERRCODE = '23514';
             END IF;
 
-            IF EXISTS (
-                SELECT 1
-                  FROM journal_entries original
-                 WHERE original.organization_id = NEW.organization_id
-                   AND original.reversal_of_id = NEW.id
-                   AND original.status = 'REVERSED'
-            ) AND NEW.status <> 'POSTED' THEN
+            IF NEW.reversal_of_id IS NOT NULL
+               AND EXISTS (
+                    SELECT 1
+                      FROM journal_entries original
+                     WHERE original.organization_id = NEW.organization_id
+                       AND original.id = NEW.reversal_of_id
+                       AND original.status = 'REVERSED'
+               )
+               AND NEW.status <> 'POSTED' THEN
                 RAISE EXCEPTION
                     'A reversal referenced by a REVERSED journal entry must remain POSTED'
                     USING ERRCODE = '23514';
