@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -211,6 +211,13 @@ async def test_customer_invoice_journal_provenance_runs_through_authenticated_ap
                     "revenue_account_id": revenue_id,
                     "tax_account_id": tax_id,
                 }
+                for forbidden_actor_id in (invoice_creator_id, invoice_issuer_id):
+                    forbidden_response = await client.post(
+                        f"/api/v1/customer-invoices/{invoice_id}/accounting-entry",
+                        headers={"Authorization": f"Bearer {tokens[forbidden_actor_id]}"},
+                        json=mapping,
+                    )
+                    assert forbidden_response.status_code == 403
                 draft_response = await client.post(
                     f"/api/v1/customer-invoices/{invoice_id}/accounting-entry",
                     headers={"Authorization": f"Bearer {tokens[journal_creator_id]}"},
@@ -262,6 +269,27 @@ async def test_customer_invoice_journal_provenance_runs_through_authenticated_ap
                     json=conflicting_mapping,
                 )
                 assert conflict_response.status_code == 409
+
+                await session.execute(
+                    update(Account).where(Account.id == receivable_id).values(is_active=False)
+                )
+                await session.commit()
+                inactive_account_post = await client.post(
+                    f"/api/v1/accounting/journal-entries/{journal_entry_id}/post",
+                    headers={"Authorization": f"Bearer {tokens[journal_poster_id]}"},
+                )
+                assert inactive_account_post.status_code == 409
+                postings_while_account_inactive = await session.scalar(
+                    select(func.count(LedgerPosting.id)).where(
+                        LedgerPosting.organization_id == organization_id,
+                        LedgerPosting.journal_entry_id == journal_entry_id,
+                    )
+                )
+                assert postings_while_account_inactive == 0
+                await session.execute(
+                    update(Account).where(Account.id == receivable_id).values(is_active=True)
+                )
+                await session.commit()
 
                 post_response = await client.post(
                     f"/api/v1/accounting/journal-entries/{journal_entry_id}/post",
