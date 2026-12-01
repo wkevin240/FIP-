@@ -395,7 +395,7 @@ def upgrade() -> None:
         CREATE OR REPLACE FUNCTION fip_guard_fiscal_period_source_revision_monotonic()
         RETURNS trigger
         LANGUAGE plpgsql
-        AS $
+        AS $$
         BEGIN
             IF NEW.source_revision < OLD.source_revision THEN
                 RAISE EXCEPTION 'Fiscal-period source revision cannot move backwards'
@@ -403,7 +403,7 @@ def upgrade() -> None:
             END IF;
             RETURN NEW;
         END;
-        $;
+        $$;
         """
     )
     op.execute(
@@ -419,7 +419,7 @@ def upgrade() -> None:
         CREATE OR REPLACE FUNCTION fip_guard_account_organization_with_ledger()
         RETURNS trigger
         LANGUAGE plpgsql
-        AS $
+        AS $$
         BEGIN
             IF NEW.organization_id IS DISTINCT FROM OLD.organization_id
                AND EXISTS (
@@ -432,7 +432,7 @@ def upgrade() -> None:
             END IF;
             RETURN NEW;
         END;
-        $;
+        $$;
         """
     )
     op.execute(
