@@ -139,6 +139,9 @@ def upgrade() -> None:
         RETURNS trigger
         LANGUAGE plpgsql
         AS $fip$
+        DECLARE
+            v_current_status text;
+            v_current_reversal_of_id text;
         BEGIN
             IF TG_OP = 'UPDATE'
                AND OLD.reversal_of_id IS NOT NULL
@@ -155,29 +158,43 @@ def upgrade() -> None:
                     USING ERRCODE = '23514';
             END IF;
 
-            IF NEW.reversal_of_id IS NOT NULL
+            -- This is a deferred constraint trigger. Multiple row changes may
+            -- occur in one transaction (DRAFT reversal insert, then POSTED);
+            -- validate the final stored row rather than the queued NEW snapshot.
+            SELECT status::text, reversal_of_id
+              INTO v_current_status, v_current_reversal_of_id
+              FROM journal_entries
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.id;
+
+            IF NOT FOUND THEN
+                RETURN NEW;
+            END IF;
+
+            IF v_current_reversal_of_id IS NOT NULL
                AND EXISTS (
                     SELECT 1
                       FROM journal_entries original
                      WHERE original.organization_id = NEW.organization_id
-                       AND original.id = NEW.reversal_of_id
+                       AND original.id = v_current_reversal_of_id
                        AND original.status = 'REVERSED'
                )
-               AND NEW.status <> 'POSTED' THEN
+               AND v_current_status <> 'POSTED' THEN
                 RAISE EXCEPTION
                     'A reversal referenced by a REVERSED journal entry must remain POSTED'
                     USING ERRCODE = '23514';
             END IF;
 
-            IF NEW.status = 'REVERSED' THEN
+            IF v_current_status = 'REVERSED' THEN
                 PERFORM fip_assert_journal_reversal_pair_integrity(
                     NEW.organization_id,
                     NEW.id
                 );
-            ELSIF NEW.reversal_of_id IS NOT NULL AND NEW.status = 'POSTED' THEN
+            ELSIF v_current_reversal_of_id IS NOT NULL
+                  AND v_current_status = 'POSTED' THEN
                 PERFORM fip_assert_journal_reversal_pair_integrity(
                     NEW.organization_id,
-                    NEW.reversal_of_id
+                    v_current_reversal_of_id
                 );
             END IF;
 
