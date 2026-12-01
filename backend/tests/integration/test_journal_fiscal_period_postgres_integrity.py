@@ -59,8 +59,8 @@ async def test_journal_entries_cannot_bypass_closed_fiscal_periods() -> None:
                     await session.execute(
                         text(
                             """
-                            INSERT INTO organizations (id, name, is_active)
-                            VALUES (:id, 'integration-only', TRUE)
+                            INSERT INTO organizations (id, name, is_active, created_at, updated_at)
+                            VALUES (:id, 'integration-only', TRUE, NOW(), NOW())
                             """
                         ),
                         {"id": organization_id},
@@ -75,10 +75,10 @@ async def test_journal_entries_cannot_bypass_closed_fiscal_periods() -> None:
                                 """
                                 INSERT INTO users (
                                     id, email, full_name, hashed_password,
-                                    is_active, is_superuser
+                                    is_active, is_superuser, created_at, updated_at
                                 ) VALUES (
                                     :id, :email, :full_name, 'integration-only',
-                                    TRUE, FALSE
+                                    TRUE, FALSE, NOW(), NOW()
                                 )
                                 """
                             ),
@@ -92,8 +92,9 @@ async def test_journal_entries_cannot_bypass_closed_fiscal_periods() -> None:
                             text(
                                 """
                                 INSERT INTO organization_memberships (
-                                    id, user_id, organization_id, role, is_active
-                                ) VALUES (:id, :user_id, :org, :role, TRUE)
+                                    id, user_id, organization_id, role, is_active,
+                                    created_at, updated_at
+                                ) VALUES (:id, :user_id, :org, :role, TRUE, NOW(), NOW())
                                 """
                             ),
                             {
