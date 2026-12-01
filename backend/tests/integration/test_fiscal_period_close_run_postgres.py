@@ -167,6 +167,7 @@ async def create_tenant(session: AsyncSession) -> dict[str, str]:
         "creator_id": creator_id,
         "reviewer_id": reviewer_id,
         "owner_id": owner_id,
+        "fiscal_year_id": fiscal_year_id,
         "period_id": period_id,
     }
 
