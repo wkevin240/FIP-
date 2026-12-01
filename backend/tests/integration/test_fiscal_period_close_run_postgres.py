@@ -395,10 +395,10 @@ async def test_period_status_cannot_be_closed_by_direct_sql_without_close_event(
                         """
                         INSERT INTO fiscal_periods (
                             id, organization_id, fiscal_year_id, name,
-                            start_date, end_date, status
+                            start_date, end_date, status, created_at, updated_at
                         ) VALUES (
                             :id, :org, :year, 'Direct closed insert',
-                            DATE '2026-01-01', DATE '2026-01-31', 'CLOSED'
+                            DATE '2026-01-01', DATE '2026-01-31', 'CLOSED', NOW(), NOW()
                         )
                         """
                     ),
