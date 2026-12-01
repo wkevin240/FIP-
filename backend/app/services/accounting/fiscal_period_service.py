@@ -244,7 +244,7 @@ class FiscalPeriodService:
             .join(JournalEntry, JournalEntry.id == JournalEntryLine.journal_entry_id)
             .where(
                 JournalEntry.organization_id == organization_id,
-                JournalEntry.status == JournalEntryStatus.POSTED,
+                JournalEntry.status.in_((JournalEntryStatus.POSTED, JournalEntryStatus.REVERSED)),
                 JournalEntry.fiscal_period_id == FiscalPeriod.id,
                 JournalEntry.entry_date >= FiscalPeriod.start_date,
                 JournalEntry.entry_date <= FiscalPeriod.end_date,
