@@ -215,6 +215,14 @@ jobs:
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_invoice_journal_provenance_postgres.py
+      - name: Verify customer invoice journal void lifecycle PostgreSQL contract
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_customer_invoice_journal_void_lifecycle_postgres.py
       - name: Verify customer receipt allocation PostgreSQL invariants
         env:
           POSTGRES_SERVER: localhost
