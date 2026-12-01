@@ -274,6 +274,78 @@ async def collect_runtime_database_inventory(
         """,
     )
 
+    default_function_privileges = await _fetch_rows(
+        connection,
+        """
+        WITH creator_schemas AS (
+            SELECT role.oid AS owner_oid,
+                   role.rolname AS owner_role,
+                   namespace.oid AS schema_oid,
+                   namespace.nspname AS schema_name
+              FROM pg_roles AS role
+              CROSS JOIN pg_namespace AS namespace
+             WHERE role.rolname !~ '^pg_'
+               AND NOT role.rolsuper
+               AND namespace.nspname !~ :system_schema_pattern
+               AND namespace.nspname <> 'information_schema'
+               AND has_schema_privilege(role.oid, namespace.oid, 'CREATE')
+               AND has_schema_privilege(current_user, namespace.oid, 'USAGE')
+        ),
+        effective_defaults AS (
+            SELECT creator.owner_role,
+                   creator.schema_name,
+                   creator.owner_oid,
+                   (
+                       COALESCE(
+                           global_acl.defaclacl,
+                           acldefault('f', creator.owner_oid)
+                       )
+                       || COALESCE(schema_acl.defaclacl, ARRAY[]::aclitem[])
+                   ) AS effective_acl,
+                   global_acl.defaclrole IS NOT NULL AS has_global_default_acl,
+                   schema_acl.defaclrole IS NOT NULL AS has_schema_default_acl,
+                   pg_has_role(
+                       current_user, creator.owner_oid, 'MEMBER'
+                   ) AS member_of_owner
+              FROM creator_schemas AS creator
+              LEFT JOIN pg_default_acl AS global_acl
+                ON global_acl.defaclrole = creator.owner_oid
+               AND global_acl.defaclnamespace = 0
+               AND global_acl.defaclobjtype = 'f'
+              LEFT JOIN pg_default_acl AS schema_acl
+                ON schema_acl.defaclrole = creator.owner_oid
+               AND schema_acl.defaclnamespace = creator.schema_oid
+               AND schema_acl.defaclobjtype = 'f'
+        )
+        SELECT defaults.owner_role,
+               defaults.schema_name,
+               CASE
+                   WHEN expanded_acl.grantee = 0 THEN 'PUBLIC'
+                   ELSE grantee.rolname
+               END AS grantee,
+               expanded_acl.privilege_type,
+               expanded_acl.is_grantable,
+               defaults.has_global_default_acl,
+               defaults.has_schema_default_acl,
+               defaults.member_of_owner
+          FROM effective_defaults AS defaults
+          CROSS JOIN LATERAL aclexplode(defaults.effective_acl) AS expanded_acl
+          LEFT JOIN pg_roles AS grantee
+            ON grantee.oid = expanded_acl.grantee
+         WHERE expanded_acl.privilege_type = 'EXECUTE'
+           AND CASE
+                   WHEN expanded_acl.grantee = 0 THEN TRUE
+                   ELSE pg_has_role(
+                       current_user, expanded_acl.grantee, 'MEMBER'
+                   )
+               END
+         ORDER BY defaults.schema_name,
+                  defaults.owner_role,
+                  grantee
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
     protected_tables = await _fetch_rows(
         connection,
         """
@@ -312,8 +384,157 @@ async def collect_runtime_database_inventory(
         "types": types,
         "extensions": extensions,
         "default_privileges": default_privileges,
+        "default_function_privileges": default_function_privileges,
         "protected_tables": protected_tables,
     }
+
+
+def _parse_search_path_setting(proconfig: Any) -> list[str] | None:
+    """Parse a routine's stored search_path setting without guessing on malformed input."""
+    values: list[str] = []
+    for setting in proconfig or []:
+        key, separator, value = str(setting).partition("=")
+        if separator and key.strip().lower() == "search_path":
+            values.append(value.strip())
+    if len(values) != 1 or not values[0]:
+        return None
+
+    raw = values[0]
+    parts: list[str] = []
+    current: list[str] = []
+    quoted = False
+    index = 0
+    while index < len(raw):
+        character = raw[index]
+        if character == '"':
+            current.append(character)
+            if quoted and index + 1 < len(raw) and raw[index + 1] == '"':
+                current.append(raw[index + 1])
+                index += 2
+                continue
+            quoted = not quoted
+        elif character == "," and not quoted:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(character)
+        index += 1
+
+    if quoted:
+        return None
+    parts.append("".join(current).strip())
+
+    tokens: list[str] = []
+    for part in parts:
+        if not part:
+            return None
+        if part.startswith('"'):
+            if not part.endswith('"') or len(part) < 2:
+                return None
+            inner = part[1:-1]
+            identifier: list[str] = []
+            cursor = 0
+            while cursor < len(inner):
+                if inner[cursor] == '"':
+                    if cursor + 1 >= len(inner) or inner[cursor + 1] != '"':
+                        return None
+                    identifier.append('"')
+                    cursor += 2
+                else:
+                    identifier.append(inner[cursor])
+                    cursor += 1
+            token = "".join(identifier)
+        else:
+            if '"' in part:
+                return None
+            token = part.lower()
+        if not token:
+            return None
+        tokens.append(token)
+    return tokens
+
+
+def _security_definer_search_path_findings(
+    routine: dict[str, Any],
+    *,
+    schemas: dict[str, dict[str, Any]],
+    current_role: str | None,
+) -> list[tuple[str, str, str]]:
+    """Return conservative findings for an executable SECURITY DEFINER routine."""
+    tokens = _parse_search_path_setting(routine.get("proconfig"))
+    if tokens is None:
+        return [
+            (
+                "SECURITY_DEFINER_UNPINNED_SEARCH_PATH",
+                "critical",
+                "The executable SECURITY DEFINER routine has no single parseable function-level search_path",
+            )
+        ]
+
+    unsafe_reasons: list[str] = []
+    if not tokens or tokens[0] != "pg_catalog" or tokens.count("pg_catalog") != 1:
+        unsafe_reasons.append("pg_catalog must appear exactly once and first")
+    if not tokens or tokens[-1] != "pg_temp" or tokens.count("pg_temp") != 1:
+        unsafe_reasons.append("pg_temp must appear exactly once and last")
+    if any(
+        token in {"public", "$user"}
+        or token.startswith("pg_temp_")
+        or (token.startswith("pg_") and token not in {"pg_catalog", "pg_temp"})
+        for token in tokens
+    ):
+        unsafe_reasons.append("public, $user and other pg_* schemas are not accepted in a SECURITY DEFINER search_path")
+
+    if unsafe_reasons:
+        return [
+            (
+                "SECURITY_DEFINER_UNSAFE_SEARCH_PATH",
+                "critical",
+                "; ".join(unsafe_reasons),
+            )
+        ]
+
+    custom_schemas = [token for token in tokens if token not in {"pg_catalog", "pg_temp"}]
+    review_schemas: list[str] = []
+    for schema_name in custom_schemas:
+        schema = schemas.get(schema_name)
+        if schema is None:
+            return [
+                (
+                    "SECURITY_DEFINER_SEARCH_PATH_SCHEMA_MISSING",
+                    "critical",
+                    f"The function search_path references non-system schema {schema_name!r}, which is absent from the inventory",
+                )
+            ]
+        if (
+            schema.get("can_create") is True
+            or schema.get("owner_role") == current_role
+            or schema.get("member_of_owner") is True
+        ):
+            return [
+                (
+                    "SECURITY_DEFINER_WRITABLE_SEARCH_PATH",
+                    "critical",
+                    f"The runtime role can create objects in or assume ownership of search_path schema {schema_name!r}",
+                )
+            ]
+        review_schemas.append(schema_name)
+
+    if review_schemas:
+        return [
+            (
+                "SECURITY_DEFINER_CUSTOM_SCHEMA_REVIEW",
+                "warning",
+                "Review the function body and all CREATE grants on trusted search_path schemas: "
+                + ", ".join(review_schemas),
+            )
+        ]
+    return [
+        (
+            "SECURITY_DEFINER_EXECUTABLE",
+            "warning",
+            "A SECURITY DEFINER routine is executable by the runtime role; review its body and owner even though its search_path is pinned to pg_catalog, pg_temp",
+        )
+    ]
 
 
 def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
@@ -476,17 +697,13 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             and routine.get("executable_by_runtime") is True
             and routine.get("return_type") not in {"trigger", "event_trigger"}
         ):
-            config = routine.get("proconfig") or []
-            has_search_path = any(str(item).lower().startswith("search_path=") for item in config)
-            add(
-                "SECURITY_DEFINER_EXECUTABLE",
-                (
-                    "A SECURITY DEFINER routine is executable by the runtime role; review its owner, "
-                    "body and fixed search_path"
-                ),
-                severity="warning" if has_search_path else "critical",
-                object_name=name,
+            path_findings = _security_definer_search_path_findings(
+                routine,
+                schemas={schema["schema_name"]: schema for schema in inventory.get("schemas", [])},
+                current_role=current_role,
             )
+            for code, severity, detail in path_findings:
+                add(code, detail, severity=severity, object_name=name)
 
     for item in inventory.get("types", []):
         if item.get("owner_role") == current_role or item.get("member_of_owner") is True:
@@ -518,6 +735,25 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 f'{"tables" if grant["object_type"] == "r" else "sequences"}'
             ),
             object_name=f'{grant["schema_name"]} (owner: {grant["owner_role"]})',
+        )
+
+    for grant in inventory.get("default_function_privileges", []):
+        object_name = f'{grant["schema_name"]} (creator: {grant["owner_role"]})'
+        if grant.get("member_of_owner") is True:
+            add(
+                "DEFAULT_FUNCTION_OWNER_ACCESS",
+                "The runtime role can assume the role that creates future routines in this schema",
+                object_name=object_name,
+            )
+        grantee = grant.get("grantee", "unknown role")
+        add(
+            "DEFAULT_FUNCTION_EXECUTE",
+            (
+                f'Future functions/procedures created by {grant["owner_role"]} '
+                f'in schema {grant["schema_name"]} grant EXECUTE to {grantee}'
+            ),
+            severity="warning",
+            object_name=object_name,
         )
 
     protected = {row["table_name"]: row for row in inventory.get("protected_tables", [])}
@@ -576,6 +812,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             "extensions": len(inventory.get("extensions", [])),
             "role_memberships": len(inventory.get("memberships", [])),
             "dangerous_default_privileges": len(inventory.get("default_privileges", [])),
+            "default_function_execute_grants": len(inventory.get("default_function_privileges", [])),
         },
         "findings": findings,
     }
@@ -619,7 +856,8 @@ def _render_text(report: dict[str, Any]) -> str:
             "Inventory: "
             f'{summary["schemas"]} schemas, {summary["relations"]} relations, '
             f'{summary["sequences"]} sequences, {summary["routines"]} routines, '
-            f'{summary["extensions"]} extensions'
+            f'{summary["extensions"]} extensions, '
+            f'{summary["default_function_execute_grants"]} future function EXECUTE grants'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
