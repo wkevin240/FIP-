@@ -54,7 +54,7 @@ def upgrade() -> None:
     op.execute(
         """
         CREATE OR REPLACE FUNCTION fip_assign_fiscal_period_close_run_sequence()
-        RETURNS trigger LANGUAGE plpgsql AS $
+        RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE
             v_period_status text;
         BEGIN
@@ -79,7 +79,7 @@ def upgrade() -> None:
                AND fiscal_period_id = NEW.fiscal_period_id;
             RETURN NEW;
         END;
-        $;
+        $$;
         """
     )
     op.execute(
