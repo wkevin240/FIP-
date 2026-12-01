@@ -247,7 +247,7 @@ again before the period status changes to CLOSED. A mutation after snapshot
 capture therefore invalidates the run even when the checklist counts or
 canonical JSON happen to remain unchanged. The service records a terminal
 STALE event and returns HTTP 409 rather than using the old approval. A PostgreSQL
-contract changes a bank-transaction description without changing the canonical
+contract changes a supplier-invoice description without changing the canonical
 checklist, proves the source revision alone invalidates the approval, and verifies
 direct UPDATE/DELETE attempts are rejected after closure.
 
