@@ -114,6 +114,16 @@ def _assert_migration_and_runtime_identities(runtime_role_literal: str) -> None:
                         USING ERRCODE = '42501';
                 END IF;
 
+                IF pg_has_role(
+                       v_runtime_role_name::name,
+                       'fip_user'::name,
+                       'MEMBER'
+                   ) THEN
+                    RAISE EXCEPTION
+                        'Configured API runtime role inherits legacy fip_user privileges; remove that membership before ACL repair'
+                        USING ERRCODE = '42501';
+                END IF;
+
                 IF current_user = 'fip_user'
                    OR pg_has_role('fip_user', current_user::text, 'USAGE')
                    OR pg_has_role('fip_user', current_user::text, 'MEMBER')
