@@ -20,7 +20,8 @@ depends_on: Union[str, Sequence[str], None] = None
 
 # These non-trigger helpers are called from invoker-context trigger functions.
 # PostgreSQL checks EXECUTE for nested function calls under the effective
-# invoker. The trigger entry points themselves are not part of this allowlist.
+# invoker. Trigger entry points are revoked from PUBLIC separately; they are
+# created and attached by the migration owner, not called directly by the API.
 _RUNTIME_TRIGGER_HELPERS = (
     "public.fip_assert_active_organization_actor(character varying, character varying)",
     "public.fip_assert_ap_coding_subtotal(text, text)",
@@ -74,6 +75,32 @@ def _apply_function_acl_policy() -> None:
     _assert_dedicated_migration_identity()
     op.execute(
         "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
+    )
+    op.execute(
+        """
+        DO $fip$
+        DECLARE
+            v_function regprocedure;
+        BEGIN
+            FOR v_function IN
+                SELECT routine.oid::regprocedure
+                  FROM pg_proc AS routine
+                  JOIN pg_namespace AS namespace
+                    ON namespace.oid = routine.pronamespace
+                 WHERE namespace.nspname = 'public'
+                   AND routine.prorettype = 'trigger'::regtype
+                   AND routine.proowner = (
+                       SELECT oid FROM pg_roles WHERE rolname = current_user
+                   )
+            LOOP
+                EXECUTE format(
+                    'REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC',
+                    v_function
+                );
+            END LOOP;
+        END;
+        $fip$;
+        """
     )
 
     for signature in _RUNTIME_TRIGGER_HELPERS:
