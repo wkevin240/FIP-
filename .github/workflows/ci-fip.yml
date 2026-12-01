@@ -15,17 +15,20 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      POSTGRES_MIGRATION_USER: fip_migrator
+      POSTGRES_MIGRATION_PASSWORD: "ci-only-migration-password"
     services:
       postgres:
         image: postgres:15
         env:
-          POSTGRES_USER: fip_user
+          POSTGRES_USER: postgres
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U fip_user -d fip_db"
+          --health-cmd "pg_isready -U postgres -d fip_db"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -39,6 +42,25 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install .
+      - name: Provision separate PostgreSQL migration and runtime roles
+        env:
+          PGPASSWORD: "ci-only-database-password"
+        run: |
+          psql -h localhost -U postgres -d fip_db -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE fip_migrator LOGIN PASSWORD 'ci-only-migration-password'
+              NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          CREATE ROLE fip_user LOGIN PASSWORD 'ci-only-database-password'
+              NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          GRANT CONNECT ON DATABASE fip_db TO fip_migrator, fip_user;
+          GRANT CREATE ON DATABASE fip_db TO fip_migrator;
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+          GRANT USAGE, CREATE ON SCHEMA public TO fip_migrator;
+          GRANT USAGE ON SCHEMA public TO fip_user;
+          ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
+              GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO fip_user;
+          ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
+              GRANT USAGE, SELECT ON SEQUENCES TO fip_user;
+          SQL
       - name: Run unit tests
         run: pytest -q backend/tests/unit
       - name: Verify Alembic has one merged head
@@ -255,6 +277,14 @@ jobs:
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_fiscal_period_close_run_postgres.py
+      - name: Verify PostgreSQL runtime role separation
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
       - name: Verify customer receipt bank matching PostgreSQL contract
         env:
           POSTGRES_SERVER: localhost
