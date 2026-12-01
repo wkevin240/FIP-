@@ -21,9 +21,20 @@ def test_non_production_migrations_fall_back_to_runtime_database_uri() -> None:
     assert config.migration_async_database_uri == config.async_database_uri
 
 
-def test_production_requires_a_distinct_migration_identity() -> None:
-    with pytest.raises(ValidationError, match="Production requires POSTGRES_MIGRATION_USER"):
-        settings(ENVIRONMENT="production")
+def test_production_api_does_not_require_migration_credentials() -> None:
+    config = settings(ENVIRONMENT="production")
+    assert config.async_database_uri.startswith("postgresql+asyncpg://fip_user:")
+    with pytest.raises(RuntimeError, match="Production migration database credentials are required"):
+        _ = config.migration_async_database_uri
+
+
+def test_production_migration_credentials_must_be_complete_and_distinct() -> None:
+    with pytest.raises(ValidationError, match="must be configured together"):
+        settings(
+            ENVIRONMENT="production",
+            POSTGRES_MIGRATION_USER="fip_migrator",
+            POSTGRES_MIGRATION_PASSWORD="",
+        )
 
     with pytest.raises(ValidationError, match="must differ from the runtime"):
         settings(
