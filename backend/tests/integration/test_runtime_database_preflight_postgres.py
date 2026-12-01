@@ -49,6 +49,12 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert report["database"]["current_role"] == username
                 assert report["summary"]["schemas"] >= 1
                 assert report["summary"]["relations"] >= 2
+                assert "trigger_routines" in inventory
+                assert "event_trigger_routines" in inventory
+                assert all(
+                    trigger["can_insert"] or trigger["can_update"] or trigger["can_delete"]
+                    for trigger in inventory["trigger_routines"]
+                )
                 assert any(
                     grant["owner_role"] == "fip_migrator"
                     and grant["schema_name"] == "public"
