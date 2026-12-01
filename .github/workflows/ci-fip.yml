@@ -310,6 +310,8 @@ jobs:
           POSTGRES_USER: fip_user
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
         run: |
           pytest -q \
             backend/tests/integration/test_supplier_postgres_integrity.py \
