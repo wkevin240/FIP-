@@ -74,6 +74,7 @@ Returns the ordered event history, current lifecycle status and reversal journal
 - The requester cannot approve their own request.
 - Event rows are append-only: PostgreSQL rejects INSERTs that violate the state machine, all UPDATE/DELETE operations, and TRUNCATE. Sequence numbers are contiguous under the original journal row lock.
 - PostgreSQL guards reject direct event updates/deletes, reversal journal insertion without a matching approval, reversal posting by a different actor, and marking the original REVERSED without the approved posted reversal.
+- Deferred database constraints require the reversal journal to be POSTED in the same transaction that marks the source REVERSED. They compare both line sets by line number, account, debit and credit, so a merely balanced but non-inverse journal is not accepted. An APPROVED event also cannot commit without that completed pair.
 - All operations lock the fiscal period before the original journal. Requests and decisions require the original period to remain OPEN.
 - A pending request blocks period close and is surfaced as a GENERAL_LEDGER blocker in the close checklist.
 - The original and reversal journals remain in the same fiscal period. Cross-period corrections are not inferred or supported by this workflow.
@@ -87,3 +88,17 @@ This workflow does not decide the accounting date for a correction in a later pe
 ## Evidence boundary
 
 PostgreSQL integration tests exercise the API, database guards, idempotency, audit chain, retained ledger postings and period-close blocker using rollback-scoped technical fixtures. They prove workflow mechanics only; they are not evidence that any real company's reversal is justified or correctly classified.
+
+
+## Database-level pair integrity
+
+The deferred PostgreSQL reversal-pair check is stronger than a balance check. It requires the reversal to contain exactly one counterpart for every source line, preserving the line number and account while swapping debit and credit. Missing lines, extra lines, changed accounts, changed line numbers and amount differences are rejected with SQLSTATE `23514`.
+
+The same deferred transaction boundary requires all four facts to agree at commit:
+
+1. the latest lifecycle decision is `REVERSAL_APPROVED`;
+2. the approver is both the reversal journal creator and poster, the reversal is `POSTED`, and the source is `REVERSED`;
+3. the two journal line sets are exact opposites;
+4. both journals have a complete, one-to-one `LedgerPosting` projection matching every line's source ID, account, amount, period and posting date.
+
+An approval event without a completed reversal, a posted reversal whose source remains POSTED, a REVERSED source without an exact posted counterpart, or a pair with missing/altered ledger postings cannot commit. Existing line immutability protects both line sets after posting. The database check supplements the service-generated reversal; it does not infer whether the underlying business reason is valid.
