@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 from app.audit.audit_context import AuditContext
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.supplier_payment_bank_reconciliation_ledger_link import (
@@ -308,8 +309,18 @@ class SupplierPaymentReconciliationService:
         idempotency_key: str,
     ) -> dict:
         key = self._validate_key(idempotency_key)
-        transaction = await self._transaction_for_update(organization_id, bank_transaction_id)
-        payment = await self._payment_for_update(organization_id, payment_id)
+        # Exact retries are read-only and remain available after close.
+        transaction = await self.session.scalar(
+            select(BankTransaction).where(
+                BankTransaction.organization_id == organization_id,
+                BankTransaction.id == bank_transaction_id,
+            )
+        )
+        if transaction is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Bank transaction not found",
+            )
 
         existing = await self.session.scalar(
             select(SupplierPaymentBankReconciliationEvent).where(
@@ -325,6 +336,30 @@ class SupplierPaymentReconciliationService:
             raise self._conflict(
                 "Idempotency key was already used for a different supplier reconciliation event"
             )
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [transaction.transaction_date],
+        )
+        transaction = await self._transaction_for_update(organization_id, bank_transaction_id)
+
+        existing = await self.session.scalar(
+            select(SupplierPaymentBankReconciliationEvent).where(
+                SupplierPaymentBankReconciliationEvent.organization_id == organization_id,
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id == bank_transaction_id,
+                SupplierPaymentBankReconciliationEvent.actor_id == actor_id,
+                SupplierPaymentBankReconciliationEvent.idempotency_key == key,
+            )
+        )
+        if existing is not None:
+            if existing.event_type == "PROPOSED" and existing.supplier_payment_id == payment_id:
+                return self._serialize(existing)
+            raise self._conflict(
+                "Idempotency key was already used for a different supplier reconciliation event"
+            )
+
+        payment = await self._payment_for_update(organization_id, payment_id)
 
         if payment.payment_method != SupplierPaymentMethod.BANK_TRANSFER.value:
             raise self._conflict("Only bank-transfer supplier payments can be reconciled to bank debits")
@@ -430,8 +465,17 @@ class SupplierPaymentReconciliationService:
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="A nonblank reason is required for rejection or reversal",
                 )
-        transaction = await self._transaction_for_update(organization_id, bank_transaction_id)
-        payment = await self._payment_for_update(organization_id, payment_id)
+        transaction = await self.session.scalar(
+            select(BankTransaction).where(
+                BankTransaction.organization_id == organization_id,
+                BankTransaction.id == bank_transaction_id,
+            )
+        )
+        if transaction is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Bank transaction not found",
+            )
 
         existing = await self.session.scalar(
             select(SupplierPaymentBankReconciliationEvent).where(
@@ -452,6 +496,35 @@ class SupplierPaymentReconciliationService:
             raise self._conflict(
                 "Idempotency key was already used for a different supplier reconciliation event"
             )
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [transaction.transaction_date],
+        )
+        transaction = await self._transaction_for_update(organization_id, bank_transaction_id)
+
+        existing = await self.session.scalar(
+            select(SupplierPaymentBankReconciliationEvent).where(
+                SupplierPaymentBankReconciliationEvent.organization_id == organization_id,
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id == bank_transaction_id,
+                SupplierPaymentBankReconciliationEvent.actor_id == actor_id,
+                SupplierPaymentBankReconciliationEvent.idempotency_key == key,
+            )
+        )
+        if existing is not None:
+            if (
+                existing.event_type == event_type
+                and existing.supplier_payment_id == payment_id
+                and existing.previous_event_id == previous_event_id
+                and existing.reason == reason
+            ):
+                return self._serialize(existing)
+            raise self._conflict(
+                "Idempotency key was already used for a different supplier reconciliation event"
+            )
+
+        payment = await self._payment_for_update(organization_id, payment_id)
 
         latest = await self._latest_for_update(organization_id, bank_transaction_id)
         if latest is None or latest.id != previous_event_id:

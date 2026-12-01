@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, undefer
 
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 from app.audit.audit_context import AuditContext
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
@@ -109,7 +110,71 @@ class SupplierPaymentLedgerLinkService:
                 detail="Idempotency key must contain between 1 and 255 non-whitespace characters",
             )
 
-        # Keep the bank movement as the serialization root shared with reconciliation writes.
+        # Exact retries are read-only and must not take locks that conflict with close.
+        transaction = await self.session.scalar(
+            select(BankTransaction).where(
+                BankTransaction.organization_id == organization_id,
+                BankTransaction.id == bank_transaction_id,
+            )
+        )
+        if transaction is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bank transaction not found")
+
+        confirmation = await self.session.scalar(
+            select(SupplierPaymentBankReconciliationEvent).where(
+                SupplierPaymentBankReconciliationEvent.organization_id == organization_id,
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id == bank_transaction_id,
+                SupplierPaymentBankReconciliationEvent.id == confirmation_event_id,
+            )
+        )
+        if confirmation is None or confirmation.supplier_payment_id != payment_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Supplier reconciliation confirmation not found",
+            )
+
+        request_hash = self._request_hash(
+            organization_id,
+            payment_id,
+            bank_transaction_id,
+            confirmation_event_id,
+            journal_entry_id,
+        )
+
+        async def existing_link_response() -> dict | None:
+            existing = await self.session.scalar(
+                select(SupplierPaymentBankReconciliationLedgerLink).where(
+                    SupplierPaymentBankReconciliationLedgerLink.organization_id == organization_id,
+                    SupplierPaymentBankReconciliationLedgerLink.reconciliation_event_id == confirmation_event_id,
+                    SupplierPaymentBankReconciliationLedgerLink.actor_id == actor_id,
+                    SupplierPaymentBankReconciliationLedgerLink.idempotency_key == key,
+                )
+            )
+            if existing is None:
+                return None
+            if existing.request_hash != request_hash or existing.journal_entry_id != journal_entry_id:
+                raise self._conflict("Idempotency key was already used for a different supplier ledger link")
+            existing_status = await self.session.scalar(
+                select(JournalEntry.status).where(
+                    JournalEntry.organization_id == organization_id,
+                    JournalEntry.id == existing.journal_entry_id,
+                )
+            )
+            if existing_status is None:
+                raise self._conflict("Linked journal entry is no longer available")
+            return self._serialize(existing, payment_id, bank_transaction_id, existing_status)
+
+        existing_response = await existing_link_response()
+        if existing_response is not None:
+            return existing_response
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [transaction.transaction_date],
+        )
+
+        # Period first, then the shared bank-movement serialization root.
         transaction = await self.session.scalar(
             select(BankTransaction)
             .where(
@@ -136,33 +201,9 @@ class SupplierPaymentLedgerLinkService:
                 detail="Supplier reconciliation confirmation not found",
             )
 
-        request_hash = self._request_hash(
-            organization_id,
-            payment_id,
-            bank_transaction_id,
-            confirmation_event_id,
-            journal_entry_id,
-        )
-        existing = await self.session.scalar(
-            select(SupplierPaymentBankReconciliationLedgerLink).where(
-                SupplierPaymentBankReconciliationLedgerLink.organization_id == organization_id,
-                SupplierPaymentBankReconciliationLedgerLink.reconciliation_event_id == confirmation_event_id,
-                SupplierPaymentBankReconciliationLedgerLink.actor_id == actor_id,
-                SupplierPaymentBankReconciliationLedgerLink.idempotency_key == key,
-            )
-        )
-        if existing is not None:
-            if existing.request_hash != request_hash or existing.journal_entry_id != journal_entry_id:
-                raise self._conflict("Idempotency key was already used for a different supplier ledger link")
-            existing_status = await self.session.scalar(
-                select(JournalEntry.status).where(
-                    JournalEntry.organization_id == organization_id,
-                    JournalEntry.id == existing.journal_entry_id,
-                )
-            )
-            if existing_status is None:
-                raise self._conflict("Linked journal entry is no longer available")
-            return self._serialize(existing, payment_id, bank_transaction_id, existing_status)
+        existing_response = await existing_link_response()
+        if existing_response is not None:
+            return existing_response
 
         latest_event = await self.session.scalar(
             select(SupplierPaymentBankReconciliationEvent)
