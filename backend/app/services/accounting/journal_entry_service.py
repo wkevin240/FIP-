@@ -411,6 +411,12 @@ class JournalEntryService:
         period, original, events = await self._lock_reversal_context(organization_id, entry_id)
         last_event = events[-1] if events else None
         decision_type = "REVERSAL_APPROVED" if data.approve else "REVERSAL_REJECTED"
+        if (
+            data.approve
+            and data.reversal is not None
+            and data.reversal.request_id not in (None, request_id)
+        ):
+            raise HTTPException(status_code=409, detail="Reversal payload request_id does not match the decision path")
 
         # An exact decision retry is safe. An approval retry also verifies the
         # reversal payload against the already persisted idempotency hash.
@@ -556,14 +562,58 @@ class JournalEntryService:
         commit: bool = True,
     ) -> JournalEntry:
         request_id = approved_request_id or data.request_id
+        period, original, events = await self._lock_reversal_context(organization_id, entry_id)
+        last_event = events[-1] if events else None
+
+        request_hash = self._request_hash(data)
+        legacy_payload = data.model_dump(mode="json", exclude={"request_id"})
+        legacy_canonical = json.dumps(legacy_payload, sort_keys=True, separators=(",", ":"))
+        legacy_request_hash = hashlib.sha256(legacy_canonical.encode("utf-8")).hexdigest()
+        existing = await self.repository.get_by_idempotency_key(organization_id, data.idempotency_key)
+        if existing:
+            if existing.reversal_of_id != original.id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key is already bound to a different journal reversal",
+                )
+            allowed_hashes = {request_hash}
+            # Read-only compatibility for reversals created before the
+            # approval-event migration: an exact retry must not create a new
+            # reversal or be made unsafe by the added request_id field.
+            if data.request_id is None and approved_request_id is None:
+                allowed_hashes.add(legacy_request_hash)
+            if existing.idempotency_hash not in allowed_hashes:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key was already used for a different reversal request",
+                )
+            if existing.status != JournalEntryStatus.POSTED or original.status != JournalEntryStatus.REVERSED:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Existing reversal is not in a completed state",
+                )
+            if last_event is not None:
+                if (
+                    last_event.event_type != "REVERSAL_APPROVED"
+                    or last_event.request_id != request_id
+                    or last_event.actor_id != actor_id
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Existing reversal does not match the approved request and decision maker",
+                    )
+            elif data.request_id is not None or approved_request_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Approved reversal event is missing for this reversal",
+                )
+            return await self._load_with_lines(organization_id, existing.id)
+
         if request_id is None:
             raise HTTPException(
                 status_code=409,
                 detail="A posted journal reversal requires an approved reversal request",
             )
-
-        period, original, events = await self._lock_reversal_context(organization_id, entry_id)
-        last_event = events[-1] if events else None
         if (
             last_event is None
             or last_event.event_type != "REVERSAL_APPROVED"
@@ -578,27 +628,6 @@ class JournalEntryService:
             raise HTTPException(status_code=409, detail="Reversal payload request_id does not match the approved request")
         if original.created_by is not None and original.created_by == actor_id:
             raise HTTPException(status_code=403, detail="Journal entry creator cannot reverse the same journal entry")
-
-        request_hash = self._request_hash(data)
-        existing = await self.repository.get_by_idempotency_key(organization_id, data.idempotency_key)
-        if existing:
-            if existing.reversal_of_id != original.id:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Idempotency key is already bound to a different journal reversal",
-                )
-            if existing.idempotency_hash != request_hash:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Idempotency key was already used for a different reversal request",
-                )
-            if existing.status != JournalEntryStatus.POSTED or original.status != JournalEntryStatus.REVERSED:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Existing reversal is not in a completed state",
-                )
-            return await self._load_with_lines(organization_id, existing.id)
-
         if original.status != JournalEntryStatus.POSTED:
             raise HTTPException(status_code=409, detail="Only a posted journal entry can be reversed")
         if period.status != FiscalPeriodStatus.OPEN:
