@@ -35,6 +35,7 @@ from app.models.supplier_payment_bank_reconciliation_ledger_link import (
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.fiscal_period import FiscalPeriod
+from app.models.accounting.fiscal_period_close_run import FiscalPeriodCloseRun, FiscalPeriodCloseRunEvent
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine
 from app.models.accounting.journal_entry_reversal_event import JournalEntryReversalEvent
 from app.models.accounting.ledger_posting import LedgerPosting
@@ -75,6 +76,8 @@ __all__ = [
     "Account",
     "FiscalYear",
     "FiscalPeriod",
+    "FiscalPeriodCloseRun",
+    "FiscalPeriodCloseRunEvent",
     "JournalEntry",
     "JournalEntryLine",
     "JournalEntryReversalEvent",

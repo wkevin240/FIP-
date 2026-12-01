@@ -10,7 +10,7 @@ class PermissionService:
         MembershipRole.ACCOUNTANT.value: frozenset({
             "account:create", "account:read", "account:update",
             "fiscal_year:create", "fiscal_year:read", "fiscal_year:update",
-            "fiscal_period:create", "fiscal_period:read", "fiscal_period:update",
+            "fiscal_period:create", "fiscal_period:read", "fiscal_period:update", "fiscal_period:create_close_run", "fiscal_period:read_close_run",
             "journal:create", "journal:read", "journal:update",
             "journal_entry:create", "journal_entry:read", "journal_entry:update", "journal_entry:post", "journal_entry:request_reversal",
             "ledger:read",
@@ -35,7 +35,7 @@ class PermissionService:
             "supplier_payment_reconciliation:link_ledger",
         }),
         MembershipRole.MANAGER.value: frozenset({
-            "account:read", "fiscal_year:read", "fiscal_period:read",
+            "account:read", "fiscal_year:read", "fiscal_period:read", "fiscal_period:read_close_run", "fiscal_period:decide_close_run",
             "journal:read", "journal_entry:read", "journal_entry:decide_reversal", "ledger:read",
             "organization:read_financial_settings",
             "profitability_mapping:read", "balance_sheet_mapping:read",
@@ -50,7 +50,7 @@ class PermissionService:
         }),
         MembershipRole.USER.value: frozenset(),
         MembershipRole.AUDITOR.value: frozenset({
-            "account:read", "fiscal_year:read", "fiscal_period:read",
+            "account:read", "fiscal_year:read", "fiscal_period:read", "fiscal_period:read_close_run",
             "journal:read", "journal_entry:read", "ledger:read",
             "organization:read_financial_settings",
             "profitability_mapping:read", "balance_sheet_mapping:read", "audit:read",

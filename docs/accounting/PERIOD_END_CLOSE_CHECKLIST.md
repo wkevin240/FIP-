@@ -94,3 +94,20 @@ The checklist query deliberately keeps the period row, journal/ledger reconcilia
 ## Pending posted-journal reversals
 
 The checklist now includes `PENDING_JOURNAL_REVERSAL_REQUESTS` as a GENERAL_LEDGER BLOCKER. A posted journal with a latest reversal event of `REVERSAL_REQUESTED` cannot be left unresolved at period close. Approval executes and posts the reversal atomically; rejection resolves the request while leaving the original POSTED. The period-close service rechecks the pending count while holding the fiscal-period row lock, using the same period-first lock order as reversal requests and decisions.
+
+
+## Persisted close runs and independent snapshot approval
+
+The close-run API persists the checklist response as canonical JSON with a
+SHA-256 digest and immutable creator provenance. A separate MANAGER can approve
+or reject the captured snapshot. Approval re-evaluates the current checklist
+under the fiscal-period row lock; a changed digest is recorded as STALE and
+cannot be approved. REVIEW-only exceptions require explicit approver
+acknowledgement and a reason.
+
+An approved run is not a period closure. The existing close endpoint still
+performs its own general-ledger revalidation. Some non-ledger AR/AP/Treasury
+mutations do not yet share the fiscal-period lock, so freshness is verified at
+the approval query boundary but cannot yet guarantee that no source changes
+immediately afterward. See PERIOD_CLOSE_RUNS.md for the full contract and
+remaining serialization work.
