@@ -42,6 +42,7 @@ class FiscalPeriodCloseReadinessResponse(BaseModel):
     organization_id: str
     status: FiscalPeriodStatus
     draft_journal_entries: int
+    pending_journal_reversal_requests: int
     ledger_reconciled: bool
     ledger_balanced: bool
     ready_to_close: bool
