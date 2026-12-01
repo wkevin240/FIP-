@@ -121,7 +121,9 @@ def _assert_migration_and_runtime_identities(runtime_role_literal: str) -> None:
 
                 IF current_user = 'fip_user'
                    OR pg_has_role('fip_user', current_user::text, 'USAGE')
-                   OR pg_has_role('fip_user', v_runtime_role_name::name, 'USAGE') THEN
+                   OR pg_has_role('fip_user', current_user::text, 'MEMBER')
+                   OR pg_has_role('fip_user', v_runtime_role_name::name, 'USAGE')
+                   OR pg_has_role('fip_user', v_runtime_role_name::name, 'MEMBER') THEN
                     RAISE EXCEPTION
                         'Legacy role fip_user is the migration identity or inherits migration/runtime privileges; remediate role membership before ACL repair'
                         USING ERRCODE = '42501';
