@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -23,6 +24,7 @@ from app.models.organization import Organization
 from app.models.membership import OrganizationMembership
 from app.models.user import User
 from app.repositories.audit.audit_log_repository import AuditLogRepository
+from app.services.accounting.fiscal_period_service import FiscalPeriodService
 
 
 @pytest.mark.asyncio
@@ -201,7 +203,7 @@ async def test_journal_api_uses_migrated_postgres_contract() -> None:
 
 
 @pytest.mark.asyncio
-async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> None:
+async def test_journal_reversal_requires_approval_and_blocks_period_close_postgres() -> None:
     server = os.getenv("POSTGRES_SERVER")
     if not server:
         pytest.skip("PostgreSQL integration environment is not configured")
@@ -213,13 +215,14 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
     )
     engine = create_async_engine(database_uri, pool_pre_ping=True)
     suffix = uuid4().hex
-    organization_id = f"reversal-idempotency-org-{suffix}"
-    creator_id = f"reversal-idempotency-creator-{suffix}"
-    owner_id = f"reversal-idempotency-owner-{suffix}"
-    fiscal_year_id = f"reversal-idempotency-year-{suffix}"
-    fiscal_period_id = f"reversal-idempotency-period-{suffix}"
-    debit_id = f"reversal-idempotency-debit-{suffix}"
-    credit_id = f"reversal-idempotency-credit-{suffix}"
+    organization_id = f"reversal-approval-org-{suffix}"
+    creator_id = f"reversal-approval-creator-{suffix}"
+    owner_id = f"reversal-approval-owner-{suffix}"
+    manager_id = f"reversal-approval-manager-{suffix}"
+    fiscal_year_id = f"reversal-approval-year-{suffix}"
+    fiscal_period_id = f"reversal-approval-period-{suffix}"
+    debit_id = f"reversal-approval-debit-{suffix}"
+    credit_id = f"reversal-approval-credit-{suffix}"
     application = create_application()
 
     async with engine.connect() as connection:
@@ -237,7 +240,7 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
         try:
             session.add_all(
                 [
-                    Organization(id=organization_id, name=f"Reversal idempotency {suffix}"),
+                    Organization(id=organization_id, name=f"Reversal approval {suffix}"),
                     User(
                         id=creator_id,
                         email=f"{creator_id}@example.invalid",
@@ -248,6 +251,13 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
                     User(
                         id=owner_id,
                         email=f"{owner_id}@example.invalid",
+                        hashed_password="integration-only",
+                        is_active=True,
+                        is_superuser=False,
+                    ),
+                    User(
+                        id=manager_id,
+                        email=f"{manager_id}@example.invalid",
                         hashed_password="integration-only",
                         is_active=True,
                         is_superuser=False,
@@ -264,10 +274,16 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
                         role=MembershipRole.OWNER.value,
                         is_active=True,
                     ),
+                    OrganizationMembership(
+                        user_id=manager_id,
+                        organization_id=organization_id,
+                        role=MembershipRole.MANAGER.value,
+                        is_active=True,
+                    ),
                     FiscalYear(
                         id=fiscal_year_id,
                         organization_id=organization_id,
-                        name="Reversal idempotency integration year",
+                        name="Reversal approval integration year",
                         start_date=date(2026, 1, 1),
                         end_date=date(2026, 12, 31),
                         status=FiscalYearStatus.OPEN,
@@ -276,7 +292,7 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
                         id=fiscal_period_id,
                         organization_id=organization_id,
                         fiscal_year_id=fiscal_year_id,
-                        name="Reversal idempotency integration period",
+                        name="Reversal approval integration period",
                         start_date=date(2026, 1, 1),
                         end_date=date(2026, 1, 31),
                         status=FiscalPeriodStatus.OPEN,
@@ -284,8 +300,8 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
                     Account(
                         id=debit_id,
                         organization_id=organization_id,
-                        code=f"RID{suffix[:10].upper()}",
-                        name="Reversal idempotency debit fixture",
+                        code=f"RAD{suffix[:10].upper()}",
+                        name="Reversal approval debit fixture",
                         account_type="EXPENSE",
                         level=1,
                         path="/",
@@ -294,8 +310,8 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
                     Account(
                         id=credit_id,
                         organization_id=organization_id,
-                        code=f"RIC{suffix[:10].upper()}",
-                        name="Reversal idempotency credit fixture",
+                        code=f"RAC{suffix[:10].upper()}",
+                        name="Reversal approval credit fixture",
                         account_type="LIABILITY",
                         level=1,
                         path="/",
@@ -310,6 +326,9 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
             }
             owner_headers = {
                 "Authorization": f"Bearer {create_access_token(owner_id, organization_id)}"
+            }
+            manager_headers = {
+                "Authorization": f"Bearer {create_access_token(manager_id, organization_id)}"
             }
             transport = httpx.ASGITransport(app=application)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -344,42 +363,76 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
                     "idempotency_key": f"shared-reversal-{suffix}",
                     "description": "Disposable controlled reversal",
                 }
+                decision_reason = "Independent approval of the requested reversal"
 
-                first_reversal = await client.post(
-                    f"/api/v1/accounting/journal-entries/{first_original_id}/reverse",
+                first_request = await client.post(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests",
                     headers=owner_headers,
-                    json=reversal_payload,
+                    json={"reason": "Correct the first posted journal"},
                 )
-                assert first_reversal.status_code == 201, first_reversal.text
-                reversal_id = first_reversal.json()["id"]
-                assert first_reversal.json()["reversal_of_id"] == first_original_id
-                assert first_reversal.json()["status"] == "POSTED"
+                assert first_request.status_code == 201, first_request.text
+                first_request_id = first_request.json()["request_id"]
+
+                first_decision_payload = {
+                    "approve": True,
+                    "reason": decision_reason,
+                    "reversal": reversal_payload,
+                }
+                first_decision = await client.post(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests/{first_request_id}/decision",
+                    headers=manager_headers,
+                    json=first_decision_payload,
+                )
+                assert first_decision.status_code == 200, first_decision.text
+                assert first_decision.json()["event"]["event_type"] == "REVERSAL_APPROVED"
+                reversal_id = first_decision.json()["reversal"]["id"]
+                assert first_decision.json()["reversal"]["reversal_of_id"] == first_original_id
+                assert first_decision.json()["reversal"]["status"] == "POSTED"
 
                 same_source_retry = await client.post(
-                    f"/api/v1/accounting/journal-entries/{first_original_id}/reverse",
-                    headers=owner_headers,
-                    json=reversal_payload,
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests/{first_request_id}/decision",
+                    headers=manager_headers,
+                    json=first_decision_payload,
                 )
-                assert same_source_retry.status_code == 201, same_source_retry.text
-                assert same_source_retry.json()["id"] == reversal_id
+                assert same_source_retry.status_code == 200, same_source_retry.text
+                assert same_source_retry.json()["reversal"]["id"] == reversal_id
+
+                different_source_request = await client.post(
+                    f"/api/v1/accounting/journal-entries/{second_original_id}/reversal-requests",
+                    headers=owner_headers,
+                    json={"reason": "Correct the second posted journal"},
+                )
+                assert different_source_request.status_code == 201, different_source_request.text
+                second_request_id = different_source_request.json()["request_id"]
 
                 different_source_reuse = await client.post(
-                    f"/api/v1/accounting/journal-entries/{second_original_id}/reverse",
-                    headers=owner_headers,
-                    json=reversal_payload,
+                    f"/api/v1/accounting/journal-entries/{second_original_id}/reversal-requests/{second_request_id}/decision",
+                    headers=manager_headers,
+                    json=first_decision_payload,
                 )
                 assert different_source_reuse.status_code == 409
                 assert "different journal reversal" in different_source_reuse.json()["detail"]
 
                 changed_retry = await client.post(
-                    f"/api/v1/accounting/journal-entries/{first_original_id}/reverse",
-                    headers=owner_headers,
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests/{first_request_id}/decision",
+                    headers=manager_headers,
                     json={
-                        **reversal_payload,
-                        "description": "Changed reversal request",
+                        **first_decision_payload,
+                        "reversal": {
+                            **reversal_payload,
+                            "description": "Changed reversal request",
+                        },
                     },
                 )
                 assert changed_retry.status_code == 409
+
+                lifecycle = await client.get(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-lifecycle",
+                    headers=owner_headers,
+                )
+                assert lifecycle.status_code == 200, lifecycle.text
+                assert lifecycle.json()["lifecycle_status"] == "COMPLETED"
+                assert lifecycle.json()["reversal_journal_entry_id"] == reversal_id
 
             first_original = await session.scalar(
                 select(JournalEntry).where(
@@ -422,12 +475,33 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
                     LedgerPosting.journal_entry_id == reversal_id,
                 )
             ) == 2
-            assert await session.scalar(
-                select(func.count(AuditLog.id)).where(
-                    AuditLog.organization_id == organization_id,
-                    AuditLog.action == "JOURNAL_ENTRY_REVERSED",
+
+            readiness = await FiscalPeriodService(session).close_readiness(
+                organization_id, fiscal_period_id
+            )
+            assert readiness["pending_journal_reversal_requests"] == 1
+            assert readiness["ledger_reconciled"] is True
+            assert readiness["ledger_balanced"] is True
+            assert readiness["ready_to_close"] is False
+
+            checklist = await FiscalPeriodService(session).close_checklist(
+                organization_id, fiscal_period_id
+            )
+            pending_check = next(
+                check for check in checklist["checks"]
+                if check["code"] == "PENDING_JOURNAL_REVERSAL_REQUESTS"
+            )
+            assert pending_check["count"] == 1
+            assert pending_check["blocks_close"] is True
+            assert checklist["ledger_gate_passed"] is False
+
+            with pytest.raises(HTTPException) as close_error:
+                await FiscalPeriodService(session).close_period(
+                    organization_id, fiscal_period_id, manager_id
                 )
-            ) == 1
+            assert close_error.value.status_code == 409
+            assert "pending journal reversal" in close_error.value.detail.lower()
+
             assert await AuditLogRepository(session).verify_organization_chain(organization_id) is True
         finally:
             application.dependency_overrides.clear()
@@ -435,3 +509,4 @@ async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> N
             if outer_transaction.is_active:
                 await outer_transaction.rollback()
             await engine.dispose()
+
