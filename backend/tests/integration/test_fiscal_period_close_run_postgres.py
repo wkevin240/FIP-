@@ -26,6 +26,7 @@ from app.services.invoicing.customer_invoice_service import CustomerInvoiceServi
 from app.services.invoicing.customer_receipt_service import CustomerReceiptService
 from app.services.supplier_invoice_service import SupplierInvoiceService
 from app.services.supplier_payment_service import SupplierPaymentService
+from app.services.treasury.bank_statement_import_service import BankStatementImportService
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.schemas.accounting.fiscal_period_close_run import (
     FiscalPeriodCloseRunCreate,
@@ -975,3 +976,234 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
         )
 
         assert await AuditLogRepository(session).verify_organization_chain(organization_id)
+
+@pytest.mark.asyncio
+async def test_treasury_bank_statement_imports_are_serialized_with_period_close_and_closed_period_guards():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        organization_id = tenant["organization_id"]
+        creator_id = tenant["creator_id"]
+        reviewer_id = tenant["reviewer_id"]
+        suffix = uuid4().hex
+        ledger_account_id = f"close-run-bank-ledger-{suffix}"
+        bank_account_id = f"close-run-bank-account-{suffix}"
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active, account_type, level, path
+                ) VALUES (
+                    :id, :organization_id, :code, 'Close-run bank ledger account',
+                    TRUE, 'ASSET', 1, '/BANK/'
+                )
+                """
+            ),
+            {
+                "id": ledger_account_id,
+                "organization_id": organization_id,
+                "code": f"B{suffix[:10].upper()}",
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO treasury_bank_accounts (
+                    id, organization_id, ledger_account_id, bank_name, account_name,
+                    currency_code, is_active, created_by
+                ) VALUES (
+                    :id, :organization_id, :ledger_account_id, 'Integration bank',
+                    'Period-lock account', 'XAF', TRUE, :created_by
+                )
+                """
+            ),
+            {
+                "id": bank_account_id,
+                "organization_id": organization_id,
+                "ledger_account_id": ledger_account_id,
+                "created_by": creator_id,
+            },
+        )
+
+        def statement(external_id: str, transaction_date: str, amount: str = "100.00") -> bytes:
+            return (
+                "external_id,transaction_date,value_date,amount,description,reference\n"
+                f"{external_id},{transaction_date},,{amount},Statement movement,{external_id}\n"
+            ).encode("utf-8")
+
+        import_service = BankStatementImportService(session)
+        first_content = statement("TREASURY-CLOSE-1", "2026-12-10")
+        first_import = await import_service.import_csv(
+            organization_id,
+            creator_id,
+            bank_account_id,
+            f"treasury-close-import-1-{suffix}",
+            "statement-1.csv",
+            first_content,
+        )
+        first_import_id = first_import["id"]
+
+        close_service = FiscalPeriodCloseRunService(session)
+        close_run = await close_service.create(
+            organization_id,
+            tenant["period_id"],
+            creator_id,
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+
+        second_content = statement("TREASURY-CLOSE-2", "2026-12-11", "75.00")
+        await import_service.import_csv(
+            organization_id,
+            creator_id,
+            bank_account_id,
+            f"treasury-close-import-2-{suffix}",
+            "statement-2.csv",
+            second_content,
+        )
+
+        with pytest.raises(HTTPException) as stale:
+            await close_service.decide(
+                organization_id,
+                tenant["period_id"],
+                close_run.id,
+                reviewer_id,
+                FiscalPeriodCloseRunDecision(
+                    request_id=uuid4(),
+                    approve=True,
+                    reason="Review after a new bank-statement movement was imported",
+                    acknowledge_review_items=True,
+                ),
+            )
+        assert stale.value.status_code == 409
+        current = await close_service.get(
+            organization_id,
+            tenant["period_id"],
+            close_run.id,
+        )
+        assert current.status == "STALE"
+        assert current.events[-1].event_type == "STALE"
+        assert current.is_current is False
+
+        await session.execute(
+            text(
+                "UPDATE fiscal_periods SET status = 'CLOSED' "
+                "WHERE organization_id = :org AND id = :period"
+            ),
+            {"org": organization_id, "period": tenant["period_id"]},
+        )
+
+        # An exact retry is read-only and remains available after close.
+        retried = await import_service.import_csv(
+            organization_id,
+            creator_id,
+            bank_account_id,
+            f"treasury-close-import-1-{suffix}",
+            "statement-1.csv",
+            first_content,
+        )
+        assert retried["id"] == first_import_id
+
+        # A new import is blocked even when every row would otherwise be a duplicate.
+        with pytest.raises(HTTPException) as service_block:
+            await import_service.import_csv(
+                organization_id,
+                creator_id,
+                bank_account_id,
+                f"treasury-close-duplicate-import-{suffix}",
+                "duplicate-statement.csv",
+                first_content,
+            )
+        assert service_block.value.status_code == 409
+
+        with pytest.raises(HTTPException) as new_movement_block:
+            await import_service.import_csv(
+                organization_id,
+                creator_id,
+                bank_account_id,
+                f"treasury-close-import-3-{suffix}",
+                "statement-3.csv",
+                statement("TREASURY-CLOSE-3", "2026-12-12", "25.00"),
+            )
+        assert new_movement_block.value.status_code == 409
+
+        trigger_rows = await session.execute(
+            text(
+                """
+                SELECT tgname
+                  FROM pg_trigger
+                 WHERE NOT tgisinternal
+                   AND tgrelid IN (
+                       'public.bank_transactions'::regclass,
+                       'public.bank_statement_import_lines'::regclass
+                   )
+                """
+            )
+        )
+        trigger_names = {row[0] for row in trigger_rows}
+        assert {
+            "trg_00_bank_transaction_period_lock",
+            "trg_00_bank_statement_import_line_period_lock",
+        }.issubset(trigger_names)
+
+        bank_row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, row_hash
+                      FROM bank_transactions
+                     WHERE organization_id = :org
+                       AND external_id = 'TREASURY-CLOSE-1'
+                    """
+                ),
+                {"org": organization_id},
+            )
+        ).one()
+
+        async def assert_period_guard(statement_sql: str, params: dict[str, object]) -> None:
+            with pytest.raises(DBAPIError) as blocked:
+                async with session.begin_nested():
+                    await session.execute(text(statement_sql), params)
+            assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+
+        await assert_period_guard(
+            """
+            INSERT INTO bank_transactions (
+                id, organization_id, treasury_bank_account_id, source_import_id,
+                transaction_date, value_date, amount, description, reference,
+                external_id, row_hash, running_balance
+            ) VALUES (
+                :id, :org, :bank_account, :source_import,
+                DATE '2026-12-12', NULL, 25.00, 'Direct SQL movement', NULL,
+                :external_id, :row_hash, NULL
+            )
+            """,
+            {
+                "id": f"close-run-bank-direct-{suffix}",
+                "org": organization_id,
+                "bank_account": bank_account_id,
+                "source_import": first_import_id,
+                "external_id": f"TREASURY-DIRECT-{suffix}",
+                "row_hash": "c" * 64,
+            },
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO bank_statement_import_lines (
+                id, organization_id, statement_import_id, line_number,
+                external_id, bank_transaction_id, row_hash, status
+            ) VALUES (
+                :id, :org, :import_id, 99,
+                'TREASURY-CLOSE-1', :transaction_id, :row_hash, 'DUPLICATE'
+            )
+            """,
+            {
+                "id": f"close-run-bank-line-direct-{suffix}",
+                "org": organization_id,
+                "import_id": first_import_id,
+                "transaction_id": bank_row.id,
+                "row_hash": bank_row.row_hash,
+            },
+        )
+

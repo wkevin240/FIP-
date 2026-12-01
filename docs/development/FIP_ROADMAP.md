@@ -271,3 +271,19 @@ exact payment-reversal retries remain read-only after close. This does not yet
 cover Treasury bank-statement imports, AR/AP bank-reconciliation event writers
 or reconciliation ledger-link writers; those remain prerequisites before an
 approved close run can become a mandatory close gate.
+
+### Period-close source locking — Treasury bank-import increment
+
+PR #176 adds period-first locking to bank-statement imports. The import service
+locks every parsed transaction date before advisory resource and bank-account
+locks; exact retries of an existing import remain read-only after close.
+Migration 20261201_0052 adds PostgreSQL guards to bank-transaction and
+bank-statement-import-line inserts, including direct SQL writes. The close-run
+PostgreSQL contract proves that a new import makes a captured snapshot stale,
+that service imports are rejected for CLOSED periods (including duplicate-only
+imports), and that direct SQL inserts fail with SQLSTATE 23514.
+
+Customer-receipt and supplier-payment reconciliation events and both
+reconciliation-to-ledger link writers remain outside this increment. They must
+also acquire period locks before their bank/source row locks before sign-off
+can become a mandatory close prerequisite.
