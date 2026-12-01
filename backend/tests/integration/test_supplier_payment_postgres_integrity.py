@@ -3467,6 +3467,43 @@ async def test_supplier_reconciliation_events_and_ledger_links_obey_closed_perio
             session, fixture, suffix
         )
 
+        from app.schemas.accounting.fiscal_period_close_run import (
+            FiscalPeriodCloseRunCreate,
+            FiscalPeriodCloseRunDecision,
+        )
+        from app.services.accounting.fiscal_period_close_run_service import (
+            FiscalPeriodCloseRunService,
+        )
+        from app.services.accounting.fiscal_period_service import FiscalPeriodService
+
+        owner_id = f"ap-ledger-link-owner-{suffix}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO users (
+                    id, email, full_name, hashed_password, is_active, is_superuser
+                ) VALUES (
+                    :id, :email, 'AP period closer', 'integration-only', TRUE, FALSE
+                )
+                """
+            ),
+            {"id": owner_id, "email": f"{owner_id}@example.invalid"},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO organization_memberships (
+                    id, user_id, organization_id, role, is_active
+                ) VALUES (:id, :user_id, :organization_id, 'OWNER', TRUE)
+                """
+            ),
+            {
+                "id": f"ap-ledger-link-owner-membership-{suffix}",
+                "user_id": owner_id,
+                "organization_id": fixture["organization_id"],
+            },
+        )
+
         reconciliation_service = SupplierPaymentReconciliationService(session)
         link_service = SupplierPaymentLedgerLinkService(session)
         link = await link_service.link_posted_entry(
@@ -3479,12 +3516,29 @@ async def test_supplier_reconciliation_events_and_ledger_links_obey_closed_perio
             f"ap-ledger-link-period-lock-{suffix}",
         )
 
-        await session.execute(
-            text(
-                "UPDATE fiscal_periods SET status = 'CLOSED' "
-                "WHERE organization_id = :organization_id"
+        close_service = FiscalPeriodCloseRunService(session)
+        period_id = f"ap-ledger-link-period-{fixture['organization_id']}"
+        close_run = await close_service.create(
+            fixture["organization_id"],
+            period_id,
+            fixture["actor_id"],
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+        approved = await close_service.decide(
+            fixture["organization_id"],
+            period_id,
+            close_run.id,
+            fixture["manager_id"],
+            FiscalPeriodCloseRunDecision(
+                request_id=uuid4(),
+                approve=True,
+                reason="Independent sign-off for the supplier reconciliation period-lock contract",
+                acknowledge_review_items=True,
             ),
-            {"organization_id": fixture["organization_id"]},
+        )
+        assert approved.status == "APPROVED"
+        await FiscalPeriodService(session).close_period(
+            fixture["organization_id"], period_id, owner_id
         )
         await session.commit()
 
