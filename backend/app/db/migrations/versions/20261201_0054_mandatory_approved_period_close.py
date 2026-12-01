@@ -189,7 +189,12 @@ def upgrade() -> None:
             v_latest_run_id text;
             v_latest_event_type text;
         BEGIN
-            IF OLD.status::text = 'OPEN' AND NEW.status::text = 'CLOSED' THEN
+            IF TG_OP = 'INSERT' THEN
+                IF NEW.status::text <> 'OPEN' THEN
+                    RAISE EXCEPTION 'Fiscal periods must be created OPEN'
+                        USING ERRCODE = '23514';
+                END IF;
+            ELSIF OLD.status::text = 'OPEN' AND NEW.status::text = 'CLOSED' THEN
                 SELECT id INTO v_latest_run_id
                   FROM fiscal_period_close_runs
                  WHERE organization_id = NEW.organization_id
@@ -220,7 +225,7 @@ def upgrade() -> None:
     op.execute(
         """
         CREATE TRIGGER trg_fiscal_period_close_requires_close_event
-        BEFORE UPDATE OF status ON fiscal_periods
+        BEFORE INSERT OR UPDATE OF status ON fiscal_periods
         FOR EACH ROW EXECUTE FUNCTION fip_require_close_event_before_period_close();
         """
     )
