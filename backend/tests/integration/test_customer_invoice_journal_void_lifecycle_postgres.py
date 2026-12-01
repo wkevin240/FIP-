@@ -87,7 +87,10 @@ async def test_customer_invoice_journal_void_rejection_approval_and_replacement_
                 )
                 for key, user_id in actor_ids.items()
             ]
-            role_by_user = {actor_ids["void_decider"]: MembershipRole.MANAGER.value}
+            role_by_user = {
+                actor_ids["void_requester"]: MembershipRole.OWNER.value,
+                actor_ids["void_decider"]: MembershipRole.MANAGER.value,
+            }
             memberships = [
                 OrganizationMembership(
                     user_id=user.id,
