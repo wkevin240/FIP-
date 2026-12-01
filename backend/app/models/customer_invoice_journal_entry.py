@@ -99,7 +99,7 @@ class CustomerInvoiceJournalEntry(Base):
         index=True,
     )
     invoice_id = Column(String, nullable=False, index=True)
-    version_number = Column(Integer, nullable=False, default=1)
+    version_number = Column(Integer, nullable=False, default=1, server_default="1")
     journal_entry_id = Column(String, nullable=False, index=True)
     receivable_account_id = Column(String, nullable=False)
     revenue_account_id = Column(String, nullable=False)
