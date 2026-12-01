@@ -127,3 +127,21 @@ This is not yet a complete period-close write barrier: AP and Treasury source
 mutations are the next domains to align. Source dates outside configured fiscal
 periods remain outside the checklist and are not assigned to a period by this
 guard.
+
+
+
+## AP source-mutation serialization
+
+Supplier invoice create/update/approve/cancel and supplier payment
+record/allocation/reversal now acquire configured fiscal-period locks before
+source-row locks. Supplier-invoice updates lock both the original and proposed
+invoice dates; payment allocations lock the payment and invoice dates in
+chronological order. PostgreSQL BEFORE triggers enforce the OPEN-period
+requirement for supplier-invoice INSERT/UPDATE/DELETE and supplier-payment,
+allocation and reversal INSERTs, including direct SQL writes. Exact
+idempotent allocation and reversal retries remain read-only.
+
+This does not yet close the Treasury mutation gap. Bank-statement imports,
+AR/AP bank-reconciliation events and reconciliation ledger-link writes still
+need the same period-lock protocol. Dates outside configured fiscal periods
+remain outside the selected period's checklist.

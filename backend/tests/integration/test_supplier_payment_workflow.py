@@ -54,7 +54,7 @@ async def test_record_payment_rechecks_idempotency_after_supplier_lock():
         notes=data.notes,
     )
     session = SimpleNamespace(
-        scalar=AsyncMock(side_effect=[None, existing]),
+        scalar=AsyncMock(side_effect=[None, None, existing]),
         add=Mock(),
     )
     service = SupplierPaymentService(session)
@@ -70,7 +70,7 @@ async def test_record_payment_rechecks_idempotency_after_supplier_lock():
     )
 
     assert result["id"] == existing.id
-    assert session.scalar.await_count == 2
+    assert session.scalar.await_count == 3
     service.supplier_repository.get_for_update.assert_awaited_once_with(
         "organization-1", data.supplier_id
     )

@@ -15,8 +15,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.schemas.invoicing.customer_receipt import CustomerReceiptCreate
+from app.schemas.supplier_invoice import SupplierInvoiceCreate, SupplierInvoiceUpdate
+from app.schemas.supplier_payment import (
+    SupplierPaymentAllocationCreate,
+    SupplierPaymentCreate,
+    SupplierPaymentReverse,
+)
+from app.models.supplier_payment import SupplierPaymentMethod
 from app.services.invoicing.customer_invoice_service import CustomerInvoiceService
 from app.services.invoicing.customer_receipt_service import CustomerReceiptService
+from app.services.supplier_invoice_service import SupplierInvoiceService
+from app.services.supplier_payment_service import SupplierPaymentService
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.schemas.accounting.fiscal_period_close_run import (
     FiscalPeriodCloseRunCreate,
@@ -609,3 +618,360 @@ async def test_ar_source_mutations_are_guarded_by_open_period_at_service_and_dat
                 "actor_id": reviewer_id,
             },
         )
+
+
+
+@pytest.mark.asyncio
+async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_period_guards():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+        tenant = await create_tenant(session)
+        organization_id = tenant["organization_id"]
+        creator_id = tenant["creator_id"]
+        reviewer_id = tenant["reviewer_id"]
+        supplier_id = f"close-run-ap-supplier-{uuid4().hex}"
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO suppliers (
+                    id, organization_id, code, legal_name, is_active, created_by, updated_by
+                ) VALUES (
+                    :id, :organization_id, :code, 'Close-run AP supplier',
+                    TRUE, :actor_id, :actor_id
+                )
+                """
+            ),
+            {
+                "id": supplier_id,
+                "organization_id": organization_id,
+                "code": f"S{uuid4().hex[:12].upper()}",
+                "actor_id": creator_id,
+            },
+        )
+
+        invoice_service = SupplierInvoiceService(session)
+        approved_invoice = await invoice_service.create(
+            organization_id,
+            creator_id,
+            SupplierInvoiceCreate(
+                supplier_id=supplier_id,
+                invoice_number=f"AP-CLOSE-APPROVED-{uuid4().hex[:10]}",
+                invoice_date=date(2026, 12, 5),
+                due_date=date(2026, 12, 25),
+                currency_code="XAF",
+                subtotal=Decimal("100.00"),
+                tax_amount=Decimal("0.00"),
+                total_amount=Decimal("100.00"),
+            ),
+        )
+        approved_invoice_id = approved_invoice.id
+        await invoice_service.approve(organization_id, approved_invoice_id, reviewer_id)
+
+        payment_service = SupplierPaymentService(session)
+        payment_one = await payment_service.record_payment(
+            organization_id,
+            creator_id,
+            SupplierPaymentCreate(
+                supplier_id=supplier_id,
+                payment_reference=f"AP-CLOSE-PAY-1-{uuid4().hex[:8]}",
+                payment_date=date(2026, 12, 10),
+                currency_code="XAF",
+                amount=Decimal("50.00"),
+                payment_method=SupplierPaymentMethod.BANK_TRANSFER,
+            ),
+            idempotency_key=f"ap-close-payment-1-{uuid4().hex}",
+        )
+        allocation_key = f"ap-close-allocation-retry-{uuid4().hex}"
+        allocation = await payment_service.allocate(
+            organization_id,
+            creator_id,
+            payment_one["id"],
+            SupplierPaymentAllocationCreate(
+                invoice_id=approved_invoice_id,
+                amount=Decimal("10.00"),
+            ),
+            allocation_key,
+        )
+        allocation_id = allocation.id
+
+        payment_two = await payment_service.record_payment(
+            organization_id,
+            creator_id,
+            SupplierPaymentCreate(
+                supplier_id=supplier_id,
+                payment_reference=f"AP-CLOSE-PAY-2-{uuid4().hex[:8]}",
+                payment_date=date(2026, 12, 11),
+                currency_code="XAF",
+                amount=Decimal("25.00"),
+                payment_method=SupplierPaymentMethod.BANK_TRANSFER,
+            ),
+            idempotency_key=f"ap-close-payment-2-{uuid4().hex}",
+        )
+        reversal_key = f"ap-close-reversal-retry-{uuid4().hex}"
+        reversed_payment = await payment_service.reverse(
+            organization_id,
+            reviewer_id,
+            payment_two["id"],
+            SupplierPaymentReverse(reason="Technical fixture for exact retry after period close"),
+            reversal_key,
+        )
+        assert reversed_payment["status"] == "REVERSED"
+
+        close_service = FiscalPeriodCloseRunService(session)
+        run = await close_service.create(
+            organization_id,
+            tenant["period_id"],
+            creator_id,
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+
+        draft_invoice = await invoice_service.create(
+            organization_id,
+            creator_id,
+            SupplierInvoiceCreate(
+                supplier_id=supplier_id,
+                invoice_number=f"AP-CLOSE-DRAFT-{uuid4().hex[:10]}",
+                invoice_date=date(2026, 12, 18),
+                due_date=date(2026, 12, 30),
+                currency_code="XAF",
+                subtotal=Decimal("40.00"),
+                tax_amount=Decimal("0.00"),
+                total_amount=Decimal("40.00"),
+            ),
+        )
+        draft_invoice_id = draft_invoice.id
+
+        with pytest.raises(HTTPException) as stale:
+            await close_service.decide(
+                organization_id,
+                tenant["period_id"],
+                run.id,
+                reviewer_id,
+                FiscalPeriodCloseRunDecision(
+                    request_id=uuid4(),
+                    approve=True,
+                    reason="Attempt approval after a supplier invoice source mutation",
+                ),
+            )
+        assert stale.value.status_code == 409
+        current = await close_service.get(organization_id, tenant["period_id"], run.id)
+        assert current.status == "STALE"
+        assert current.events[-1].event_type == "STALE"
+        assert current.is_current is False
+
+        await session.execute(
+            text("UPDATE fiscal_periods SET status = 'CLOSED' WHERE organization_id = :org AND id = :period"),
+            {"org": organization_id, "period": tenant["period_id"]},
+        )
+
+        with pytest.raises(HTTPException) as invoice_update_block:
+            await invoice_service.update(
+                organization_id,
+                draft_invoice_id,
+                creator_id,
+                SupplierInvoiceUpdate(due_date=date(2026, 12, 29)),
+            )
+        assert invoice_update_block.value.status_code == 409
+
+        with pytest.raises(HTTPException) as invoice_approval_block:
+            await invoice_service.approve(organization_id, draft_invoice_id, reviewer_id)
+        assert invoice_approval_block.value.status_code == 409
+
+        with pytest.raises(HTTPException) as invoice_cancel_block:
+            await invoice_service.cancel(organization_id, draft_invoice_id, reviewer_id)
+        assert invoice_cancel_block.value.status_code == 409
+
+        with pytest.raises(HTTPException) as invoice_create_block:
+            await invoice_service.create(
+                organization_id,
+                creator_id,
+                SupplierInvoiceCreate(
+                    supplier_id=supplier_id,
+                    invoice_number=f"AP-CLOSE-REJECTED-{uuid4().hex[:10]}",
+                    invoice_date=date(2026, 12, 19),
+                    due_date=date(2026, 12, 30),
+                    currency_code="XAF",
+                    subtotal=Decimal("10.00"),
+                    tax_amount=Decimal("0.00"),
+                    total_amount=Decimal("10.00"),
+                ),
+            )
+        assert invoice_create_block.value.status_code == 409
+
+        with pytest.raises(HTTPException) as payment_create_block:
+            await payment_service.record_payment(
+                organization_id,
+                creator_id,
+                SupplierPaymentCreate(
+                    supplier_id=supplier_id,
+                    payment_reference=f"AP-CLOSE-REJECTED-PAY-{uuid4().hex[:8]}",
+                    payment_date=date(2026, 12, 20),
+                    currency_code="XAF",
+                    amount=Decimal("10.00"),
+                    payment_method=SupplierPaymentMethod.BANK_TRANSFER,
+                ),
+                idempotency_key=f"ap-close-rejected-payment-{uuid4().hex}",
+            )
+        assert payment_create_block.value.status_code == 409
+
+        with pytest.raises(HTTPException) as allocation_block:
+            await payment_service.allocate(
+                organization_id,
+                creator_id,
+                payment_one["id"],
+                SupplierPaymentAllocationCreate(
+                    invoice_id=approved_invoice_id,
+                    amount=Decimal("10.00"),
+                ),
+                idempotency_key=f"ap-close-rejected-allocation-{uuid4().hex}",
+            )
+        assert allocation_block.value.status_code == 409
+
+        with pytest.raises(HTTPException) as payment_reversal_block:
+            await payment_service.reverse(
+                organization_id,
+                reviewer_id,
+                payment_one["id"],
+                SupplierPaymentReverse(reason="Attempted reversal after period close"),
+                idempotency_key=f"ap-close-rejected-reversal-{uuid4().hex}",
+            )
+        assert payment_reversal_block.value.status_code == 409
+
+        exact_allocation_retry = await payment_service.allocate(
+            organization_id,
+            creator_id,
+            payment_one["id"],
+            SupplierPaymentAllocationCreate(
+                invoice_id=approved_invoice_id,
+                amount=Decimal("10.00"),
+            ),
+            allocation_key,
+        )
+        assert exact_allocation_retry.id == allocation_id
+
+        exact_reversal_retry = await payment_service.reverse(
+            organization_id,
+            reviewer_id,
+            payment_two["id"],
+            SupplierPaymentReverse(reason="Technical fixture for exact retry after period close"),
+            reversal_key,
+        )
+        assert exact_reversal_retry["status"] == "REVERSED"
+
+        trigger_rows = await session.execute(
+            text(
+                """
+                SELECT tgname
+                  FROM pg_trigger
+                 WHERE NOT tgisinternal
+                   AND tgrelid IN (
+                       'public.supplier_invoices'::regclass,
+                       'public.supplier_payments'::regclass,
+                       'public.supplier_payment_allocations'::regclass,
+                       'public.supplier_payment_reversals'::regclass
+                   )
+                """
+            )
+        )
+        trigger_names = {row[0] for row in trigger_rows}
+        assert {
+            "trg_00_supplier_invoice_period_lock",
+            "trg_00_supplier_payment_period_lock",
+            "trg_00_supplier_payment_allocation_period_lock",
+            "trg_00_supplier_payment_reversal_period_lock",
+        }.issubset(trigger_names)
+
+        async def assert_period_guard(statement: str, params: dict[str, str]) -> None:
+            with pytest.raises(DBAPIError) as blocked:
+                async with session.begin_nested():
+                    await session.execute(text(statement), params)
+            assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
+
+        await assert_period_guard(
+            """
+            INSERT INTO supplier_invoices (
+                id, organization_id, supplier_id, invoice_number,
+                invoice_date, due_date, currency_code, subtotal, tax_amount,
+                total_amount, status, created_by, updated_by
+            ) VALUES (
+                :id, :organization_id, :supplier_id, 'AP-CLOSED-DIRECT-INSERT',
+                DATE '2026-12-21', DATE '2026-12-30', 'XAF',
+                5.00, 0.00, 5.00, 'DRAFT', :actor_id, :actor_id
+            )
+            """,
+            {
+                "id": f"close-run-ap-closed-invoice-{uuid4().hex}",
+                "organization_id": organization_id,
+                "supplier_id": supplier_id,
+                "actor_id": creator_id,
+            },
+        )
+        await assert_period_guard(
+            "UPDATE supplier_invoices SET due_date = DATE '2026-12-29' WHERE organization_id = :org AND id = :id",
+            {"org": organization_id, "id": draft_invoice_id},
+        )
+        await assert_period_guard(
+            "DELETE FROM supplier_invoices WHERE organization_id = :org AND id = :id",
+            {"org": organization_id, "id": draft_invoice_id},
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO supplier_payments (
+                id, organization_id, supplier_id, payment_reference, payment_date,
+                currency_code, amount, payment_method, idempotency_key, created_by
+            ) VALUES (
+                :id, :organization_id, :supplier_id, 'AP-CLOSED-DIRECT-PAY',
+                DATE '2026-12-22', 'XAF', 5.00, 'BANK_TRANSFER',
+                :idempotency_key, :actor_id
+            )
+            """,
+            {
+                "id": f"close-run-ap-closed-payment-{uuid4().hex}",
+                "organization_id": organization_id,
+                "supplier_id": supplier_id,
+                "idempotency_key": f"ap-close-direct-payment-{uuid4().hex}",
+                "actor_id": creator_id,
+            },
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO supplier_payment_allocations (
+                id, organization_id, payment_id, invoice_id, supplier_id,
+                amount, idempotency_key, created_by
+            ) VALUES (
+                :id, :organization_id, :payment_id, :invoice_id, :supplier_id,
+                1.00, :idempotency_key, :actor_id
+            )
+            """,
+            {
+                "id": f"close-run-ap-closed-allocation-{uuid4().hex}",
+                "organization_id": organization_id,
+                "payment_id": payment_one["id"],
+                "invoice_id": approved_invoice_id,
+                "supplier_id": supplier_id,
+                "idempotency_key": f"ap-close-direct-allocation-{uuid4().hex}",
+                "actor_id": creator_id,
+            },
+        )
+        await assert_period_guard(
+            """
+            INSERT INTO supplier_payment_reversals (
+                id, organization_id, payment_id, idempotency_key,
+                reason, reversed_by, reversed_at
+            ) VALUES (
+                :id, :organization_id, :payment_id, :idempotency_key,
+                'Direct SQL reversal after period close', :actor_id, now()
+            )
+            """,
+            {
+                "id": f"close-run-ap-closed-reversal-{uuid4().hex}",
+                "organization_id": organization_id,
+                "payment_id": payment_one["id"],
+                "idempotency_key": f"ap-close-direct-reversal-{uuid4().hex}",
+                "actor_id": reviewer_id,
+            },
+        )
+
+        assert await AuditLogRepository(session).verify_organization_chain(organization_id)

@@ -15,10 +15,7 @@ from app.services.accounting.fiscal_period_mutation_guard import (
 async def test_period_guard_deduplicates_dates_and_locks_in_chronological_order():
     session = SimpleNamespace(
         scalar=AsyncMock(
-            side_effect=[
-                SimpleNamespace(id="period-nov", status=FiscalPeriodStatus.OPEN),
-                SimpleNamespace(id="period-dec", status=FiscalPeriodStatus.OPEN),
-            ]
+            side_effect=[FiscalPeriodStatus.OPEN, FiscalPeriodStatus.OPEN]
         )
     )
 
@@ -39,7 +36,7 @@ async def test_period_guard_deduplicates_dates_and_locks_in_chronological_order(
 async def test_period_guard_rejects_a_closed_period():
     session = SimpleNamespace(
         scalar=AsyncMock(
-            return_value=SimpleNamespace(id="period-closed", status=FiscalPeriodStatus.CLOSED)
+            return_value=FiscalPeriodStatus.CLOSED
         )
     )
 

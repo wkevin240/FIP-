@@ -236,7 +236,7 @@ The active accounting hardening branch adds an append-only request/decision life
 
 ### Period-close source locking — AR increment
 
-PR #173 adds a shared date-to-period lock helper and PostgreSQL guards for
+PR #174 adds a shared date-to-period lock helper and PostgreSQL guards for
 customer invoices, customer receipts, receipt allocations and allocation
 reversals. The AR service paths acquire the period lock before their source-row
 locks; database triggers repeat the OPEN-period guard for direct SQL writes.
@@ -250,3 +250,24 @@ imports and AR/AP bank-reconciliation event writers still need period-lock
 coverage. A date not covered by a configured fiscal period remains outside
 that period's close checklist. The close-run approval is still not a mandatory
 period-close gate.
+
+
+
+### Period-close source locking — Accounts Payable increment
+
+PR #175 extends the period-first mutation protocol from AR to AP. Supplier
+invoice create/update/approve/cancel and supplier payment record/allocation/
+reversal acquire the configured fiscal-period lock before source-row locks.
+The invoice update path locks both old and proposed invoice dates; payment
+allocation locks both payment and invoice dates in chronological order.
+Migration 20261201_0051 adds PostgreSQL BEFORE triggers for supplier-invoice
+INSERT/UPDATE/DELETE and supplier-payment, allocation and reversal INSERTs,
+so direct SQL writes are guarded as well.
+
+The PostgreSQL close-run contract proves that an AP invoice created after a
+snapshot makes that snapshot stale, that service mutations are rejected for a
+CLOSED period, that direct SQL mutations fail with SQLSTATE 23514, and that
+exact payment-reversal retries remain read-only after close. This does not yet
+cover Treasury bank-statement imports, AR/AP bank-reconciliation event writers
+or reconciliation ledger-link writers; those remain prerequisites before an
+approved close run can become a mandatory close gate.
