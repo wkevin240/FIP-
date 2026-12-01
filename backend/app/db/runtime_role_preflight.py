@@ -182,7 +182,8 @@ async def collect_runtime_database_inventory(
     routines = await _fetch_rows(
         connection,
         """
-        SELECT namespace.nspname AS schema_name,
+        SELECT procedure.oid AS routine_oid,
+               namespace.nspname AS schema_name,
                procedure.proname AS routine_name,
                pg_get_userbyid(procedure.proowner) AS owner_role,
                pg_has_role(current_user, procedure.proowner, 'MEMBER') AS member_of_owner,
@@ -202,6 +203,46 @@ async def collect_runtime_database_inventory(
          ORDER BY namespace.nspname, procedure.proname
         """,
         {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    trigger_routines = await _fetch_rows(
+        connection,
+        """
+        SELECT trigger_row.tgfoid AS routine_oid,
+               namespace.nspname AS table_schema,
+               relation.relname AS table_name,
+               trigger_row.tgname AS trigger_name,
+               trigger_row.tgisinternal AS is_internal,
+               has_table_privilege(current_user, relation.oid, 'INSERT') AS can_insert,
+               has_table_privilege(current_user, relation.oid, 'UPDATE') AS can_update,
+               has_table_privilege(current_user, relation.oid, 'DELETE') AS can_delete
+          FROM pg_trigger AS trigger_row
+          JOIN pg_class AS relation
+            ON relation.oid = trigger_row.tgrelid
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname !~ :system_schema_pattern
+           AND namespace.nspname <> 'information_schema'
+           AND (
+               has_table_privilege(current_user, relation.oid, 'INSERT')
+               OR has_table_privilege(current_user, relation.oid, 'UPDATE')
+               OR has_table_privilege(current_user, relation.oid, 'DELETE')
+           )
+         ORDER BY namespace.nspname, relation.relname, trigger_row.tgname
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    event_trigger_routines = await _fetch_rows(
+        connection,
+        """
+        SELECT event_trigger.evtfoid AS routine_oid,
+               event_trigger.evtname AS event_trigger_name,
+               event_trigger.evtenabled AS enabled_mode
+          FROM pg_event_trigger AS event_trigger
+         WHERE event_trigger.evtenabled IN ('O', 'A')
+         ORDER BY event_trigger.evtname
+        """,
     )
 
     types = await _fetch_rows(
@@ -381,6 +422,8 @@ async def collect_runtime_database_inventory(
         "relations": relations,
         "sequences": sequences,
         "routines": routines,
+        "trigger_routines": trigger_routines,
+        "event_trigger_routines": event_trigger_routines,
         "types": types,
         "extensions": extensions,
         "default_privileges": default_privileges,
@@ -686,6 +729,21 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 object_name=name,
             )
 
+    schemas_by_name = {
+        schema["schema_name"]: schema
+        for schema in inventory.get("schemas", [])
+    }
+    trigger_contexts: dict[int, list[str]] = {}
+    for trigger in inventory.get("trigger_routines", []):
+        trigger_contexts.setdefault(trigger["routine_oid"], []).append(
+            f'{trigger["table_schema"]}.{trigger["table_name"]}.{trigger["trigger_name"]}'
+        )
+    event_trigger_contexts: dict[int, list[str]] = {}
+    for event_trigger in inventory.get("event_trigger_routines", []):
+        event_trigger_contexts.setdefault(event_trigger["routine_oid"], []).append(
+            event_trigger["event_trigger_name"]
+        )
+
     for routine in inventory.get("routines", []):
         name = f'{routine["schema_name"]}.{routine["routine_name"]}'
         if routine.get("owner_role") == current_role or routine.get("member_of_owner") is True:
@@ -694,17 +752,35 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 "The runtime role owns or can assume the routine owner role",
                 object_name=name,
             )
-        if (
-            routine.get("security_definer") is True
-            and routine.get("executable_by_runtime") is True
+        directly_executable = (
+            routine.get("executable_by_runtime") is True
             and routine.get("return_type") not in {"trigger", "event_trigger"}
+        )
+        routine_oid = routine.get("routine_oid")
+        trigger_sources = trigger_contexts.get(routine_oid, [])
+        event_trigger_sources = event_trigger_contexts.get(routine_oid, [])
+        if routine.get("security_definer") is True and (
+            directly_executable or trigger_sources or event_trigger_sources
         ):
             path_findings = _security_definer_search_path_findings(
                 routine,
-                schemas={schema["schema_name"]: schema for schema in inventory.get("schemas", [])},
+                schemas=schemas_by_name,
                 current_role=current_role,
             )
+            invocation_contexts = []
+            if directly_executable:
+                invocation_contexts.append("directly executable by the runtime role")
+            if trigger_sources:
+                invocation_contexts.append(
+                    "invoked by DML triggers on " + ", ".join(trigger_sources)
+                )
+            if event_trigger_sources:
+                invocation_contexts.append(
+                    "invoked by enabled event triggers " + ", ".join(event_trigger_sources)
+                )
             for code, severity, detail in path_findings:
+                if trigger_sources or event_trigger_sources:
+                    detail = detail + "; reachability: " + "; ".join(invocation_contexts)
                 add(code, detail, severity=severity, object_name=name)
 
     for item in inventory.get("types", []):
@@ -815,6 +891,8 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             "role_memberships": len(inventory.get("memberships", [])),
             "dangerous_default_privileges": len(inventory.get("default_privileges", [])),
             "default_function_execute_grants": len(inventory.get("default_function_privileges", [])),
+            "runtime_reachable_triggers": len(inventory.get("trigger_routines", [])),
+            "enabled_event_triggers": len(inventory.get("event_trigger_routines", [])),
         },
         "findings": findings,
     }
@@ -859,7 +937,9 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["schemas"]} schemas, {summary["relations"]} relations, '
             f'{summary["sequences"]} sequences, {summary["routines"]} routines, '
             f'{summary["extensions"]} extensions, '
-            f'{summary["default_function_execute_grants"]} future function EXECUTE grants'
+            f'{summary["default_function_execute_grants"]} future function EXECUTE grants, '
+            f'{summary["runtime_reachable_triggers"]} runtime-reachable table triggers, '
+            f'{summary["enabled_event_triggers"]} enabled event triggers'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
