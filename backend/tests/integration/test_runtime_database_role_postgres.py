@@ -349,7 +349,17 @@ async def test_legacy_fip_user_has_no_effective_runtime_acl_after_repair() -> No
                            has_table_privilege('fip_user', relation.oid, 'TRUNCATE')
                                AS legacy_truncate,
                            has_table_privilege('fip_user', relation.oid, 'TRIGGER')
-                               AS legacy_trigger
+                               AS legacy_trigger,
+                           has_table_privilege('fip_user', relation.oid, 'REFERENCES')
+                               AS legacy_references,
+                           has_any_column_privilege('fip_user', relation.oid, 'SELECT')
+                               AS legacy_column_select,
+                           has_any_column_privilege('fip_user', relation.oid, 'INSERT')
+                               AS legacy_column_insert,
+                           has_any_column_privilege('fip_user', relation.oid, 'UPDATE')
+                               AS legacy_column_update,
+                           has_any_column_privilege('fip_user', relation.oid, 'REFERENCES')
+                               AS legacy_column_references
                       FROM pg_class AS relation
                       JOIN pg_namespace AS namespace
                         ON namespace.oid = relation.relnamespace
@@ -382,6 +392,11 @@ async def test_legacy_fip_user_has_no_effective_runtime_acl_after_repair() -> No
                 "legacy_delete",
                 "legacy_truncate",
                 "legacy_trigger",
+                "legacy_references",
+                "legacy_column_select",
+                "legacy_column_insert",
+                "legacy_column_update",
+                "legacy_column_references",
             ):
                 assert row[privilege] is False, (row["relname"], privilege)
 
