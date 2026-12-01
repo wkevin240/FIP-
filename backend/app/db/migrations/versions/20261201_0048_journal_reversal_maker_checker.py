@@ -229,6 +229,27 @@ def upgrade() -> None:
 
     op.execute(
         """
+        CREATE OR REPLACE FUNCTION fip_reject_journal_reversal_event_truncate()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $
+        BEGIN
+            RAISE EXCEPTION 'Journal reversal events are append-only; TRUNCATE is not permitted'
+                USING ERRCODE = '55000';
+        END;
+        $;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_journal_reversal_event_no_truncate
+        BEFORE TRUNCATE ON journal_entry_reversal_events
+        FOR EACH STATEMENT EXECUTE FUNCTION fip_reject_journal_reversal_event_truncate();
+        """
+    )
+
+    op.execute(
+        """
         CREATE OR REPLACE FUNCTION fip_guard_journal_entry_reversal_execution()
         RETURNS trigger
         LANGUAGE plpgsql
@@ -391,7 +412,9 @@ def downgrade() -> None:
         """
     )
     op.execute("DROP TRIGGER IF EXISTS trg_journal_entry_reversal_execution_guard ON journal_entries")
+    op.execute("DROP TRIGGER IF EXISTS trg_journal_reversal_event_no_truncate ON journal_entry_reversal_events")
     op.execute("DROP TRIGGER IF EXISTS trg_journal_entry_reversal_event_guard ON journal_entry_reversal_events")
+    op.execute("DROP FUNCTION IF EXISTS fip_reject_journal_reversal_event_truncate()")
     op.execute("DROP FUNCTION IF EXISTS fip_guard_journal_entry_reversal_execution()")
     op.execute("DROP FUNCTION IF EXISTS fip_guard_journal_entry_reversal_event()")
     op.drop_table("journal_entry_reversal_events")
