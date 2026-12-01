@@ -280,6 +280,62 @@ async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
             "CREATED", "APPROVED", "CLOSED"
         ]
         assert closed_run.events[-1].actor_id == tenant["owner_id"]
+
+        from app.schemas.accounting.fiscal_period import FiscalPeriodReopen
+
+        await FiscalPeriodService(session).reopen_period(
+            tenant["organization_id"],
+            tenant["period_id"],
+            tenant["owner_id"],
+            FiscalPeriodReopen(reason="Controlled reopen to verify a new close cycle"),
+        )
+        second_run = await service.create(
+            tenant["organization_id"],
+            tenant["period_id"],
+            tenant["creator_id"],
+            FiscalPeriodCloseRunCreate(request_id=uuid4()),
+        )
+        second_approved = await service.decide(
+            tenant["organization_id"],
+            tenant["period_id"],
+            second_run.id,
+            tenant["reviewer_id"],
+            FiscalPeriodCloseRunDecision(
+                request_id=uuid4(),
+                approve=True,
+                reason="Independent approval for the second close cycle",
+            ),
+        )
+        assert second_approved.status == "APPROVED"
+        second_closed = await FiscalPeriodService(session).close_period(
+            tenant["organization_id"], tenant["period_id"], tenant["owner_id"]
+        )
+        assert second_closed.status.value == "CLOSED"
+
+        historical_run = await service.get(
+            tenant["organization_id"], tenant["period_id"], run.id
+        )
+        current_run = await service.get(
+            tenant["organization_id"], tenant["period_id"], second_run.id
+        )
+        assert historical_run.status == "CLOSED"
+        assert historical_run.is_current is False
+        assert current_run.status == "CLOSED"
+        assert current_run.is_current is True
+        sequences = (
+            await session.execute(
+                text(
+                    """
+                    SELECT sequence_number
+                      FROM fiscal_period_close_runs
+                     WHERE organization_id = :org AND fiscal_period_id = :period
+                     ORDER BY sequence_number
+                    """
+                ),
+                {"org": tenant["organization_id"], "period": tenant["period_id"]},
+            )
+        ).scalars().all()
+        assert sequences == [1, 2]
         assert await AuditLogRepository(session).verify_organization_chain(
             tenant["organization_id"]
         )
