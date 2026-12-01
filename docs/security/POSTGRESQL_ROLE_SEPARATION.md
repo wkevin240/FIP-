@@ -353,10 +353,22 @@ roles or business records.
 
 The migration fails closed if the old `fip_user` role is privileged, inherits
 migration/runtime privileges, is being used as the migration identity, or
-owns one of the ACL repair targets. In those cases a DBA must review and
-transfer the affected ownership or role memberships before retrying. The
-migration does not perform automatic ownership transfers: doing so without
-an inventory could change the authority boundary for unrelated objects.
+owns one of the ACL repair targets. It also refuses the repair when the
+configured runtime role is a direct or indirect member of `fip_user`: in
+that case, revoking grants from the legacy role would not remove privileges
+the runtime role inherits through membership, including grants unrelated to
+the two repaired tables and seven helper functions. A DBA must review and
+remove the membership before retrying. In the other failure cases, a DBA must
+review and transfer the affected ownership or role memberships before
+retrying. The migration does not perform automatic ownership transfers: doing
+so without an inventory could change the authority boundary for unrelated
+objects.
+
+CI exercises this membership guard against the isolated PostgreSQL database:
+it temporarily grants `fip_user` to the quoted runtime login, asserts that
+revision `20261201_0060` fails with the specific membership finding and that
+the Alembic version remains at `20261201_0059`, then revokes the temporary
+membership and proves the forward repair succeeds.
 
 The downgrade is intentionally monotonic and reasserts the repaired policy;
 it never restores the old `fip_user` grants.
