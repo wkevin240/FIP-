@@ -300,6 +300,8 @@ jobs:
           POSTGRES_USER: fip_user
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
         run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py -k ledger_link
       - name: Verify supplier invoice and payment PostgreSQL contracts
         env:
