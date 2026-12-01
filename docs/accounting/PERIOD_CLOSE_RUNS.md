@@ -119,13 +119,13 @@ writes that bypass application services. Exact idempotent payment-allocation
 and payment-reversal retries remain read-only and can return the persisted
 result after period close.
 
-This remains a partial close barrier. Imported bank transactions and AR/AP
-bank-reconciliation event and ledger-link writers still need the same protocol.
-Dates outside every configured fiscal period do not acquire a period lock and
-remain outside that period's checklist; they are not silently assigned to a
-period. Until Treasury writers are aligned and the final close endpoint
-rechecks an approved current run under the period lock, an approved snapshot
-is still point-in-time evidence rather than a mandatory close prerequisite.
+Configured AR, AP and Treasury source writers now participate in the
+period-first lock protocol, including invoices, receipts, payments, bank
+imports, reconciliation events and reconciliation-to-ledger links. Dates
+outside every configured fiscal period remain outside that period's checklist
+and are not silently assigned to a neighbouring period. The final close
+operation now requires the latest independently approved close run and
+revalidates its snapshot under the period lock.
 
 No OHADA/SYSCOHADA account mapping, tax treatment, cut-off rule, accrual or
 provision is inferred. Synthetic fixtures prove persistence, authorization,
@@ -151,12 +151,11 @@ Migration `20261201_0052` adds PostgreSQL BEFORE INSERT guards to
 direct SQL inserts cannot bypass the configured OPEN-period check. A movement
 date outside every configured fiscal period remains outside this protocol.
 
-This increment covers bank-statement import evidence only. Customer-receipt
-and supplier-payment reconciliation event writers, plus both reconciliation
-ledger-link writers, still require the period-first protocol. Until those
-writers are aligned and the final close endpoint rechecks an approved current
-run under the period lock, an approved snapshot is not a mandatory close
-prerequisite.
+The following Treasury reconciliation section extends the same
+period-first protocol to customer-receipt and supplier-payment event writers
+and both reconciliation ledger-link writers. Together, the import and
+reconciliation guards serialize the currently supported Treasury source
+mutations with close-run capture, approval and final closure.
 
 
 ## Treasury reconciliation event and ledger-link locking
@@ -188,6 +187,6 @@ every configured fiscal period remains outside this protocol; FIP does not
 silently assign it to a neighbouring period.
 
 This closes the AR/AP reconciliation-writer gap for the current Treasury
-source model. It does not make an approved close run a mandatory close
-prerequisite; the final close command must still revalidate a current approved
-run under the period lock.
+source model. The mandatory final-close gate described above now requires a
+current approved run under the period lock and records the CLOSED transition
+in the append-only close-run event stream.
