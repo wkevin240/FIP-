@@ -16,6 +16,7 @@ from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine, JournalEntryStatus
 from app.models.accounting.ledger_posting import LedgerPosting
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.customer_invoice_journal_entry import CustomerInvoiceJournalEntry
 from app.models.customer_receipt import CustomerReceipt
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
@@ -345,6 +346,44 @@ class FiscalPeriodService:
             .exists()
         )
 
+        customer_invoice_posted_journal_exists = (
+            select(CustomerInvoiceJournalEntry.id)
+            .join(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == CustomerInvoiceJournalEntry.organization_id,
+                    JournalEntry.id == CustomerInvoiceJournalEntry.journal_entry_id,
+                ),
+            )
+            .where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == CustomerInvoice.id,
+                JournalEntry.status == JournalEntryStatus.POSTED,
+            )
+            .correlate(CustomerInvoice)
+            .exists()
+        )
+        customer_invoice_posted_journal_in_period_exists = (
+            select(CustomerInvoiceJournalEntry.id)
+            .join(
+                JournalEntry,
+                and_(
+                    JournalEntry.organization_id == CustomerInvoiceJournalEntry.organization_id,
+                    JournalEntry.id == CustomerInvoiceJournalEntry.journal_entry_id,
+                ),
+            )
+            .where(
+                CustomerInvoiceJournalEntry.organization_id == organization_id,
+                CustomerInvoiceJournalEntry.invoice_id == CustomerInvoice.id,
+                JournalEntry.status == JournalEntryStatus.POSTED,
+                JournalEntry.fiscal_period_id == FiscalPeriod.id,
+                JournalEntry.entry_date >= FiscalPeriod.start_date,
+                JournalEntry.entry_date <= FiscalPeriod.end_date,
+            )
+            .correlate(CustomerInvoice, FiscalPeriod)
+            .exists()
+        )
+
         draft_supplier_invoices = (
             select(func.count(SupplierInvoice.id))
             .where(
@@ -389,6 +428,32 @@ class FiscalPeriodService:
                 CustomerInvoice.invoice_date >= FiscalPeriod.start_date,
                 CustomerInvoice.invoice_date <= FiscalPeriod.end_date,
                 CustomerInvoice.status == CustomerInvoiceStatus.DRAFT,
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+
+        issued_customer_invoices_without_posted_journal = (
+            select(func.count(CustomerInvoice.id))
+            .where(
+                CustomerInvoice.organization_id == organization_id,
+                CustomerInvoice.invoice_date >= FiscalPeriod.start_date,
+                CustomerInvoice.invoice_date <= FiscalPeriod.end_date,
+                CustomerInvoice.status == CustomerInvoiceStatus.ISSUED,
+                ~customer_invoice_posted_journal_exists,
+            )
+            .correlate(FiscalPeriod)
+            .scalar_subquery()
+        )
+        issued_customer_invoices_posted_outside_period = (
+            select(func.count(CustomerInvoice.id))
+            .where(
+                CustomerInvoice.organization_id == organization_id,
+                CustomerInvoice.invoice_date >= FiscalPeriod.start_date,
+                CustomerInvoice.invoice_date <= FiscalPeriod.end_date,
+                CustomerInvoice.status == CustomerInvoiceStatus.ISSUED,
+                customer_invoice_posted_journal_exists,
+                ~customer_invoice_posted_journal_in_period_exists,
             )
             .correlate(FiscalPeriod)
             .scalar_subquery()
@@ -552,6 +617,8 @@ class FiscalPeriodService:
                 trial_balance_debit.label("trial_balance_total_debit"),
                 trial_balance_credit.label("trial_balance_total_credit"),
                 draft_customer_invoices.label("draft_customer_invoices"),
+                issued_customer_invoices_without_posted_journal.label("issued_customer_invoices_without_posted_journal"),
+                issued_customer_invoices_posted_outside_period.label("issued_customer_invoices_posted_outside_period"),
                 customer_receipts_with_unapplied_balance.label(
                     "customer_receipts_with_unapplied_balance"
                 ),
@@ -663,6 +730,26 @@ class FiscalPeriodService:
                     "Customer invoices dated in this period are still in DRAFT "
                     "and have not been issued."
                 ),
+                "details": {},
+            },
+            {
+                "code": "ISSUED_CUSTOMER_INVOICES_WITHOUT_POSTED_JOURNAL",
+                "scope": "ACCOUNTS_RECEIVABLE",
+                "severity": "REVIEW",
+                "count": int(row["issued_customer_invoices_without_posted_journal"] or 0),
+                "passed": int(row["issued_customer_invoices_without_posted_journal"] or 0) == 0,
+                "blocks_close": False,
+                "message": "Issued customer invoices dated in this period have no source-linked journal currently in POSTED status.",
+                "details": {},
+            },
+            {
+                "code": "ISSUED_CUSTOMER_INVOICES_POSTED_OUTSIDE_PERIOD",
+                "scope": "ACCOUNTS_RECEIVABLE",
+                "severity": "REVIEW",
+                "count": int(row["issued_customer_invoices_posted_outside_period"] or 0),
+                "passed": int(row["issued_customer_invoices_posted_outside_period"] or 0) == 0,
+                "blocks_close": False,
+                "message": "Issued customer invoices dated in this period are linked only to POSTED journals in another period or outside the period dates.",
                 "details": {},
             },
             {

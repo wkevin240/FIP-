@@ -18,6 +18,7 @@ from app.models import (
     BankTransaction,
     Customer,
     CustomerInvoice,
+    CustomerInvoiceJournalEntry,
     CustomerReceipt,
     CustomerReceiptAllocation,
     CustomerReceiptAllocationReversal,

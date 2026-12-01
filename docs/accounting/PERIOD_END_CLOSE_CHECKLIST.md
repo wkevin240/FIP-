@@ -1,4 +1,4 @@
-# Period-end close checklist — v3
+# Period-end close checklist — v4
 
 ## API
 
@@ -36,7 +36,12 @@ The AR extension reports source-document and receipt-allocation states whose dat
 
 The second check counts receipts, not money. It does not aggregate across currencies and does not assume that every unapplied amount is an error: it may represent a customer advance, a partial allocation, or work awaiting allocation. These items require review and do not block the existing close operation.
 
-FIP does not yet expose a durable customer-invoice-to-journal provenance relation. The checklist therefore does not infer accounting recognition from invoice number, journal description, or an idempotency-key string, and it makes no claim that the AR subledger is complete against the general ledger.
+FIP now uses the dedicated immutable `customer_invoice_journal_entries` relation for customer-invoice accounting provenance. The checklist reports two additional source-linked controls:
+
+- `ISSUED_CUSTOMER_INVOICES_WITHOUT_POSTED_JOURNAL`: issued invoices dated in the selected period with no linked journal currently in POSTED status. A DRAFT or REVERSED linked journal does not satisfy the control.
+- `ISSUED_CUSTOMER_INVOICES_POSTED_OUTSIDE_PERIOD`: issued invoices dated in the selected period whose linked POSTED journal is not in the selected fiscal period or whose entry date falls outside its dates.
+
+These are REVIEW-only counts. The source relation is tenant-scoped, records the explicitly selected receivable/revenue/tax accounts and is immutable. The journal lines and invoice source fields are frozen after linkage; the journal may still follow the normal DRAFT → POSTED → REVERSED lifecycle. This provides traceability for the invoice-recognition journal, but it does not validate the economic or regulatory correctness of the selected accounts.
 
 ### Accounts Payable review items
 
@@ -69,7 +74,7 @@ The checklist is calculated on demand and is not a persisted sign-off. The selec
 
 This is an AR/AP/Treasury-aware increment, not a complete period-end close process. It does not yet assess:
 
-- customer invoice-to-ledger provenance and full AR subledger-to-ledger completeness;
+- a controlled AR journal-draft void/replacement lifecycle after a linked journal is reversed;
 - bank-match journal links whose posting period differs from the bank movement period;
 - payroll, fixed assets, inventory, tax declarations, accruals, provisions, or FX revaluation;
 - independent review approval or a durable close-run snapshot.
@@ -83,4 +88,4 @@ Automated fixtures can prove query scoping and status mechanics only. They do no
 
 ## Snapshot consistency
 
-The checklist query deliberately keeps the period row, journal/ledger reconciliation, trial-balance totals, AR source/receipt-allocation checks, supplier-invoice exceptions and both Treasury event streams in one `SELECT`. The PostgreSQL integration contract asserts that one call emits exactly one `SELECT`. This gives the response one statement snapshot without changing the existing close-period transaction or claiming a durable close-run snapshot.
+The checklist query deliberately keeps the period row, journal/ledger reconciliation, trial-balance totals, AR invoice-to-journal provenance and receipt-allocation checks, supplier-invoice exceptions and both Treasury event streams in one `SELECT`. The PostgreSQL integration contract asserts that one call emits exactly one `SELECT`. This gives the response one statement snapshot without changing the existing close-period transaction or claiming a durable close-run snapshot.
