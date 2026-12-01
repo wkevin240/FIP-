@@ -261,9 +261,11 @@ def upgrade() -> None:
     """)
     op.execute("""
         GRANT SELECT, INSERT ON fiscal_period_close_runs,
-            fiscal_period_close_run_events TO fip_user;
+            fiscal_period_close_run_events TO fip_user
+    """)
+    op.execute("""
         REVOKE UPDATE, DELETE, TRUNCATE ON fiscal_period_close_runs,
-            fiscal_period_close_run_events FROM fip_user;
+            fiscal_period_close_run_events FROM fip_user
     """)
 
 
