@@ -170,7 +170,6 @@ async def test_close_readiness_reports_orphan_ledger_postings_before_signoff(db_
 async def test_close_readiness_reports_unbalanced_ledger_before_signoff(db_session):
     year = FiscalYear(id="fy-2", organization_id="org-2", name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
     period = FiscalPeriod(id="p-2", organization_id="org-2", fiscal_year_id="fy-2", name="January", start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
-    posting = LedgerPosting(id="lp-1", organization_id="org-2", fiscal_period_id="p-2", journal_entry_id="e-2", journal_entry_line_id="l-1", account_id="a-1", posting_date=date(2026, 1, 10), line_number=1, debit=Decimal("100.00"), credit=Decimal("0.00"))
     account = Account(
         id="a-1",
         organization_id="org-2",
@@ -178,7 +177,39 @@ async def test_close_readiness_reports_unbalanced_ledger_before_signoff(db_sessi
         name="Unbalanced test account",
         account_type="TEST",
     )
-    db_session.add_all([year, period, account, posting])
+    entry = JournalEntry(
+        id="e-2",
+        organization_id="org-2",
+        fiscal_period_id="p-2",
+        entry_date=date(2026, 1, 10),
+        description="Unbalanced posted journal",
+        idempotency_key="unbalanced-entry-key",
+        idempotency_hash="unbalanced-entry-hash",
+        status=JournalEntryStatus.POSTED,
+        posted_at=datetime(2026, 1, 10, 12, 0, 0),
+        posted_by="unbalanced-test-poster",
+    )
+    line = JournalEntryLine(
+        id="l-1",
+        journal_entry_id=entry.id,
+        line_number=1,
+        account_id=account.id,
+        debit=Decimal("100.00"),
+        credit=Decimal("0.00"),
+    )
+    posting = LedgerPosting(
+        id="lp-1",
+        organization_id="org-2",
+        fiscal_period_id="p-2",
+        journal_entry_id=entry.id,
+        journal_entry_line_id=line.id,
+        account_id=account.id,
+        posting_date=date(2026, 1, 10),
+        line_number=1,
+        debit=Decimal("100.00"),
+        credit=Decimal("0.00"),
+    )
+    db_session.add_all([year, period, account, entry, line, posting])
     await db_session.commit()
 
     service = FiscalPeriodService(db_session)
