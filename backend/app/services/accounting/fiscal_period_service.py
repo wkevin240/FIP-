@@ -1178,8 +1178,8 @@ class FiscalPeriodService:
         if period.status != FiscalPeriodStatus.CLOSED:
             raise HTTPException(status_code=409, detail="Only a closed fiscal period can be reopened")
 
-        period.status = FiscalPeriodStatus.OPEN
-        await self.session.flush()
+        # Append the evidence before changing status: PostgreSQL requires a
+        # fresh reopen audit event from the current CLOSED cycle.
         await self.audit_repository.append(
             AuditContext(
                 organization_id=organization_id,
@@ -1194,10 +1194,12 @@ class FiscalPeriodService:
                 "start_date": period.start_date.isoformat(),
                 "end_date": period.end_date.isoformat(),
                 "previous_status": FiscalPeriodStatus.CLOSED.value,
-                "resulting_status": period.status.value,
+                "resulting_status": FiscalPeriodStatus.OPEN.value,
                 "reason": reason,
             },
         )
+        period.status = FiscalPeriodStatus.OPEN
+        await self.session.flush()
         await self.session.commit()
         await self.session.refresh(period)
         return period

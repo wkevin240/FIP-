@@ -151,6 +151,26 @@ provision is inferred. Synthetic fixtures prove persistence, authorization,
 idempotency, freshness and database mechanics only; they do not prove
 real-company accounting correctness or regulatory compliance.
 
+## Controlled reopening
+
+The CLOSED-to-OPEN transition is also guarded at PostgreSQL level. The
+reopen service appends a `FISCAL_PERIOD_REOPENED` AuditLog record before
+updating the period, in the same transaction. The period trigger requires a
+fresh reopen record for that period whose audit sequence is later than the
+latest `FISCAL_PERIOD_CLOSED` record and is the latest organization audit
+record at the time of transition. It validates the recorded previous and
+resulting statuses, a non-blank reason, and an active OWNER/ADMIN actor (or
+the existing explicit superuser override). A reopen record from an earlier
+close cycle cannot authorize a later reopening after the period has been
+closed again.
+
+A direct SQL CLOSED-to-OPEN update without this current-cycle evidence is
+rejected with SQLSTATE 23514. The service and audit insertion remain atomic:
+if the status transition fails, the audit record is rolled back with it.
+Reopening remains an OWNER/ADMIN operation under `fiscal_period:reopen`;
+this increment does not add a separate maker-checker reopen request/approval
+workflow or encode a statutory reopening rule.
+
 ## Treasury bank-statement import locking
 
 The Treasury import path now participates in the persisted period-close lock
