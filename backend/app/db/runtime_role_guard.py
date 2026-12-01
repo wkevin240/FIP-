@@ -68,7 +68,7 @@ async def assert_runtime_database_role(
                 """
                 SELECT role.rolname
                   FROM pg_roles AS role
-                 WHERE role.rolname <> :current_role
+                 WHERE role.rolname <> current_user
                    AND (
                        role.rolsuper
                        OR role.rolbypassrls
@@ -76,13 +76,11 @@ async def assert_runtime_database_role(
                        OR role.rolcreatedb
                        OR role.rolreplication
                    )
-                   AND pg_has_role(:current_role, role.oid, 'MEMBER')
+                   AND pg_has_role(current_user, role.oid, 'MEMBER')
                  ORDER BY role.rolname
                 """
-            ),
-            {"current_role": current_role},
-        )
-    ).mappings().all()
+            )
+        ).mappings().all()
     if dangerous_memberships:
         violations.append(
             "runtime role is a member of privileged roles: "
@@ -287,7 +285,7 @@ async def assert_runtime_database_role(
             or row["can_create_trigger"]
         ):
             violations.append(
-                f"runtime role has UPDATE, DELETE, TRUNCATE or TRIGGER privileges on {table_name}"
+                f"runtime role has UPDATE, column-level UPDATE, DELETE, TRUNCATE or TRIGGER privileges on {table_name}"
             )
 
     if violations:

@@ -187,7 +187,7 @@ async def test_runtime_role_rejects_column_level_update_on_close_run_register():
     tables[0]["can_update_any_column"] = True
     session = _session(protected_tables=tables)
 
-    with pytest.raises(RuntimeDatabaseRoleError, match="TRIGGER privileges"):
+    with pytest.raises(RuntimeDatabaseRoleError, match="column-level UPDATE"):
         await assert_runtime_database_role(session, expected_role="fip_user")
 
 
@@ -224,4 +224,51 @@ async def test_runtime_role_rejects_replication_identity():
     )
 
     with pytest.raises(RuntimeDatabaseRoleError, match="replication privileges"):
+        await assert_runtime_database_role(session, expected_role="fip_user")
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_rejects_public_routine_owner_membership():
+    session = _session(
+        routines=[
+            {
+                "object_name": "fip_sensitive_function",
+                "owner_role": "fip_migrator",
+                "member_of_owner": True,
+            }
+        ]
+    )
+
+    with pytest.raises(RuntimeDatabaseRoleError, match="public routine fip_sensitive_function"):
+        await assert_runtime_database_role(session, expected_role="fip_user")
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_rejects_public_type_owner_membership():
+    session = _session(
+        types=[
+            {
+                "object_name": "journal_status",
+                "owner_role": "fip_migrator",
+                "member_of_owner": True,
+            }
+        ]
+    )
+
+    with pytest.raises(RuntimeDatabaseRoleError, match="public type journal_status"):
+        await assert_runtime_database_role(session, expected_role="fip_user")
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_rejects_public_schema_owner_membership():
+    session = _session(
+        schema={
+            "owner_role": "fip_migrator",
+            "member_of_owner": True,
+            "can_use": True,
+            "can_create": False,
+        }
+    )
+
+    with pytest.raises(RuntimeDatabaseRoleError, match="owner of schema public"):
         await assert_runtime_database_role(session, expected_role="fip_user")

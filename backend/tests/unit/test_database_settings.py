@@ -7,8 +7,9 @@ from app.core.config import Settings
 def settings(**overrides) -> Settings:
     values = {
         "POSTGRES_PASSWORD": "runtime-password",
-        "POSTGRES_MIGRATION_USER": None,
-        "POSTGRES_MIGRATION_PASSWORD": None,
+        "ACCESS_TOKEN_EXPIRE_MINUTES": 60 * 24,
+        "POSTGRES_MIGRATION_USER": "",
+        "POSTGRES_MIGRATION_PASSWORD": "",
         "SECRET_KEY": "unit-test-signing-key-with-at-least-32-characters",
     }
     values.update(overrides)
