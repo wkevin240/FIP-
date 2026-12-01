@@ -72,7 +72,7 @@ Returns the ordered event history, current lifecycle status and reversal journal
 - Decision makers must be active organization MANAGER, OWNER or ADMIN members.
 - The original journal creator cannot request or approve its reversal.
 - The requester cannot approve their own request.
-- Event rows are append-only and sequence numbers are contiguous under the original journal row lock.
+- Event rows are append-only: PostgreSQL rejects INSERTs that violate the state machine, all UPDATE/DELETE operations, and TRUNCATE. Sequence numbers are contiguous under the original journal row lock.
 - PostgreSQL guards reject direct event updates/deletes, reversal journal insertion without a matching approval, reversal posting by a different actor, and marking the original REVERSED without the approved posted reversal.
 - All operations lock the fiscal period before the original journal. Requests and decisions require the original period to remain OPEN.
 - A pending request blocks period close and is surfaced as a GENERAL_LEDGER blocker in the close checklist.
