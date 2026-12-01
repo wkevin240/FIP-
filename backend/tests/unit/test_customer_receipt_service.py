@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import HTTPException
 
+from app.core.enums.accounting import FiscalPeriodStatus
 from app.models.customer_invoice import CustomerInvoiceStatus
 from app.schemas.invoicing.customer_receipt import (
     CustomerReceiptAllocationCreate,
@@ -105,6 +106,7 @@ def valid_allocation(**overrides):
 @pytest.mark.asyncio
 async def test_create_records_tenant_scoped_receipt_and_audit():
     service = make_service(customer=SimpleNamespace(is_active=False))
+    service.session.scalar.side_effect = [FiscalPeriodStatus.OPEN, SimpleNamespace(is_active=False)]
     result = await service.create("org-1", "cashier-1", valid_receipt())
 
     assert result["organization_id"] == "org-1"
