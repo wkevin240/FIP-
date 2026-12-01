@@ -366,7 +366,7 @@ async def test_approved_reversal_requires_exact_posted_inverse_lines_postgres() 
                      WHERE id = $1
                     """,
                     original_id,
-                    creator_id,
+                    requester_id,
                 )
 
                 # Case 1: a balanced reversal with the wrong amount must not
