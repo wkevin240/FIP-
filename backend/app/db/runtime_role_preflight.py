@@ -1,0 +1,674 @@
+"""Read-only pre-deployment audit for the PostgreSQL runtime identity.
+
+Run with: python -m app.db.runtime_role_preflight --format json
+
+The audit deliberately performs no provisioning, GRANT, REVOKE, DDL or DML.
+It opens a read-only transaction and reports privilege/ownership risks that
+must be reviewed before an existing database is connected to the API.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, create_async_engine
+
+from app.core.config import settings
+
+
+SYSTEM_SCHEMA_PATTERN = "^pg_"
+PROTECTED_TABLES = (
+    "fiscal_period_close_runs",
+    "fiscal_period_close_run_events",
+)
+
+
+async def _fetch_rows(
+    connection: AsyncConnection | AsyncSession,
+    statement: str,
+    parameters: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    result = await connection.execute(text(statement), parameters or {})
+    return [dict(row) for row in result.mappings().all()]
+
+
+async def collect_runtime_database_inventory(
+    connection: AsyncConnection | AsyncSession,
+    *,
+    expected_role: str,
+) -> dict[str, Any]:
+    """Collect catalog evidence in a transaction that is forced read-only.
+
+    SET TRANSACTION READ ONLY is intentionally the first database statement.
+    Callers must provide a fresh transaction with no prior query or write.
+    """
+    await connection.execute(text("SET TRANSACTION READ ONLY"))
+    await connection.execute(
+        text("SET LOCAL statement_timeout = '15s'")
+    )
+
+    role_rows = await _fetch_rows(
+        connection,
+        """
+        SELECT current_database() AS database_name,
+               current_user AS current_role,
+               session_user AS session_role,
+               current_schema() AS current_schema,
+               current_setting('server_version') AS server_version,
+               role.rolcanlogin,
+               role.rolsuper,
+               role.rolbypassrls,
+               role.rolcreaterole,
+               role.rolcreatedb,
+               role.rolreplication,
+               has_database_privilege(
+                   current_user, current_database(), 'CONNECT'
+               ) AS can_connect
+          FROM pg_roles AS role
+         WHERE role.rolname = current_user
+        """,
+    )
+    if not role_rows:
+        raise RuntimeError("PostgreSQL did not expose the current runtime role")
+
+    memberships = await _fetch_rows(
+        connection,
+        """
+        SELECT role.rolname AS role_name,
+               role.rolsuper,
+               role.rolbypassrls,
+               role.rolcreaterole,
+               role.rolcreatedb,
+               role.rolreplication
+          FROM pg_roles AS role
+         WHERE role.rolname <> current_user
+           AND pg_has_role(current_user, role.oid, 'MEMBER')
+         ORDER BY role.rolname
+        """,
+    )
+
+    database_rows = await _fetch_rows(
+        connection,
+        """
+        SELECT database.datname AS database_name,
+               pg_get_userbyid(database.datdba) AS owner_role,
+               pg_has_role(current_user, database.datdba, 'MEMBER') AS member_of_owner,
+               has_database_privilege(
+                   current_user, database.oid, 'CREATE'
+               ) AS can_create,
+               has_database_privilege(
+                   current_user, database.oid, 'CONNECT'
+               ) AS can_connect,
+               has_database_privilege(
+                   current_user, database.oid, 'TEMPORARY'
+               ) AS can_create_temp
+          FROM pg_database AS database
+         WHERE database.datname = current_database()
+        """,
+    )
+
+    schemas = await _fetch_rows(
+        connection,
+        """
+        SELECT namespace.nspname AS schema_name,
+               pg_get_userbyid(namespace.nspowner) AS owner_role,
+               pg_has_role(current_user, namespace.nspowner, 'MEMBER') AS member_of_owner,
+               has_schema_privilege(current_user, namespace.oid, 'USAGE') AS can_use,
+               has_schema_privilege(current_user, namespace.oid, 'CREATE') AS can_create
+          FROM pg_namespace AS namespace
+         WHERE namespace.nspname !~ :system_schema_pattern
+           AND namespace.nspname <> 'information_schema'
+         ORDER BY namespace.nspname
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    relations = await _fetch_rows(
+        connection,
+        """
+        SELECT namespace.nspname AS schema_name,
+               relation.relname AS object_name,
+               relation.relkind::text AS object_kind,
+               pg_get_userbyid(relation.relowner) AS owner_role,
+               pg_has_role(current_user, relation.relowner, 'MEMBER') AS member_of_owner,
+               CASE
+                   WHEN relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   THEN has_table_privilege(current_user, relation.oid, 'TRUNCATE')
+                   ELSE FALSE
+               END AS can_truncate,
+               CASE
+                   WHEN relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   THEN has_table_privilege(current_user, relation.oid, 'TRIGGER')
+                   ELSE FALSE
+               END AS can_create_trigger
+          FROM pg_class AS relation
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname !~ :system_schema_pattern
+           AND namespace.nspname <> 'information_schema'
+           AND relation.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', 'i', 'I')
+         ORDER BY namespace.nspname, relation.relname
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    sequences = await _fetch_rows(
+        connection,
+        """
+        SELECT namespace.nspname AS schema_name,
+               relation.relname AS sequence_name,
+               pg_get_userbyid(relation.relowner) AS owner_role,
+               has_sequence_privilege(current_user, relation.oid, 'USAGE') AS can_use,
+               has_sequence_privilege(current_user, relation.oid, 'SELECT') AS can_select,
+               has_sequence_privilege(current_user, relation.oid, 'UPDATE') AS can_update
+          FROM pg_class AS relation
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname !~ :system_schema_pattern
+           AND namespace.nspname <> 'information_schema'
+           AND relation.relkind = 'S'
+         ORDER BY namespace.nspname, relation.relname
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    routines = await _fetch_rows(
+        connection,
+        """
+        SELECT namespace.nspname AS schema_name,
+               procedure.proname AS routine_name,
+               pg_get_userbyid(procedure.proowner) AS owner_role,
+               pg_has_role(current_user, procedure.proowner, 'MEMBER') AS member_of_owner,
+               procedure.prosecdef AS security_definer,
+               CASE
+                   WHEN procedure.prosecdef
+                   THEN has_function_privilege(current_user, procedure.oid, 'EXECUTE')
+                   ELSE FALSE
+               END AS executable_by_runtime,
+               procedure.proconfig,
+               procedure.prorettype::regtype::text AS return_type
+          FROM pg_proc AS procedure
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = procedure.pronamespace
+         WHERE namespace.nspname !~ :system_schema_pattern
+           AND namespace.nspname <> 'information_schema'
+         ORDER BY namespace.nspname, procedure.proname
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    types = await _fetch_rows(
+        connection,
+        """
+        SELECT namespace.nspname AS schema_name,
+               type.typname AS type_name,
+               pg_get_userbyid(type.typowner) AS owner_role,
+               pg_has_role(current_user, type.typowner, 'MEMBER') AS member_of_owner
+          FROM pg_type AS type
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = type.typnamespace
+         WHERE namespace.nspname !~ :system_schema_pattern
+           AND namespace.nspname <> 'information_schema'
+         ORDER BY namespace.nspname, type.typname
+        """,
+        {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
+    )
+
+    extensions = await _fetch_rows(
+        connection,
+        """
+        SELECT extension.extname AS extension_name,
+               namespace.nspname AS schema_name,
+               pg_get_userbyid(extension.extowner) AS owner_role,
+               pg_has_role(current_user, extension.extowner, 'MEMBER') AS member_of_owner
+          FROM pg_extension AS extension
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = extension.extnamespace
+         ORDER BY extension.extname
+        """,
+    )
+
+    default_privileges = await _fetch_rows(
+        connection,
+        """
+        SELECT coalesce(namespace.nspname, '<global>') AS schema_name,
+               default_acl.defaclobjtype::text AS object_type,
+               owner.rolname AS owner_role,
+               CASE
+                   WHEN expanded_acl.grantee = 0 THEN 'PUBLIC'
+                   ELSE grantee.rolname
+               END AS grantee,
+               expanded_acl.privilege_type,
+               expanded_acl.is_grantable,
+               pg_has_role(current_user, default_acl.defaclrole, 'MEMBER') AS member_of_owner
+          FROM pg_default_acl AS default_acl
+          JOIN pg_roles AS owner
+            ON owner.oid = default_acl.defaclrole
+          LEFT JOIN pg_namespace AS namespace
+            ON namespace.oid = default_acl.defaclnamespace
+          CROSS JOIN LATERAL aclexplode(default_acl.defaclacl) AS expanded_acl
+          LEFT JOIN pg_roles AS grantee
+            ON grantee.oid = expanded_acl.grantee
+         WHERE CASE
+                   WHEN expanded_acl.grantee = 0 THEN TRUE
+                   ELSE pg_has_role(current_user, expanded_acl.grantee, 'MEMBER')
+               END
+           AND (
+                   (
+                       default_acl.defaclobjtype = 'r'
+                       AND expanded_acl.privilege_type IN ('TRUNCATE', 'TRIGGER')
+                   )
+                   OR (
+                       default_acl.defaclobjtype = 'S'
+                       AND expanded_acl.privilege_type = 'UPDATE'
+                   )
+               )
+         ORDER BY schema_name, object_type, owner_role, grantee, privilege_type
+        """,
+    )
+
+    protected_tables = await _fetch_rows(
+        connection,
+        """
+        SELECT relation.relname AS table_name,
+               has_table_privilege(current_user, relation.oid, 'SELECT') AS can_select,
+               has_table_privilege(current_user, relation.oid, 'INSERT') AS can_insert,
+               has_table_privilege(current_user, relation.oid, 'UPDATE') AS can_update,
+               has_any_column_privilege(current_user, relation.oid, 'UPDATE')
+                   AS can_update_any_column,
+               has_table_privilege(current_user, relation.oid, 'DELETE') AS can_delete,
+               has_table_privilege(current_user, relation.oid, 'TRUNCATE') AS can_truncate,
+               has_table_privilege(current_user, relation.oid, 'TRIGGER') AS can_create_trigger
+          FROM pg_class AS relation
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname = 'public'
+           AND relation.relname IN (:runs_table, :events_table)
+           AND relation.relkind IN ('r', 'p')
+         ORDER BY relation.relname
+        """,
+        {
+            "runs_table": PROTECTED_TABLES[0],
+            "events_table": PROTECTED_TABLES[1],
+        },
+    )
+
+    return {
+        "expected_role": expected_role,
+        "role": role_rows[0],
+        "memberships": memberships,
+        "database": database_rows[0] if database_rows else None,
+        "schemas": schemas,
+        "relations": relations,
+        "sequences": sequences,
+        "routines": routines,
+        "types": types,
+        "extensions": extensions,
+        "default_privileges": default_privileges,
+        "protected_tables": protected_tables,
+    }
+
+
+def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate collected catalog evidence without changing the database."""
+    findings: list[dict[str, str]] = []
+
+    def add(
+        code: str,
+        detail: str,
+        *,
+        severity: str = "critical",
+        object_name: str = "",
+    ) -> None:
+        finding = {"severity": severity, "code": code, "detail": detail}
+        if object_name:
+            finding["object"] = object_name
+        findings.append(finding)
+
+    role = inventory.get("role") or {}
+    expected_role = inventory.get("expected_role", "")
+    current_role = role.get("current_role")
+    if current_role != expected_role:
+        add(
+            "RUNTIME_ROLE_MISMATCH",
+            "current_user does not match the configured POSTGRES_USER",
+            object_name=str(current_role or "<unresolved>"),
+        )
+    if role.get("session_role") != current_role:
+        add(
+            "ROLE_SWITCHING",
+            "session_user differs from current_user; runtime role switching is not allowed",
+        )
+    if role.get("rolcanlogin") is not True:
+        add("RUNTIME_ROLE_NOT_LOGIN", "The runtime identity is not a LOGIN role")
+    for attribute, code, detail in (
+        ("rolsuper", "RUNTIME_SUPERUSER", "The runtime role is a superuser"),
+        ("rolbypassrls", "RUNTIME_BYPASS_RLS", "The runtime role has BYPASSRLS"),
+        ("rolcreaterole", "RUNTIME_CREATE_ROLE", "The runtime role can create or alter roles"),
+        ("rolcreatedb", "RUNTIME_CREATE_DATABASE", "The runtime role can create databases"),
+        ("rolreplication", "RUNTIME_REPLICATION", "The runtime role has replication privileges"),
+    ):
+        if role.get(attribute) is True:
+            add(code, detail)
+    if role.get("can_connect") is not True:
+        add("DATABASE_CONNECT_MISSING", "The runtime role lacks CONNECT on the current database")
+
+    for membership in inventory.get("memberships", []):
+        if any(
+            membership.get(attribute) is True
+            for attribute in (
+                "rolsuper",
+                "rolbypassrls",
+                "rolcreaterole",
+                "rolcreatedb",
+                "rolreplication",
+            )
+        ):
+            add(
+                "PRIVILEGED_ROLE_MEMBERSHIP",
+                "The runtime role is a member of a role with elevated database attributes",
+                object_name=membership["role_name"],
+            )
+
+    database = inventory.get("database") or {}
+    if not database:
+        add("DATABASE_INVENTORY_MISSING", "The current database owner and ACLs could not be inventoried")
+    if (
+        database.get("owner_role") == current_role
+        or database.get("member_of_owner") is True
+    ):
+        add(
+            "DATABASE_OWNER_ACCESS",
+            "The runtime role owns or can assume the current database owner role",
+            object_name=str(database.get("database_name", "")),
+        )
+    if database.get("can_create") is True:
+        add(
+            "DATABASE_CREATE_PRIVILEGE",
+            "The runtime role can create schemas in the current database",
+            object_name=str(database.get("database_name", "")),
+        )
+
+    schemas = inventory.get("schemas", [])
+    public_schema = next(
+        (schema for schema in schemas if schema.get("schema_name") == "public"),
+        None,
+    )
+    if public_schema is None:
+        add("PUBLIC_SCHEMA_MISSING", "The required public schema is missing")
+    elif public_schema.get("can_use") is not True:
+        add("PUBLIC_SCHEMA_USAGE_MISSING", "The runtime role lacks USAGE on public")
+
+    for schema in schemas:
+        name = schema["schema_name"]
+        if schema.get("owner_role") == current_role or schema.get("member_of_owner") is True:
+            add(
+                "SCHEMA_OWNER_ACCESS",
+                "The runtime role owns or can assume the schema owner role",
+                object_name=name,
+            )
+        if schema.get("can_create") is True:
+            add(
+                "SCHEMA_CREATE_PRIVILEGE",
+                "The runtime role can create persistent objects in this schema",
+                object_name=name,
+            )
+
+    for relation in inventory.get("relations", []):
+        name = f'{relation["schema_name"]}.{relation["object_name"]}'
+        if relation.get("owner_role") == current_role or relation.get("member_of_owner") is True:
+            add(
+                "RELATION_OWNER_ACCESS",
+                "The runtime role owns or can assume the relation owner role",
+                object_name=name,
+            )
+        if relation.get("can_truncate") is True:
+            add(
+                "RELATION_TRUNCATE_PRIVILEGE",
+                "The runtime role can TRUNCATE this application relation",
+                object_name=name,
+            )
+        if relation.get("can_create_trigger") is True:
+            add(
+                "RELATION_TRIGGER_PRIVILEGE",
+                "The runtime role can create triggers on this application relation",
+                object_name=name,
+            )
+
+    for sequence in inventory.get("sequences", []):
+        name = f'{sequence["schema_name"]}.{sequence["sequence_name"]}'
+        if sequence.get("owner_role") == current_role:
+            add(
+                "SEQUENCE_OWNER_ACCESS",
+                "The runtime role owns this sequence",
+                object_name=name,
+            )
+        if sequence.get("can_update") is True:
+            add(
+                "SEQUENCE_UPDATE_PRIVILEGE",
+                "The runtime role can change sequence values with setval",
+                object_name=name,
+            )
+        if sequence.get("can_use") is not True or sequence.get("can_select") is not True:
+            add(
+                "SEQUENCE_USAGE_MISSING",
+                "The runtime role requires USAGE and SELECT on this sequence",
+                object_name=name,
+            )
+
+    for routine in inventory.get("routines", []):
+        name = f'{routine["schema_name"]}.{routine["routine_name"]}'
+        if routine.get("owner_role") == current_role or routine.get("member_of_owner") is True:
+            add(
+                "ROUTINE_OWNER_ACCESS",
+                "The runtime role owns or can assume the routine owner role",
+                object_name=name,
+            )
+        if (
+            routine.get("security_definer") is True
+            and routine.get("executable_by_runtime") is True
+            and routine.get("return_type") not in {"trigger", "event_trigger"}
+        ):
+            config = routine.get("proconfig") or []
+            has_search_path = any(str(item).lower().startswith("search_path=") for item in config)
+            add(
+                "SECURITY_DEFINER_EXECUTABLE",
+                (
+                    "A SECURITY DEFINER routine is executable by the runtime role; review its owner, "
+                    "body and fixed search_path"
+                ),
+                severity="warning" if has_search_path else "critical",
+                object_name=name,
+            )
+
+    for item in inventory.get("types", []):
+        if item.get("owner_role") == current_role or item.get("member_of_owner") is True:
+            add(
+                "TYPE_OWNER_ACCESS",
+                "The runtime role owns or can assume the type owner role",
+                object_name=f'{item["schema_name"]}.{item["type_name"]}',
+            )
+
+    for extension in inventory.get("extensions", []):
+        if extension.get("owner_role") == current_role or extension.get("member_of_owner") is True:
+            add(
+                "EXTENSION_OWNER_ACCESS",
+                "The runtime role owns or can assume the extension owner role",
+                object_name=extension["extension_name"],
+            )
+
+    for grant in inventory.get("default_privileges", []):
+        if grant.get("member_of_owner") is True:
+            add(
+                "DEFAULT_ACL_OWNER_MEMBERSHIP",
+                "The runtime role can assume the owner role that defines future object privileges",
+                object_name=f'{grant["schema_name"]} (owner: {grant["owner_role"]})',
+            )
+        add(
+            "DANGEROUS_DEFAULT_PRIVILEGE",
+            (
+                f'{grant["grantee"]} receives {grant["privilege_type"]} on future '
+                f'{"tables" if grant["object_type"] == "r" else "sequences"}'
+            ),
+            object_name=f'{grant["schema_name"]} (owner: {grant["owner_role"]})',
+        )
+
+    protected = {row["table_name"]: row for row in inventory.get("protected_tables", [])}
+    missing = set(PROTECTED_TABLES) - set(protected)
+    for table_name in sorted(missing):
+        add(
+            "CLOSE_RUN_TABLE_MISSING",
+            "A required immutable close-run evidence table is missing",
+            object_name=table_name,
+        )
+    for table_name, row in protected.items():
+        if row.get("can_select") is not True or row.get("can_insert") is not True:
+            add(
+                "CLOSE_RUN_REQUIRED_PRIVILEGE_MISSING",
+                "The runtime role requires SELECT and INSERT on the close-run evidence table",
+                object_name=table_name,
+            )
+        if any(
+            row.get(attribute) is True
+            for attribute in (
+                "can_update",
+                "can_update_any_column",
+                "can_delete",
+                "can_truncate",
+                "can_create_trigger",
+            )
+        ):
+            add(
+                "CLOSE_RUN_MUTATION_PRIVILEGE",
+                "The runtime role has a forbidden mutation or trigger privilege on close-run evidence",
+                object_name=table_name,
+            )
+
+    critical_count = sum(item["severity"] == "critical" for item in findings)
+    warning_count = sum(item["severity"] == "warning" for item in findings)
+    status = "FAIL" if critical_count else "PASS_WITH_WARNINGS" if warning_count else "PASS"
+
+    return {
+        "status": status,
+        "expected_role": expected_role,
+        "database": {
+            "name": role.get("database_name"),
+            "server_version": role.get("server_version"),
+            "current_schema": role.get("current_schema"),
+            "current_role": current_role,
+            "session_role": role.get("session_role"),
+        },
+        "summary": {
+            "critical": critical_count,
+            "warnings": warning_count,
+            "schemas": len(schemas),
+            "relations": len(inventory.get("relations", [])),
+            "sequences": len(inventory.get("sequences", [])),
+            "routines": len(inventory.get("routines", [])),
+            "types": len(inventory.get("types", [])),
+            "extensions": len(inventory.get("extensions", [])),
+            "role_memberships": len(inventory.get("memberships", [])),
+            "dangerous_default_privileges": len(inventory.get("default_privileges", [])),
+        },
+        "findings": findings,
+    }
+
+
+async def run_preflight() -> dict[str, Any]:
+    engine = create_async_engine(
+        settings.async_database_uri,
+        pool_pre_ping=True,
+        connect_args={
+            "server_settings": {
+                "application_name": "fip-postgres-runtime-preflight",
+            }
+        },
+    )
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=settings.POSTGRES_USER,
+                )
+                report = build_runtime_preflight_report(inventory)
+                report["generated_at"] = datetime.now(timezone.utc).isoformat()
+                return report
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        await engine.dispose()
+
+
+def _render_text(report: dict[str, Any]) -> str:
+    summary = report["summary"]
+    lines = [
+        f'FIP PostgreSQL runtime preflight: {report["status"]}',
+        f'Database: {report["database"]["name"]}',
+        f'Runtime role: {report["database"]["current_role"]}',
+        (
+            "Inventory: "
+            f'{summary["schemas"]} schemas, {summary["relations"]} relations, '
+            f'{summary["sequences"]} sequences, {summary["routines"]} routines, '
+            f'{summary["extensions"]} extensions'
+        ),
+        f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
+    ]
+    for finding in report["findings"]:
+        target = f' [{finding["object"]}]' if finding.get("object") else ""
+        lines.append(
+            f'{finding["severity"].upper()} {finding["code"]}{target}: {finding["detail"]}'
+        )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run a read-only PostgreSQL runtime-role pre-deployment audit."
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        report = asyncio.run(run_preflight())
+    except (SQLAlchemyError, RuntimeError, OSError) as exc:
+        detail = str(exc)
+        for secret in (settings.POSTGRES_PASSWORD, settings.POSTGRES_MIGRATION_PASSWORD or ""):
+            if secret:
+                detail = detail.replace(secret, "[REDACTED]")
+        error_report = {
+            "status": "ERROR",
+            "error_type": type(exc).__name__,
+            "detail": detail,
+        }
+        print(
+            json.dumps(error_report, indent=2, sort_keys=True)
+            if args.format == "json"
+            else f'FIP PostgreSQL runtime preflight: ERROR ({type(exc).__name__}): {detail}',
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.format == "json":
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(_render_text(report))
+    return 1 if report["status"] == "FAIL" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

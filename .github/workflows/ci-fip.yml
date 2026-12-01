@@ -285,6 +285,22 @@ jobs:
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
+      - name: Verify read-only PostgreSQL runtime preflight integration
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
+      - name: Run PostgreSQL runtime preflight CLI
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: python -m app.db.runtime_role_preflight --format json
       - name: Verify customer receipt bank matching PostgreSQL contract
         env:
           POSTGRES_SERVER: localhost
