@@ -332,6 +332,8 @@ def downgrade() -> None:
     )
     op.execute("DROP FUNCTION IF EXISTS fip_assign_fiscal_period_close_run_sequence()")
     op.execute(
+        "DROP TRIGGER IF EXISTS trg_fiscal_period_close_requires_close_event ON fiscal_periods"
+    )
     op.execute("DROP FUNCTION IF EXISTS fip_require_close_event_before_period_close()")
     op.execute(
         "DROP TRIGGER IF EXISTS trg_fiscal_period_close_run_events_guard "
