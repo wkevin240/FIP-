@@ -151,6 +151,54 @@ credential is not configured in the application process or production
 deployment. If the cleanup identity is absent, those committed-fixture tests
 are skipped rather than leaving committed test data behind.
 
+
+## Existing-database pre-deployment preflight
+
+Before pointing an API deployment at an existing PostgreSQL database, run the
+read-only inventory with the same runtime credentials that the API will use:
+
+```bash
+python -m app.db.runtime_role_preflight --format text
+python -m app.db.runtime_role_preflight --format json
+```
+
+The command starts a read-only transaction, applies a 15-second statement
+timeout, reads PostgreSQL catalogs and rolls the transaction back. It never
+creates roles, changes ownership, issues GRANT/REVOKE, runs DDL or writes
+business data. It does not accept migration credentials and never prints
+connection passwords.
+
+The inventory covers every non-system schema in the current database, not
+only `public`. It reports:
+
+- runtime/session identity and elevated role attributes or memberships;
+- database and schema ownership plus effective CREATE privileges;
+- relation, routine, type and extension ownership;
+- effective TRUNCATE/TRIGGER rights on relations and UPDATE rights on sequences;
+- dangerous default ACL grants to the runtime role or PUBLIC;
+- executable SECURITY DEFINER routines for manual review; and
+- the SELECT/INSERT-only contract for both close-run evidence tables.
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | No critical findings; warnings may still require DBA review |
+| `1` | One or more critical privilege or ownership findings |
+| `2` | The inventory could not be collected (connection/configuration/query error) |
+
+A `PASS_WITH_WARNINGS` result is not an automatic approval. In particular,
+every executable SECURITY DEFINER routine must be reviewed for its owner,
+body and fixed search path. Resolve critical findings through a DBA-reviewed
+provisioning change, then rerun the preflight. The command intentionally does
+not generate or apply corrective SQL.
+
+The preflight is a current-database inventory, not a complete infrastructure
+security assessment. It does not inspect server-level configuration, secrets,
+network policy, backups, host access, objects hidden outside the current
+database, or the trustworthiness of a superuser/migration credential. The
+production startup/readiness guard remains a separate fail-closed control.
+
 ## Threat boundary
 
 A PostgreSQL superuser, database administrator, host administrator or
