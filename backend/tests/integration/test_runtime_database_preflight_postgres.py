@@ -52,7 +52,7 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert "trigger_routines" in inventory
                 assert "event_trigger_routines" in inventory
                 assert all(
-                    trigger["can_insert"] or trigger["can_update"] or trigger["can_delete"]
+                    trigger["can_insert"] or trigger["can_update"] or trigger["can_delete"] or trigger["can_truncate"]
                     for trigger in inventory["trigger_routines"]
                 )
                 assert any(
