@@ -267,3 +267,36 @@ async def test_migration_role_does_not_grant_public_execute_to_new_functions() -
 
         assert row["has_explicit_acl"] is True
         assert row["runtime_can_execute"] is False
+
+
+
+@pytest.mark.asyncio
+async def test_runtime_role_cannot_call_migration_owned_trigger_entry_points() -> None:
+    async with database_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        migration_role = os.getenv("POSTGRES_MIGRATION_USER", "fip_migrator")
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT routine.oid::regprocedure::text AS signature
+                      FROM pg_proc AS routine
+                      JOIN pg_namespace AS namespace
+                        ON namespace.oid = routine.pronamespace
+                      JOIN pg_roles AS owner_role
+                        ON owner_role.oid = routine.proowner
+                     WHERE namespace.nspname = 'public'
+                       AND routine.prorettype = 'trigger'::regtype
+                       AND owner_role.rolname = :migration_role
+                       AND has_function_privilege(
+                           current_user, routine.oid, 'EXECUTE'
+                       )
+                    """
+                ),
+                {"migration_role": migration_role},
+            )
+        ).mappings().all()
+
+        assert rows == []
