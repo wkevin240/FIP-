@@ -666,7 +666,7 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
                 total_amount=Decimal("100.00"),
             ),
         )
-        await invoice_service.approve(organization_id, approved_invoice.id, reviewer_id)
+        await invoice_service.approve(organization_id, approved_invoice_id, reviewer_id)
 
         payment_service = SupplierPaymentService(session)
         payment_one = await payment_service.record_payment(
@@ -727,6 +727,8 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
                 total_amount=Decimal("40.00"),
             ),
         )
+        draft_invoice_id = draft_invoice.id
+        approved_invoice_id = approved_invoice.id
 
         with pytest.raises(HTTPException) as stale:
             await close_service.decide(
@@ -754,18 +756,18 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
         with pytest.raises(HTTPException) as invoice_update_block:
             await invoice_service.update(
                 organization_id,
-                draft_invoice.id,
+                draft_invoice_id,
                 creator_id,
                 SupplierInvoiceUpdate(due_date=date(2026, 12, 29)),
             )
         assert invoice_update_block.value.status_code == 409
 
         with pytest.raises(HTTPException) as invoice_approval_block:
-            await invoice_service.approve(organization_id, draft_invoice.id, reviewer_id)
+            await invoice_service.approve(organization_id, draft_invoice_id, reviewer_id)
         assert invoice_approval_block.value.status_code == 409
 
         with pytest.raises(HTTPException) as invoice_cancel_block:
-            await invoice_service.cancel(organization_id, draft_invoice.id, reviewer_id)
+            await invoice_service.cancel(organization_id, draft_invoice_id, reviewer_id)
         assert invoice_cancel_block.value.status_code == 409
 
         with pytest.raises(HTTPException) as invoice_create_block:
@@ -807,7 +809,7 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
                 creator_id,
                 payment_one["id"],
                 SupplierPaymentAllocationCreate(
-                    invoice_id=approved_invoice.id,
+                    invoice_id=approved_invoice_id,
                     amount=Decimal("10.00"),
                 ),
                 idempotency_key=f"ap-close-rejected-allocation-{uuid4().hex}",
@@ -883,11 +885,11 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
         )
         await assert_period_guard(
             "UPDATE supplier_invoices SET due_date = DATE '2026-12-29' WHERE organization_id = :org AND id = :id",
-            {"org": organization_id, "id": draft_invoice.id},
+            {"org": organization_id, "id": draft_invoice_id},
         )
         await assert_period_guard(
             "DELETE FROM supplier_invoices WHERE organization_id = :org AND id = :id",
-            {"org": organization_id, "id": draft_invoice.id},
+            {"org": organization_id, "id": draft_invoice_id},
         )
         await assert_period_guard(
             """
@@ -922,7 +924,7 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
                 "id": f"close-run-ap-closed-allocation-{uuid4().hex}",
                 "organization_id": organization_id,
                 "payment_id": payment_one["id"],
-                "invoice_id": approved_invoice.id,
+                "invoice_id": approved_invoice_id,
                 "supplier_id": supplier_id,
                 "idempotency_key": f"ap-close-direct-allocation-{uuid4().hex}",
                 "actor_id": creator_id,
