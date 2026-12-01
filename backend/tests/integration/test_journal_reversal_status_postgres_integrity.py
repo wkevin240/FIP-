@@ -87,6 +87,23 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                     WHERE id = 'reversal-status-original'
                     """
                 )
+                await connection.execute(
+                    """
+                    INSERT INTO ledger_postings
+                        (id, organization_id, fiscal_period_id, journal_entry_id,
+                         journal_entry_line_id, account_id, posting_date, line_number,
+                         description, debit, credit)
+                    VALUES
+                        ('reversal-status-source-posting-debit', 'reversal-status-org',
+                         'reversal-status-period', 'reversal-status-original',
+                         'reversal-status-original-debit', 'reversal-status-account',
+                         '2026-01-10', 1, 'integration-only', 100.00, 0.00),
+                        ('reversal-status-source-posting-credit', 'reversal-status-org',
+                         'reversal-status-period', 'reversal-status-original',
+                         'reversal-status-original-credit', 'reversal-status-account',
+                         '2026-01-10', 2, 'integration-only', 0.00, 100.00)
+                    """
+                )
 
                 with pytest.raises(asyncpg.PostgresError) as error:
                     async with connection.transaction():
@@ -205,6 +222,23 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                         posted_at = TIMESTAMPTZ '2026-01-10 12:05:00+00',
                         posted_by = 'reversal-status-manager'
                     WHERE id = 'reversal-status-reversal'
+                    """
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO ledger_postings
+                        (id, organization_id, fiscal_period_id, journal_entry_id,
+                         journal_entry_line_id, account_id, posting_date, line_number,
+                         description, debit, credit)
+                    VALUES
+                        ('reversal-status-reversal-posting-debit', 'reversal-status-org',
+                         'reversal-status-period', 'reversal-status-reversal',
+                         'reversal-status-reversal-debit', 'reversal-status-account',
+                         '2026-01-10', 1, 'integration-only', 0.00, 100.00),
+                        ('reversal-status-reversal-posting-credit', 'reversal-status-org',
+                         'reversal-status-period', 'reversal-status-reversal',
+                         'reversal-status-reversal-credit', 'reversal-status-account',
+                         '2026-01-10', 2, 'integration-only', 100.00, 0.00)
                     """
                 )
                 await connection.execute(
@@ -378,6 +412,26 @@ async def test_approved_reversal_requires_exact_posted_inverse_lines_postgres() 
                     original_id,
                     requester_id,
                 )
+                await connection.execute(
+                    """
+                    INSERT INTO ledger_postings
+                        (id, organization_id, fiscal_period_id, journal_entry_id,
+                         journal_entry_line_id, account_id, posting_date, line_number,
+                         description, debit, credit)
+                    VALUES
+                        ($1, $2, $3, $4, $5, $6, '2026-01-10', 1, 'integration-only', 100.00, 0.00),
+                        ($7, $2, $3, $4, $8, $9, '2026-01-10', 2, 'integration-only', 0.00, 100.00)
+                    """,
+                    f"reversal-pair-source-posting-debit-{suffix}",
+                    organization_id,
+                    fiscal_period_id,
+                    original_id,
+                    f"reversal-pair-source-debit-{suffix}",
+                    debit_account_id,
+                    f"reversal-pair-source-posting-credit-{suffix}",
+                    f"reversal-pair-source-credit-{suffix}",
+                    credit_account_id,
+                )
 
                 # Case 1: a balanced reversal with the wrong amount must not
                 # satisfy the approved reversal lifecycle.
@@ -443,6 +497,26 @@ async def test_approved_reversal_requires_exact_posted_inverse_lines_postgres() 
                             """,
                             reversal_id,
                             manager_id,
+                        )
+                        await connection.execute(
+                            """
+                            INSERT INTO ledger_postings
+                                (id, organization_id, fiscal_period_id, journal_entry_id,
+                                 journal_entry_line_id, account_id, posting_date, line_number,
+                                 description, debit, credit)
+                            VALUES
+                                ($1, $2, $3, $4, $5, $6, '2026-01-10', 1, 'integration-only', 0.00, 99.99),
+                                ($7, $2, $3, $4, $8, $9, '2026-01-10', 2, 'integration-only', 99.99, 0.00)
+                            """,
+                            f"reversal-pair-wrong-posting-debit-{suffix}",
+                            organization_id,
+                            fiscal_period_id,
+                            reversal_id,
+                            f"reversal-pair-wrong-debit-{suffix}",
+                            debit_account_id,
+                            f"reversal-pair-wrong-posting-credit-{suffix}",
+                            f"reversal-pair-wrong-credit-{suffix}",
+                            credit_account_id,
                         )
                         await connection.execute(
                             "UPDATE journal_entries SET status = 'REVERSED' WHERE id = $1",
