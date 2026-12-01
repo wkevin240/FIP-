@@ -247,6 +247,7 @@ async def test_accounting_entry_uses_explicit_accounts_and_persists_source_link(
     assert captured["source_link"].revenue_account_id == "account-revenue"
     assert captured["source_link"].tax_account_id == "account-tax"
     assert captured["source_link"].request_hash == "b" * 64
+    assert captured["source_link"].version_number == 1
     service.session.commit.assert_awaited_once()
     service.audit_repository.append.assert_awaited_once()
 
