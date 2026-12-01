@@ -76,7 +76,6 @@ def _inventory() -> dict:
                 "can_update": False,
                 "can_update_any_column": False,
                 "can_delete": False,
-            "can_truncate": False,
                 "can_truncate": False,
                 "can_create_trigger": False,
             },
@@ -415,6 +414,7 @@ def test_preflight_checks_security_definer_trigger_functions_without_direct_exec
             "can_insert": True,
             "can_update": True,
             "can_delete": False,
+            "can_truncate": False,
         }
     ]
 
