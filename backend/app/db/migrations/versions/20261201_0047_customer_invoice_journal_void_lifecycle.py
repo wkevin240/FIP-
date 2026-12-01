@@ -21,6 +21,7 @@ def upgrade() -> None:
         "customer_invoice_journal_entries",
         sa.Column("version_number", sa.Integer(), nullable=False, server_default="1"),
     )
+    op.alter_column("customer_invoice_journal_entries", "version_number", server_default=None)
     op.drop_constraint(
         "uq_customer_invoice_journal_entries_org_invoice",
         "customer_invoice_journal_entries",
@@ -395,6 +396,7 @@ CREATE OR REPLACE FUNCTION fip_guard_customer_invoice_journal_entry()
             v_journal_entry_id text;
             v_invoice_id text;
             v_journal_creator text;
+            v_period_id text;
             v_journal_status text;
             v_last_sequence integer;
             v_last_event_type text;
@@ -420,7 +422,27 @@ CREATE OR REPLACE FUNCTION fip_guard_customer_invoice_journal_entry()
                     USING ERRCODE = '23503';
             END IF;
 
-            -- Lock order: journal -> invoice -> source link.
+            -- Lock order matches posting: period -> journal -> invoice -> source link.
+            SELECT fiscal_period_id
+              INTO v_period_id
+              FROM journal_entries
+             WHERE organization_id = NEW.organization_id
+               AND id = v_journal_entry_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Customer-invoice journal entry not found'
+                    USING ERRCODE = '23503';
+            END IF;
+
+            PERFORM 1
+              FROM fiscal_periods
+             WHERE organization_id = NEW.organization_id
+               AND id = v_period_id
+             FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Customer-invoice journal fiscal period not found'
+                    USING ERRCODE = '23503';
+            END IF;
+
             SELECT status::text
               INTO v_journal_status
               FROM journal_entries
