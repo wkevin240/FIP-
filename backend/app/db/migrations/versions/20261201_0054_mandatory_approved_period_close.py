@@ -229,6 +229,23 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute(
+        """
+        DO $
+        BEGIN
+            IF EXISTS (
+                SELECT 1
+                  FROM fiscal_period_close_run_events
+                 WHERE event_type = 'CLOSED'
+            ) THEN
+                RAISE EXCEPTION
+                    'Cannot downgrade mandatory period-close gate while CLOSED close-run events exist'
+                    USING ERRCODE = '55000';
+            END IF;
+        END;
+        $;
+        """
+    )
+    op.execute(
         "DROP TRIGGER IF EXISTS trg_fiscal_period_close_requires_close_event ON fiscal_periods"
     )
     op.execute("DROP FUNCTION IF EXISTS fip_require_close_event_before_period_close()")
