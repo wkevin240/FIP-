@@ -115,7 +115,8 @@ remaining serialization work.
 
 ## AR source-mutation serialization
 
-Customer-invoice create, update and issue; customer-receipt creation; receipt
+Customer-invoice insert, update and delete at the database boundary, plus
+create, update and issue in the service; customer-receipt creation; receipt
 allocation; and allocation reversal now lock the configured fiscal period
 covering the affected invoice or receipt date. PostgreSQL triggers enforce the
 same OPEN-period requirement for direct writes, including writes that bypass

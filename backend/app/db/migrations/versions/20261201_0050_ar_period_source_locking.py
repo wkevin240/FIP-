@@ -59,7 +59,13 @@ def upgrade() -> None:
         LANGUAGE plpgsql
         AS $$
         BEGIN
-            IF TG_OP = 'UPDATE' THEN
+            IF TG_OP = 'DELETE' THEN
+                PERFORM fip_lock_open_periods_for_dates(
+                    OLD.organization_id,
+                    ARRAY[OLD.invoice_date]
+                );
+                RETURN OLD;
+            ELSIF TG_OP = 'UPDATE' THEN
                 IF OLD.organization_id IS DISTINCT FROM NEW.organization_id THEN
                     RAISE EXCEPTION 'Customer invoice organization cannot be changed'
                         USING ERRCODE = '23514';
@@ -82,7 +88,7 @@ def upgrade() -> None:
     op.execute(
         """
         CREATE TRIGGER trg_00_customer_invoice_period_lock
-        BEFORE INSERT OR UPDATE ON customer_invoices
+        BEFORE INSERT OR UPDATE OR DELETE ON customer_invoices
         FOR EACH ROW EXECUTE FUNCTION fip_guard_customer_invoice_period_lock();
         """
     )

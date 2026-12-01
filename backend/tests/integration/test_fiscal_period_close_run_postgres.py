@@ -547,6 +547,10 @@ async def test_ar_source_mutations_are_guarded_by_open_period_at_service_and_dat
             {"id": draft_invoice_id},
         )
         await assert_period_guard(
+            "DELETE FROM customer_invoices WHERE id = :id",
+            {"id": draft_invoice_id},
+        )
+        await assert_period_guard(
             """
             INSERT INTO customer_receipts (
                 id, organization_id, customer_id, receipt_number,

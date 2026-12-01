@@ -65,7 +65,8 @@ does not close the fiscal period and does not replace close_period. The existing
 close endpoint continues to re-evaluate its general-ledger hard gates.
 
 AR source writes now participate in the period-lock protocol. Customer-invoice
-create/update/issue operations, customer-receipt creation, receipt allocation
+insert/update/delete operations at PostgreSQL level and create/update/issue
+operations in the application service, customer-receipt creation, receipt allocation
 and allocation reversal acquire the relevant configured fiscal-period row
 lock in the application service. PostgreSQL BEFORE triggers repeat the
 open-period guard for direct SQL writes to the same source tables. An AR
