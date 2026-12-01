@@ -64,9 +64,9 @@ An APPROVED run is necessary but not sufficient to close the period. The
 POST /api/v1/accounting/fiscal-periods/{period_id}/close operation now performs
 the final transition under the fiscal-period row lock:
 
-1. Select the latest close run for the period and require its latest event to
-   be APPROVED. A newer PENDING, REJECTED or STALE run prevents use of an older
-   approval.
+1. Select the latest close run by its database-assigned per-period
+   sequence and require its latest event to be APPROVED. A newer PENDING,
+   REJECTED or STALE run prevents use of an older approval.
 2. Verify the stored canonical snapshot against its SHA-256 and require the
    current checklist version.
 3. Re-capture the complete AR/AP/Treasury-aware checklist while holding the
@@ -75,6 +75,11 @@ the final transition under the fiscal-period row lock:
 5. Re-run the ledger close-readiness controls.
 6. Append the immutable CLOSED close-run event, change the period status and
    append both audit records in the same transaction.
+
+Each close run receives a monotonic sequence while holding the
+fiscal-period row lock. This avoids timestamp-tie ambiguity when a period is
+reopened and closed again, and the same sequence determines which run is
+eligible for final closure.
 
 The database requires a CLOSED event for the latest close run before an
 OPEN-to-CLOSED status transition. The event trigger requires the immediately
