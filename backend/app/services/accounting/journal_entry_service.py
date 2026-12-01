@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -457,6 +457,18 @@ class JournalEntryService:
             raise HTTPException(
                 status_code=403,
                 detail="Reversal decision maker must differ from the journal creator and requester",
+            )
+
+        if data.approve:
+            # Reversal approval and posting are one transaction. A caller may
+            # already have set all constraints IMMEDIATE on this session; defer
+            # only the two pair-level constraints until the final source/reversal
+            # state and both ledger projections have been written.
+            await self.session.execute(
+                text(
+                    "SET CONSTRAINTS trg_journal_reversal_status_integrity, "
+                    "trg_journal_reversal_approval_pair_integrity DEFERRED"
+                )
             )
 
         event = JournalEntryReversalEvent(
