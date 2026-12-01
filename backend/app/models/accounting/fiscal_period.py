@@ -8,6 +8,7 @@ class FiscalPeriod(Base):
     __table_args__ = (
         UniqueConstraint("organization_id", "fiscal_year_id", "name", name="uq_fiscal_period_organization_year_name"),
         CheckConstraint("end_date > start_date", name="ck_fiscal_period_dates"),
+        CheckConstraint("source_revision >= 0", name="ck_fiscal_periods_source_revision_nonnegative"),
     )
     
     name = Column(String(100), nullable=False)
