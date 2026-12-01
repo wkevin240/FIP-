@@ -66,6 +66,8 @@ def _inventory() -> dict:
         "extensions": [],
         "default_privileges": [],
         "default_function_privileges": [],
+        "trigger_routines": [],
+        "event_trigger_routines": [],
         "protected_tables": [
             {
                 "table_name": "fiscal_period_close_runs",
@@ -385,3 +387,74 @@ def test_security_definer_allows_trusted_schema_before_temp_without_explicit_cat
     assert "SECURITY_DEFINER_CUSTOM_SCHEMA_REVIEW" in {
         finding["code"] for finding in report["findings"]
     }
+
+
+def test_preflight_checks_security_definer_trigger_functions_without_direct_execute() -> None:
+    inventory = _inventory()
+    inventory["routines"] = [
+        {
+            "routine_oid": 4242,
+            "schema_name": "public",
+            "routine_name": "unsafe_row_trigger",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": False,
+            "proconfig": ["search_path=public, pg_temp"],
+            "return_type": "trigger",
+        }
+    ]
+    inventory["trigger_routines"] = [
+        {
+            "routine_oid": 4242,
+            "table_schema": "public",
+            "table_name": "journal_entries",
+            "trigger_name": "journal_guard",
+            "is_internal": False,
+            "can_insert": True,
+            "can_update": True,
+            "can_delete": False,
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SECURITY_DEFINER_UNSAFE_SEARCH_PATH"
+    )
+    assert "invoked by DML triggers" in finding["detail"]
+
+
+def test_preflight_checks_enabled_security_definer_event_triggers() -> None:
+    inventory = _inventory()
+    inventory["routines"] = [
+        {
+            "routine_oid": 9898,
+            "schema_name": "public",
+            "routine_name": "unsafe_ddl_event",
+            "owner_role": "fip_migrator",
+            "member_of_owner": False,
+            "security_definer": True,
+            "executable_by_runtime": False,
+            "proconfig": None,
+            "return_type": "event_trigger",
+        }
+    ]
+    inventory["event_trigger_routines"] = [
+        {
+            "routine_oid": 9898,
+            "event_trigger_name": "audit_ddl",
+            "enabled_mode": "O",
+        }
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SECURITY_DEFINER_UNPINNED_SEARCH_PATH"
+    )
+    assert "enabled event triggers" in finding["detail"]
