@@ -349,7 +349,7 @@ async def test_period_status_cannot_be_closed_by_direct_sql_without_close_event(
                     {
                         "id": f"direct-closed-period-{uuid4().hex}",
                         "org": tenant["organization_id"],
-                        "year": f"close-run-year-{tenant['organization_id'].split('close-run-org-')[-1]}",
+                        "year": tenant["fiscal_year_id"],
                     },
                 )
         assert getattr(closed_insert.value.orig, "sqlstate", None) == "23514"
