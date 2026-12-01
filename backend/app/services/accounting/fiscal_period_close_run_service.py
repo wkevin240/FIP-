@@ -171,14 +171,28 @@ class FiscalPeriodCloseRunService:
             ).all()
         )
         latest_type = events[-1].event_type if events else None
+        latest_period_run_id = await self.session.scalar(
+            select(FiscalPeriodCloseRun.id)
+            .where(
+                FiscalPeriodCloseRun.organization_id == organization_id,
+                FiscalPeriodCloseRun.fiscal_period_id == period_id,
+            )
+            .order_by(
+                FiscalPeriodCloseRun.created_at.desc(),
+                FiscalPeriodCloseRun.id.desc(),
+            )
+            .limit(1)
+        )
         current_digest = None
         if (
             period is not None
             and period.status == FiscalPeriodStatus.CLOSED
             and latest_type == "CLOSED"
+            and latest_period_run_id == run.id
         ):
             # The immutable CLOSED event records that this exact snapshot was
-            # used for the successful status transition.
+            # used for the successful status transition. Only the latest run
+            # remains current after a later reopen/re-close cycle.
             current_digest = run.snapshot_sha256
         elif period is not None and period.status == FiscalPeriodStatus.OPEN:
             try:
@@ -188,7 +202,7 @@ class FiscalPeriodCloseRunService:
                     raise
 
         if period is not None and period.status == FiscalPeriodStatus.CLOSED:
-            is_current = latest_type == "CLOSED"
+            is_current = latest_type == "CLOSED" and latest_period_run_id == run.id
         elif period is not None and period.status == FiscalPeriodStatus.OPEN:
             is_current = (
                 current_digest == run.snapshot_sha256
