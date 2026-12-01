@@ -178,7 +178,7 @@ only `public`. It reports:
 - dangerous default ACL grants to the runtime role or PUBLIC;
 - effective default EXECUTE grants for future functions/procedures, including PostgreSQL's
   built-in PUBLIC EXECUTE default when no global function default ACL exists;
-- executable SECURITY DEFINER routines, with unsafe function-level search paths classified as critical; and
+- executable SECURITY DEFINER routines plus trigger/event-trigger functions reachable through runtime DML, with unsafe function-level search paths classified as critical; and
 - the SELECT/INSERT-only contract for both close-run evidence tables.
 
 Exit codes:
@@ -211,7 +211,10 @@ apply corrective SQL.
 A future-function EXECUTE finding describes the default applied to objects
 created later; it does not by itself assert that an existing routine is
 currently exposed. Existing executable SECURITY DEFINER routines are assessed
-separately from their actual ACL and function-level configuration.
+separately from their actual ACL and function-level configuration. SECURITY
+DEFINER trigger functions are also inspected when attached to a table on which
+the runtime role has INSERT, UPDATE or DELETE; enabled event-trigger functions
+are inspected even though they are not directly callable by the runtime role.
 
 The preflight is a current-database inventory, not a complete infrastructure
 security assessment. It does not inspect server-level configuration, secrets,
@@ -243,3 +246,10 @@ The search-path policy follows the PostgreSQL 15 guidance to exclude schemas
 writable by untrusted users and explicitly place `pg_temp` last. PostgreSQL
 implicitly searches `pg_catalog` before the configured path when it is not
 listed; if it is listed explicitly, this preflight requires it to be first.
+
+
+The trigger inventory is conservative but not a full call-graph analysis: it
+covers enabled event triggers and table triggers attached to relations on
+which the runtime role has direct DML privileges. It does not prove that every
+indirect DDL/DML path reachable through other SECURITY DEFINER routines has
+been enumerated.
