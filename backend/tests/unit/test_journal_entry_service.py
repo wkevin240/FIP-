@@ -10,7 +10,12 @@ from app.models.audit.audit_log import AuditLog
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.accounting.ledger_posting import LedgerPosting
 from app.core.enums.accounting import FiscalPeriodStatus
-from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntryLineCreate, JournalEntryReverse
+from app.schemas.accounting.journal_entry import (
+    JournalEntryCreate,
+    JournalEntryLineCreate,
+    JournalEntryReverse,
+    JournalEntryReversalDecision,
+)
 from app.services.accounting.journal_entry_service import JournalEntryService
 
 
@@ -146,14 +151,35 @@ async def test_idempotency_rejects_changed_payload(db_session):
 
 
 @pytest.mark.asyncio
-async def test_posted_entry_can_be_reversed_once_and_audited(db_session):
+async def test_posted_entry_requires_maker_checker_reversal_and_is_audited(db_session):
     organization_id = "org-reversal"
     db_session.add(Organization(id=organization_id, name="org-reversal"))
-    period = FiscalPeriod(id="period-reversal", organization_id=organization_id, fiscal_year_id="year-reversal", name="March 2026", start_date=date(2026, 3, 1), end_date=date(2026, 3, 31), status=FiscalPeriodStatus.OPEN)
-    debit_account = Account(id="account-reversal-1", organization_id=organization_id, code="603", name="Expense", account_type="EXPENSE")
-    credit_account = Account(id="account-reversal-2", organization_id=organization_id, code="403", name="Payable", account_type="LIABILITY")
+    period = FiscalPeriod(
+        id="period-reversal",
+        organization_id=organization_id,
+        fiscal_year_id="year-reversal",
+        name="March 2026",
+        start_date=date(2026, 3, 1),
+        end_date=date(2026, 3, 31),
+        status=FiscalPeriodStatus.OPEN,
+    )
+    debit_account = Account(
+        id="account-reversal-1",
+        organization_id=organization_id,
+        code="603",
+        name="Expense",
+        account_type="EXPENSE",
+    )
+    credit_account = Account(
+        id="account-reversal-2",
+        organization_id=organization_id,
+        code="403",
+        name="Payable",
+        account_type="LIABILITY",
+    )
     db_session.add_all([period, debit_account, credit_account])
     await db_session.commit()
+
     service = JournalEntryService(db_session)
     entry = await service.create(
         organization_id,
@@ -169,25 +195,95 @@ async def test_posted_entry_can_be_reversed_once_and_audited(db_session):
             ],
         ),
     )
-    await service.post(organization_id, entry.id, "user-1")
+    await service.post(organization_id, entry.id, "poster-1")
 
     with pytest.raises(HTTPException) as exc_info:
-        await service.reverse(organization_id, entry.id, "creator-1", JournalEntryReverse(idempotency_key="reversal-self"))
+        await service.request_reversal(organization_id, entry.id, "creator-1", "Creator self-request")
     assert exc_info.value.status_code == 403
 
-    reversal_request = JournalEntryReverse(idempotency_key="reversal-1", description="Correction")
-    reversal = await service.reverse(organization_id, entry.id, "user-2", reversal_request)
+    request = await service.request_reversal(
+        organization_id, entry.id, "requester-1", "Original entry requires correction"
+    )
+    request_retry = await service.request_reversal(
+        organization_id, entry.id, "requester-1", "Original entry requires correction"
+    )
+    assert request_retry.id == request.id
+    assert request.event_type == "REVERSAL_REQUESTED"
+
+    decision = JournalEntryReversalDecision(
+        approve=True,
+        reason="Independent approval",
+        reversal=JournalEntryReverse(
+            idempotency_key="reversal-1",
+            description="Approved correction",
+        ),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await service.decide_reversal(
+            organization_id, entry.id, request.request_id, "requester-1", decision
+        )
+    assert exc_info.value.status_code == 403
+
+    result = await service.decide_reversal(
+        organization_id, entry.id, request.request_id, "manager-1", decision
+    )
+    reversal = result["reversal"]
+    assert result["event"].event_type == "REVERSAL_APPROVED"
     assert reversal.status == JournalEntryStatus.POSTED
     assert reversal.reversal_of_id == entry.id
-    assert reversal.created_by == "user-2"
-    assert reversal.lines[0].debit == Decimal("0.00") or reversal.lines[0].credit == Decimal("125.00")
+    assert reversal.created_by == "manager-1"
+    assert reversal.posted_by == "manager-1"
+    assert len(reversal.lines) == 2
+    assert sum((Decimal(line.debit) for line in reversal.lines), Decimal("0.00")) == Decimal("125.00")
+    assert sum((Decimal(line.credit) for line in reversal.lines), Decimal("0.00")) == Decimal("125.00")
 
-    retry = await service.reverse(organization_id, entry.id, "user-2", reversal_request)
-    assert retry.id == reversal.id
+    retry = await service.decide_reversal(
+        organization_id, entry.id, request.request_id, "manager-1", decision
+    )
+    assert retry["reversal"].id == reversal.id
+
+    changed_decision = decision.model_copy(
+        update={
+            "reversal": decision.reversal.model_copy(
+                update={"description": "Changed after approval"}
+            )
+        }
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await service.decide_reversal(
+            organization_id, entry.id, request.request_id, "manager-1", changed_decision
+        )
+    assert exc_info.value.status_code == 409
+
     original = await db_session.scalar(select(JournalEntry).where(JournalEntry.id == entry.id))
     assert original.status == JournalEntryStatus.REVERSED
-    reversal_postings = list(await db_session.scalars(select(LedgerPosting).where(LedgerPosting.journal_entry_id == reversal.id)))
+    reversal_postings = list(
+        await db_session.scalars(
+            select(LedgerPosting).where(LedgerPosting.journal_entry_id == reversal.id)
+        )
+    )
     assert len(reversal_postings) == 2
+
+    from app.services.accounting.ledger_service import LedgerService
+
+    reconciliation = await LedgerService(db_session).reconcile_postings(
+        organization_id,
+        fiscal_period_id=period.id,
+        start_date=period.start_date,
+        end_date=period.end_date,
+    )
+    assert reconciliation["is_reconciled"] is True
+    assert reconciliation["expected_journal_lines"] == 4
+    assert reconciliation["actual_ledger_postings"] == 4
+
+    lifecycle = await service.get_reversal_lifecycle(organization_id, entry.id)
+    assert lifecycle["lifecycle_status"] == "COMPLETED"
+    assert lifecycle["reversal_journal_entry_id"] == reversal.id
+    assert [event.event_type for event in lifecycle["events"]] == [
+        "REVERSAL_REQUESTED",
+        "REVERSAL_APPROVED",
+    ]
+
     audit_rows = list(
         await db_session.scalars(
             select(AuditLog)
@@ -195,12 +291,15 @@ async def test_posted_entry_can_be_reversed_once_and_audited(db_session):
             .order_by(AuditLog.sequence_no)
         )
     )
-    assert [row.action for row in audit_rows] == ["JOURNAL_ENTRY_CREATED", "JOURNAL_ENTRY_POSTED", "JOURNAL_ENTRY_REVERSED"]
-    assert audit_rows[1].previous_hash == audit_rows[0].record_hash
-    assert audit_rows[2].previous_hash == audit_rows[1].record_hash
-    with pytest.raises(HTTPException) as exc_info:
-        await service.reverse(organization_id, entry.id, "user-2", JournalEntryReverse(idempotency_key="reversal-2"))
-    assert exc_info.value.status_code == 409
+    assert [row.action for row in audit_rows] == [
+        "JOURNAL_ENTRY_CREATED",
+        "JOURNAL_ENTRY_POSTED",
+        "JOURNAL_ENTRY_REVERSAL_REQUESTED",
+        "JOURNAL_ENTRY_REVERSAL_APPROVED",
+        "JOURNAL_ENTRY_REVERSED",
+    ]
+    for previous, current in zip(audit_rows, audit_rows[1:]):
+        assert current.previous_hash == previous.record_hash
 
 
 @pytest.mark.asyncio
@@ -319,22 +418,48 @@ async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session)
 
     first = await create_and_post("reversal-source-first", "First posted source")
     second = await create_and_post("reversal-source-second", "Second posted source")
-    reversal_request = JournalEntryReverse(
+    shared_reversal = JournalEntryReverse(
         idempotency_key="shared-reversal-idempotency-key",
         description="Controlled correction",
     )
-
-    first_reversal = await service.reverse(
-        organization_id, first.id, "journal-reverser", reversal_request
+    first_request = await service.request_reversal(
+        organization_id, first.id, "reversal-requester", "Correct first source"
     )
-    assert first_reversal.reversal_of_id == first.id
+    first_decision = await service.decide_reversal(
+        organization_id,
+        first.id,
+        first_request.request_id,
+        "reversal-manager",
+        JournalEntryReversalDecision(
+            approve=True,
+            reason="Approve first source correction",
+            reversal=shared_reversal,
+        ),
+    )
+    assert first_decision["reversal"].reversal_of_id == first.id
 
+    second_request = await service.request_reversal(
+        organization_id, second.id, "reversal-requester", "Correct second source"
+    )
     with pytest.raises(HTTPException) as exc_info:
-        await service.reverse(organization_id, second.id, "journal-reverser", reversal_request)
+        await service.decide_reversal(
+            organization_id,
+            second.id,
+            second_request.request_id,
+            "reversal-manager",
+            JournalEntryReversalDecision(
+                approve=True,
+                reason="Approve second source correction",
+                reversal=shared_reversal,
+            ),
+        )
     assert exc_info.value.status_code == 409
 
     persisted_second = await db_session.scalar(
-        select(JournalEntry).where(JournalEntry.organization_id == organization_id, JournalEntry.id == second.id)
+        select(JournalEntry).where(
+            JournalEntry.organization_id == organization_id,
+            JournalEntry.id == second.id,
+        )
     )
     assert persisted_second.status == JournalEntryStatus.POSTED
     assert await db_session.scalar(
@@ -355,3 +480,4 @@ async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session)
             AuditLog.action == "JOURNAL_ENTRY_REVERSED",
         )
     ) == 1
+
