@@ -364,3 +364,59 @@ jobs:
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         run: alembic check
+
+      - name: Provision quoted runtime-role migration database
+        env:
+          PGPASSWORD: "ci-only-database-password"
+        run: |
+          psql -h localhost -U postgres -d fip_db -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE DATABASE fip_quoted_role_db;
+          CREATE ROLE "fip runtime ""quoted' ci" LOGIN PASSWORD 'ci-only-quoted-runtime-password'
+              NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          GRANT CONNECT ON DATABASE fip_quoted_role_db
+              TO fip_migrator, "fip runtime ""quoted' ci";
+          GRANT CREATE ON DATABASE fip_quoted_role_db TO fip_migrator;
+          SQL
+          psql -h localhost -U postgres -d fip_quoted_role_db -v ON_ERROR_STOP=1 <<'SQL'
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+          GRANT USAGE, CREATE ON SCHEMA public TO fip_migrator;
+          GRANT USAGE ON SCHEMA public TO "fip runtime ""quoted' ci";
+          ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
+              GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "fip runtime ""quoted' ci";
+          ALTER DEFAULT PRIVILEGES FOR ROLE fip_migrator IN SCHEMA public
+              GRANT USAGE, SELECT ON SEQUENCES TO "fip runtime ""quoted' ci";
+          SQL
+      - name: Apply all migrations with quoted runtime-role identity
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+        run: alembic upgrade head
+      - name: Verify quoted runtime-role PostgreSQL contracts
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+        run: |
+          pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
+          pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
+      - name: Require strict preflight for quoted runtime-role database
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+        run: python -m app.db.runtime_role_preflight --format json --strict
+      - name: Check migration drift with quoted runtime-role identity
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+        run: alembic check

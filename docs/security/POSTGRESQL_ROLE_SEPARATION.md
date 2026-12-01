@@ -298,3 +298,31 @@ covers enabled event triggers and table triggers attached to relations on
 which the runtime role has direct DML privileges. It does not prove that every
 indirect DDL/DML path reachable through other SECURITY DEFINER routines has
 been enumerated.
+
+
+## End-to-end quoted runtime-role migration contract
+
+CI provisions a second, isolated PostgreSQL database and a runtime login whose
+name contains spaces, an embedded double quote and an apostrophe. The test
+database is separate from the normal integration database; it contains no
+customer, supplier, journal, payment or other business fixtures.
+
+Alembic applies the complete migration history to that database while
+`POSTGRES_USER` is set to the quoted runtime identity and the migration
+connection remains `fip_migrator`. This exercises both SQLAlchemy's URL
+construction for a non-trivial username and the migration helper's separate
+SQL-identifier and SQL-string-literal quoting through the real ACL migrations
+(including the close-run and trigger-helper grants).
+
+The existing PostgreSQL runtime-role and read-only preflight contracts then
+run against the quoted identity. They verify the connected role, the
+SELECT/INSERT-only close-run ACL, the seven explicit trigger-helper EXECUTE
+grants, denial of direct execution on trigger entry points, and a clean
+read-only preflight. The strict preflight and `alembic check` are also run
+against this second database.
+
+The migration-role probe function used by the existing contract is created
+inside a transaction that is rolled back. No business records are inserted.
+This CI scenario validates migration and privilege behavior in an isolated
+PostgreSQL 15 database; it does not establish that any external staging or
+production database has the same configuration.
