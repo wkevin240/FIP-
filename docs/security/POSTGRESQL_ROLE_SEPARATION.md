@@ -326,3 +326,48 @@ inside a transaction that is rolled back. No business records are inserted.
 This CI scenario validates migration and privilege behavior in an isolated
 PostgreSQL 15 database; it does not establish that any external staging or
 production database has the same configuration.
+
+
+## Forward repair for databases that already applied legacy ACL migrations
+
+Revision `20261201_0060` repairs the direct grants left by earlier versions of
+revisions `20261201_0049`, `20261201_0050` and `20261201_0059`. Those
+earlier versions granted close-run evidence access and trigger-helper
+`EXECUTE` to the conventional role `fip_user`, even when the deployment
+later configured a different `POSTGRES_USER`.
+
+The forward repair uses the runtime identity supplied to Alembic and:
+
+- resets the two fiscal-period close evidence tables to the exact runtime
+  contract: `SELECT` and `INSERT`, with no other direct table privileges;
+- reasserts `EXECUTE` on the seven reviewed invoker-context trigger helpers
+  for the configured runtime role, and revokes `PUBLIC EXECUTE` on those
+  helpers; and
+- when `fip_user` exists but is no longer `POSTGRES_USER`, removes its
+  direct privileges on those two tables and its direct `EXECUTE` grants on
+  those seven functions.
+
+The migration does not revoke grants from `fip_user` when it remains the
+configured runtime identity. It does not change unrelated objects, schemas,
+roles or business records.
+
+The migration fails closed if the old `fip_user` role is privileged, inherits
+migration/runtime privileges, is being used as the migration identity, or
+owns one of the ACL repair targets. In those cases a DBA must review and
+transfer the affected ownership or role memberships before retrying. The
+migration does not perform automatic ownership transfers: doing so without
+an inventory could change the authority boundary for unrelated objects.
+
+The downgrade is intentionally monotonic and reasserts the repaired policy;
+it never restores the old `fip_user` grants.
+
+CI verifies the forward-repair path in a disposable PostgreSQL 15 database:
+it downgrades to revision `20261201_0059`, recreates the legacy direct ACL
+shape for `fip_user`, asserts that the configured runtime has lost those
+permissions and the legacy role has them, then upgrades to head. The
+PostgreSQL contract checks the effective privileges of both roles, and the
+strict read-only preflight plus `alembic check` must pass after repair. This
+proves the migration path against the simulated legacy ACL state; it does not
+prove that an external staging or production database has matching ownership,
+membership or grant history. Run the preflight and review the migration
+failure conditions against each existing database before deployment.
