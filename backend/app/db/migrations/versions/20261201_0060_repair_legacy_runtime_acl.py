@@ -120,7 +120,7 @@ def _assert_migration_and_runtime_identities(runtime_role_literal: str) -> None:
                        'MEMBER'
                    ) THEN
                     RAISE EXCEPTION
-                        'Configured API runtime role inherits legacy fip_user privileges; remove that membership before ACL repair'
+                        'Configured API runtime role is a member of legacy fip_user and can assume its privileges; remove that membership before ACL repair'
                         USING ERRCODE = '42501';
                 END IF;
 
