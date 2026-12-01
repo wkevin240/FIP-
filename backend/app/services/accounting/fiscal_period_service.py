@@ -1015,6 +1015,38 @@ class FiscalPeriodService:
             organization_id, period_id
         )
         if current_digest != latest_run.snapshot_sha256:
+            stale_reason = "The approved close-run snapshot changed before final closure"
+            self.session.add(
+                FiscalPeriodCloseRunEvent(
+                    organization_id=organization_id,
+                    close_run_id=latest_run.id,
+                    sequence_number=3,
+                    request_id=approval_event.request_id,
+                    event_type="STALE",
+                    reason=stale_reason,
+                    actor_id=actor_id,
+                    acknowledge_review_items=approval_event.acknowledge_review_items,
+                )
+            )
+            await self.session.flush()
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="FISCAL_PERIOD_CLOSE_RUN_STALE",
+                    request_id=approval_event.request_id,
+                ),
+                entity_type="fiscal_period_close_run",
+                entity_id=latest_run.id,
+                payload={
+                    "fiscal_period_id": period_id,
+                    "snapshot_sha256": latest_run.snapshot_sha256,
+                    "current_snapshot_sha256": current_digest,
+                    "event": "STALE",
+                    "stale_reason": "CHECKLIST_CHANGED_BEFORE_FINAL_CLOSE",
+                },
+            )
+            await self.session.commit()
             raise HTTPException(
                 status_code=409,
                 detail="The approved close-run snapshot is stale; capture and approve a new close run",
