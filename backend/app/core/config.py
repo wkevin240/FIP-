@@ -37,15 +37,20 @@ class Settings(BaseSettings):
             raise ValueError("SECRET_KEY must contain at least 32 characters")
         if self.ENVIRONMENT == "production" and self.ACCESS_TOKEN_EXPIRE_MINUTES > 24 * 60:
             raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES cannot exceed 24 hours in production")
-        if self.ENVIRONMENT == "production":
-            if not self.POSTGRES_MIGRATION_USER or not self.POSTGRES_MIGRATION_PASSWORD:
-                raise ValueError(
-                    "Production requires POSTGRES_MIGRATION_USER and POSTGRES_MIGRATION_PASSWORD"
-                )
-            if self.POSTGRES_MIGRATION_USER == self.POSTGRES_USER:
-                raise ValueError(
-                    "POSTGRES_MIGRATION_USER must differ from the runtime POSTGRES_USER"
-                )
+        migration_user_set = bool(self.POSTGRES_MIGRATION_USER)
+        migration_password_set = bool(self.POSTGRES_MIGRATION_PASSWORD)
+        if self.ENVIRONMENT == "production" and migration_user_set != migration_password_set:
+            raise ValueError(
+                "POSTGRES_MIGRATION_USER and POSTGRES_MIGRATION_PASSWORD must be configured together"
+            )
+        if (
+            self.ENVIRONMENT == "production"
+            and migration_user_set
+            and self.POSTGRES_MIGRATION_USER == self.POSTGRES_USER
+        ):
+            raise ValueError(
+                "POSTGRES_MIGRATION_USER must differ from the runtime POSTGRES_USER"
+            )
 
     def _database_uri(self, username: str, password: str) -> str:
         return URL.create(
