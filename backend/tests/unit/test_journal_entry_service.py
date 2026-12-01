@@ -481,3 +481,91 @@ async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session)
         )
     ) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_rejected_reversal_can_be_resubmitted_without_mutating_original(db_session):
+    organization_id = "org-reversal-rejected"
+    db_session.add(Organization(id=organization_id, name=organization_id))
+    period = FiscalPeriod(
+        id="period-reversal-rejected",
+        organization_id=organization_id,
+        fiscal_year_id="year-reversal-rejected",
+        name="July 2026",
+        start_date=date(2026, 7, 1),
+        end_date=date(2026, 7, 31),
+        status=FiscalPeriodStatus.OPEN,
+    )
+    debit = Account(
+        id="account-reversal-rejected-debit",
+        organization_id=organization_id,
+        code="608",
+        name="Expense",
+        account_type="EXPENSE",
+    )
+    credit = Account(
+        id="account-reversal-rejected-credit",
+        organization_id=organization_id,
+        code="408",
+        name="Payable",
+        account_type="LIABILITY",
+    )
+    db_session.add_all([period, debit, credit])
+    await db_session.commit()
+
+    service = JournalEntryService(db_session)
+    entry = await service.create(
+        organization_id,
+        "reversal-rejected-creator",
+        JournalEntryCreate(
+            fiscal_period_id=period.id,
+            entry_date=date(2026, 7, 10),
+            description="Source journal for rejection test",
+            idempotency_key="reversal-rejected-source",
+            lines=[
+                JournalEntryLineCreate(account_id=debit.id, debit=Decimal("45.00")),
+                JournalEntryLineCreate(account_id=credit.id, credit=Decimal("45.00")),
+            ],
+        ),
+    )
+    await service.post(organization_id, entry.id, "reversal-rejected-poster")
+
+    first_request = await service.request_reversal(
+        organization_id, entry.id, "reversal-rejected-requester", "First correction request"
+    )
+    rejected = await service.decide_reversal(
+        organization_id,
+        entry.id,
+        first_request.request_id,
+        "reversal-rejected-manager",
+        JournalEntryReversalDecision(
+            approve=False,
+            reason="Evidence is insufficient",
+        ),
+    )
+    assert rejected["event"].event_type == "REVERSAL_REJECTED"
+    assert rejected["reversal"] is None
+
+    original = await db_session.scalar(
+        select(JournalEntry).where(JournalEntry.organization_id == organization_id, JournalEntry.id == entry.id)
+    )
+    assert original.status == JournalEntryStatus.POSTED
+    assert await db_session.scalar(
+        select(func.count(JournalEntry.id)).where(
+            JournalEntry.organization_id == organization_id,
+            JournalEntry.reversal_of_id == entry.id,
+        )
+    ) == 0
+
+    second_request = await service.request_reversal(
+        organization_id, entry.id, "reversal-rejected-requester-2", "Updated correction request"
+    )
+    assert second_request.request_id != first_request.request_id
+    assert second_request.sequence_number == 3
+    lifecycle = await service.get_reversal_lifecycle(organization_id, entry.id)
+    assert lifecycle["lifecycle_status"] == "PENDING"
+    assert [event.event_type for event in lifecycle["events"]] == [
+        "REVERSAL_REQUESTED",
+        "REVERSAL_REJECTED",
+        "REVERSAL_REQUESTED",
+    ]
