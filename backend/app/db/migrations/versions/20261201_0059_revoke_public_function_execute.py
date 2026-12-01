@@ -32,10 +32,42 @@ _RUNTIME_TRIGGER_HELPERS = (
 )
 
 
+def _assert_dedicated_migration_identity() -> None:
+    op.execute(
+        """
+        DO $fip$
+        DECLARE
+            v_role record;
+        BEGIN
+            SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                   rolreplication, rolbypassrls
+              INTO v_role
+              FROM pg_roles
+             WHERE rolname = current_user;
+
+            IF NOT FOUND
+               OR current_user IS DISTINCT FROM session_user
+               OR NOT v_role.rolcanlogin
+               OR v_role.rolsuper
+               OR v_role.rolcreatedb
+               OR v_role.rolcreaterole
+               OR v_role.rolreplication
+               OR v_role.rolbypassrls THEN
+                RAISE EXCEPTION
+                    'Function ACL hardening must run as a dedicated non-superuser migration LOGIN without SET ROLE'
+                    USING ERRCODE = '42501';
+            END IF;
+        END;
+        $fip$;
+        """
+    )
+
+
 def _apply_function_acl_policy() -> None:
     # With no FOR ROLE clause, PostgreSQL applies this default-ACL change to
-    # the current migration role. It must therefore run as the dedicated
-    # migration login, not as the API runtime role.
+    # the current migration role. The identity guard above ensures this is the
+    # dedicated non-superuser Alembic login, not a SET ROLE or superuser session.
+    _assert_dedicated_migration_identity()
     op.execute(
         "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
     )
