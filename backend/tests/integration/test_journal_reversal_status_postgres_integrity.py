@@ -127,17 +127,11 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                     """,
                     request_id,
                 )
+                # Flush the no-op deferred approval trigger for REQUESTED before
+                # attempting TRUNCATE; PostgreSQL rejects TRUNCATE while deferred
+                # row-trigger events remain pending.
                 await connection.execute(
-                    """
-                    INSERT INTO journal_entry_reversal_events
-                        (id, created_at, updated_at, organization_id, journal_entry_id,
-                         sequence_number, request_id, event_type, reason, actor_id)
-                    VALUES
-                        ('reversal-status-event-approved', NOW(), NOW(), 'reversal-status-org',
-                         'reversal-status-original', 2, $1, 'REVERSAL_APPROVED',
-                         'Integration-only independent approval', 'reversal-status-manager')
-                    """,
-                    request_id,
+                    "SET CONSTRAINTS trg_journal_reversal_approval_pair_integrity IMMEDIATE"
                 )
 
                 with pytest.raises(asyncpg.PostgresError) as update_error:
@@ -165,6 +159,22 @@ async def test_reversed_status_requires_posted_reversal() -> None:
                     async with connection.transaction():
                         await connection.execute("TRUNCATE journal_entry_reversal_events")
                 assert truncate_error.value.sqlstate == "55000"
+
+                await connection.execute(
+                    "SET CONSTRAINTS trg_journal_reversal_approval_pair_integrity DEFERRED"
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO journal_entry_reversal_events
+                        (id, created_at, updated_at, organization_id, journal_entry_id,
+                         sequence_number, request_id, event_type, reason, actor_id)
+                    VALUES
+                        ('reversal-status-event-approved', NOW(), NOW(), 'reversal-status-org',
+                         'reversal-status-original', 2, $1, 'REVERSAL_APPROVED',
+                         'Integration-only independent approval', 'reversal-status-manager')
+                    """,
+                    request_id,
+                )
 
                 await connection.execute(
                     """
