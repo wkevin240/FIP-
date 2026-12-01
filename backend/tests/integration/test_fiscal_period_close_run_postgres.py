@@ -1723,8 +1723,8 @@ async def test_source_revision_invalidates_unchanged_snapshot_and_guards_bank_up
         )
 
         statement = (
-            "external_id,transaction_date,value_date,amount,description,reference\\n"
-            "REVISION-FENCE-1,2026-12-10,,100.00,Original description,REVISION-FENCE-1\\n"
+            "external_id,transaction_date,value_date,amount,description,reference\n"
+            "REVISION-FENCE-1,2026-12-10,,100.00,Original description,REVISION-FENCE-1\n"
         ).encode("utf-8")
         imported = await BankStatementImportService(session).import_csv(
             organization_id,
