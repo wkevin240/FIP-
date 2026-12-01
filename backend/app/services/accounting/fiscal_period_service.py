@@ -12,6 +12,10 @@ from app.domain.accounting.fiscal_year.rules import FiscalPeriodRules
 from app.domain.accounting.ledger.trial_balance_control import trial_balance_control
 from app.models.accounting.account import Account
 from app.models.accounting.fiscal_period import FiscalPeriod
+from app.models.accounting.fiscal_period_close_run import (
+    FiscalPeriodCloseRun,
+    FiscalPeriodCloseRunEvent,
+)
 from app.models.accounting.fiscal_year import FiscalYear
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryLine, JournalEntryStatus
 from app.models.accounting.journal_entry_reversal_event import JournalEntryReversalEvent
@@ -921,6 +925,41 @@ class FiscalPeriodService:
         if period.status != FiscalPeriodStatus.OPEN:
             raise HTTPException(status_code=409, detail="Only an open fiscal period can be closed")
 
+        from app.services.accounting.fiscal_period_close_run_service import (
+            FiscalPeriodCloseRunService,
+        )
+
+        _, _, current_snapshot_sha256 = await FiscalPeriodCloseRunService(
+            self.session
+        )._capture(organization_id, period_id)
+        approved_close_run = await self.session.scalar(
+            select(FiscalPeriodCloseRun)
+            .join(
+                FiscalPeriodCloseRunEvent,
+                and_(
+                    FiscalPeriodCloseRunEvent.organization_id
+                    == FiscalPeriodCloseRun.organization_id,
+                    FiscalPeriodCloseRunEvent.close_run_id == FiscalPeriodCloseRun.id,
+                ),
+            )
+            .where(
+                FiscalPeriodCloseRun.organization_id == organization_id,
+                FiscalPeriodCloseRun.fiscal_period_id == period_id,
+                FiscalPeriodCloseRun.snapshot_sha256 == current_snapshot_sha256,
+                FiscalPeriodCloseRunEvent.event_type == "APPROVED",
+            )
+            .order_by(
+                FiscalPeriodCloseRunEvent.created_at.desc(),
+                FiscalPeriodCloseRun.created_at.desc(),
+            )
+            .limit(1)
+        )
+        if approved_close_run is None:
+            raise HTTPException(
+                status_code=409,
+                detail="A current, independently approved close-run snapshot is required before closing this fiscal period",
+            )
+
         readiness = await self.close_readiness(organization_id, period_id)
         if not readiness["ready_to_close"]:
             if readiness["pending_journal_reversal_requests"]:
@@ -957,6 +996,8 @@ class FiscalPeriodService:
                 "end_date": period.end_date.isoformat(),
                 "resulting_status": period.status.value,
                 "close_readiness": readiness,
+                "close_run_id": approved_close_run.id,
+                "close_run_snapshot_sha256": current_snapshot_sha256,
             },
         )
         await self.session.commit()
