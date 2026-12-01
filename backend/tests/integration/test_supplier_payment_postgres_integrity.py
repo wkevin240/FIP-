@@ -3481,9 +3481,11 @@ async def test_supplier_reconciliation_events_and_ledger_links_obey_closed_perio
             text(
                 """
                 INSERT INTO users (
-                    id, email, full_name, hashed_password, is_active, is_superuser
+                    id, email, full_name, hashed_password, is_active, is_superuser,
+                    created_at, updated_at
                 ) VALUES (
-                    :id, :email, 'AP period closer', 'integration-only', TRUE, FALSE
+                    :id, :email, 'AP period closer', 'integration-only', TRUE, FALSE,
+                    NOW(), NOW()
                 )
                 """
             ),
@@ -3493,8 +3495,8 @@ async def test_supplier_reconciliation_events_and_ledger_links_obey_closed_perio
             text(
                 """
                 INSERT INTO organization_memberships (
-                    id, user_id, organization_id, role, is_active
-                ) VALUES (:id, :user_id, :organization_id, 'OWNER', TRUE)
+                    id, user_id, organization_id, role, is_active, created_at, updated_at
+                ) VALUES (:id, :user_id, :organization_id, 'OWNER', TRUE, NOW(), NOW())
                 """
             ),
             {
