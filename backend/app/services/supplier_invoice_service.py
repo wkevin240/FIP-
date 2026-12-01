@@ -21,6 +21,7 @@ from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository
 from app.repositories.supplier_repository import SupplierRepository
 from app.schemas.supplier_invoice import SupplierInvoiceCreate, SupplierInvoiceUpdate
+from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 
 
 class SupplierInvoiceService:
@@ -146,6 +147,7 @@ class SupplierInvoiceService:
         return supplier
 
     async def create(self, organization_id: str, actor_id: str, data: SupplierInvoiceCreate) -> SupplierInvoice:
+        await lock_open_fiscal_periods_for_dates(self.session, organization_id, [data.invoice_date])
         await self._require_active_supplier(organization_id, data.supplier_id)
         if await self.repository.get_by_number(organization_id, data.supplier_id, data.invoice_number):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Supplier invoice number already exists")
@@ -182,14 +184,37 @@ class SupplierInvoiceService:
         return invoice
 
     async def update(self, organization_id: str, invoice_id: str, actor_id: str, data: SupplierInvoiceUpdate) -> SupplierInvoice:
+        invoice_snapshot = await self.repository.get_by_id(organization_id, invoice_id)
+        if invoice_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+
+        changes = data.model_dump(exclude_unset=True)
+        if not changes:
+            return invoice_snapshot
+        if any(value is None for value in changes.values()):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Supplier invoice fields cannot be cleared",
+            )
+
+        proposed_invoice_date = changes.get("invoice_date", invoice_snapshot.invoice_date)
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [invoice_snapshot.invoice_date, proposed_invoice_date],
+        )
+
         invoice = await self.repository.get_for_update(organization_id, invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+        if invoice.invoice_date != invoice_snapshot.invoice_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier invoice date changed concurrently; reload the invoice and retry",
+            )
         if invoice.status != SupplierInvoiceStatus.DRAFT:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only draft supplier invoices can be edited")
-        changes = data.model_dump(exclude_unset=True)
-        if not changes:
-            return invoice
+
         if "invoice_number" in changes:
             duplicate = await self.repository.get_by_number(organization_id, invoice.supplier_id, changes["invoice_number"])
             if duplicate is not None and duplicate.id != invoice.id:
@@ -225,9 +250,23 @@ class SupplierInvoiceService:
         return invoice
 
     async def approve(self, organization_id: str, invoice_id: str, actor_id: str) -> SupplierInvoice:
+        invoice_snapshot = await self.repository.get_by_id(organization_id, invoice_id)
+        if invoice_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [invoice_snapshot.invoice_date],
+        )
+
         invoice = await self.repository.get_for_update(organization_id, invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+        if invoice.invoice_date != invoice_snapshot.invoice_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier invoice date changed concurrently; reload the invoice and retry",
+            )
         if invoice.status != SupplierInvoiceStatus.DRAFT:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only draft supplier invoices can be approved")
         if actor_id == invoice.created_by:
@@ -251,11 +290,28 @@ class SupplierInvoiceService:
         return invoice
 
     async def cancel(self, organization_id: str, invoice_id: str, actor_id: str) -> SupplierInvoice:
+        invoice_snapshot = await self.repository.get_by_id(organization_id, invoice_id)
+        if invoice_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+        if invoice_snapshot.status == SupplierInvoiceStatus.CANCELLED:
+            return invoice_snapshot
+
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [invoice_snapshot.invoice_date],
+        )
         invoice = await self.repository.get_for_update(organization_id, invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier invoice not found")
+        if invoice.invoice_date != invoice_snapshot.invoice_date:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier invoice date changed concurrently; reload the invoice and retry",
+            )
         if invoice.status == SupplierInvoiceStatus.CANCELLED:
             return invoice
+
         active_allocations = await self.session.scalar(
             select(func.count(SupplierPaymentAllocation.id))
             .select_from(SupplierPaymentAllocation)
