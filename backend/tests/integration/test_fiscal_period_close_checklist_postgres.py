@@ -984,6 +984,8 @@ async def test_close_checklist_reads_all_controls_in_one_postgresql_statement_sn
         assert checklist["review_required"] is True
         checks = {check["code"]: check for check in checklist["checks"]}
         assert checks["DRAFT_CUSTOMER_INVOICES"]["count"] == 1
+        assert checks["ISSUED_CUSTOMER_INVOICES_WITHOUT_POSTED_JOURNAL"]["count"] == 3
+        assert checks["ISSUED_CUSTOMER_INVOICES_POSTED_OUTSIDE_PERIOD"]["count"] == 0
         assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"]["count"] == 3
         assert checks["DRAFT_CUSTOMER_INVOICES"]["scope"] == "ACCOUNTS_RECEIVABLE"
         assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"]["scope"] == "ACCOUNTS_RECEIVABLE"

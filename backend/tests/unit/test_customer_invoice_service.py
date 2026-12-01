@@ -7,7 +7,11 @@ import pytest
 from fastapi import HTTPException
 
 from app.models.customer_invoice import CustomerInvoiceStatus
-from app.schemas.invoicing.customer_invoice import CustomerInvoiceCreate, CustomerInvoiceUpdate
+from app.schemas.invoicing.customer_invoice import (
+    CustomerInvoiceAccountingEntryCreate,
+    CustomerInvoiceCreate,
+    CustomerInvoiceUpdate,
+)
 from app.services.invoicing.customer_invoice_service import CustomerInvoiceService
 
 
@@ -43,6 +47,7 @@ def make_service(invoice=None, customer=None):
         refresh=AsyncMock(),
         commit=AsyncMock(),
         rollback=AsyncMock(),
+        add=lambda value: None,
     )
     service.repository = SimpleNamespace(
         get=AsyncMock(return_value=invoice),
@@ -184,24 +189,34 @@ async def test_list_with_balance_uses_tenant_and_invoice_filters():
 
 
 @pytest.mark.asyncio
-async def test_accounting_entry_uses_explicit_accounts_and_balances(monkeypatch):
-    invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED)
+async def test_accounting_entry_uses_explicit_accounts_and_persists_source_link(monkeypatch):
+    invoice = invoice_entity(status=CustomerInvoiceStatus.ISSUED, issued_by="issuer-1")
     service = make_service(invoice=invoice)
     captured = {}
+    entry = SimpleNamespace(id="draft-journal", created_by="accountant-2")
 
     class FakeJournalEntryService:
         def __init__(self, session):
             captured["session"] = session
 
-        async def create(self, organization_id, actor_id, data):
-            captured.update(organization_id=organization_id, actor_id=actor_id, data=data)
-            return "draft-journal"
+        @staticmethod
+        def _request_hash(data):
+            return "b" * 64
+
+        async def create(self, organization_id, actor_id, data, *, commit=True):
+            captured.update(organization_id=organization_id, actor_id=actor_id, data=data, commit=commit)
+            return entry
+
+        async def get(self, organization_id, entry_id):
+            captured["get"] = (organization_id, entry_id)
+            return entry
 
     monkeypatch.setattr(
         "app.services.invoicing.customer_invoice_service.JournalEntryService",
         FakeJournalEntryService,
     )
-    from app.schemas.invoicing.customer_invoice import CustomerInvoiceAccountingEntryCreate
+    service.session.scalar = AsyncMock(side_effect=["XAF", None])
+    service.session.add = lambda value: captured.update(source_link=value)
 
     result = await service.create_accounting_entry(
         "org-1",
@@ -215,7 +230,7 @@ async def test_accounting_entry_uses_explicit_accounts_and_balances(monkeypatch)
         ),
     )
 
-    assert result == "draft-journal"
+    assert result is entry
     data = captured["data"]
     assert data.entry_date == invoice.invoice_date
     assert data.idempotency_key == "customer-invoice:invoice-1:recognition:v1"
@@ -224,6 +239,16 @@ async def test_accounting_entry_uses_explicit_accounts_and_balances(monkeypatch)
     ]
     assert sum(line.debit for line in data.lines) == invoice.total_amount
     assert sum(line.credit for line in data.lines) == invoice.subtotal + invoice.tax_amount
+    assert captured["commit"] is False
+    assert captured["get"] == ("org-1", "draft-journal")
+    assert captured["source_link"].invoice_id == "invoice-1"
+    assert captured["source_link"].journal_entry_id == "draft-journal"
+    assert captured["source_link"].receivable_account_id == "account-receivable"
+    assert captured["source_link"].revenue_account_id == "account-revenue"
+    assert captured["source_link"].tax_account_id == "account-tax"
+    assert captured["source_link"].request_hash == "b" * 64
+    service.session.commit.assert_awaited_once()
+    service.audit_repository.append.assert_awaited_once()
 
 
 @pytest.mark.asyncio

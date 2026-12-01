@@ -248,15 +248,6 @@ class CustomerInvoiceService:
                 detail="Invoice creator and issuer cannot create its accounting journal",
             )
 
-        functional_currency = await self.session.scalar(
-            select(Organization.functional_currency_code).where(Organization.id == organization_id)
-        )
-        if functional_currency is None or functional_currency != invoice.currency_code:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Customer invoice currency must equal the configured organization functional currency",
-            )
-
         account_ids = [mapping.receivable_account_id, mapping.revenue_account_id]
         if invoice.tax_amount > 0:
             if not mapping.tax_account_id:
@@ -275,6 +266,15 @@ class CustomerInvoiceService:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Receivable, revenue and tax accounts must be different",
+            )
+
+        functional_currency = await self.session.scalar(
+            select(Organization.functional_currency_code).where(Organization.id == organization_id)
+        )
+        if functional_currency is None or functional_currency != invoice.currency_code:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Customer invoice currency must equal the configured organization functional currency",
             )
 
         lines = [

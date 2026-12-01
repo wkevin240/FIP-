@@ -217,6 +217,7 @@ def upgrade() -> None:
             IF NOT FOUND
                OR v_journal.created_by IS DISTINCT FROM NEW.created_by
                OR v_journal.idempotency_key IS DISTINCT FROM NEW.idempotency_key
+               OR v_journal.idempotency_hash IS DISTINCT FROM NEW.request_hash
                OR v_journal.reference IS DISTINCT FROM v_invoice.invoice_number
                OR v_journal.entry_date IS DISTINCT FROM v_invoice.invoice_date
                OR v_journal.status::text NOT IN ('DRAFT', 'POSTED', 'REVERSED') THEN
@@ -292,13 +293,14 @@ def upgrade() -> None:
             END IF;
 
             FOR v_account_id IN
-                SELECT unnest(ARRAY[
-                    NEW.receivable_account_id,
-                    NEW.revenue_account_id,
-                    NEW.tax_account_id
-                ])
-                WHERE unnest IS NOT NULL
-                ORDER BY unnest
+                SELECT account_id
+                  FROM unnest(ARRAY[
+                      NEW.receivable_account_id,
+                      NEW.revenue_account_id,
+                      NEW.tax_account_id
+                  ]) AS selected_accounts(account_id)
+                 WHERE account_id IS NOT NULL
+                 ORDER BY account_id
             LOOP
                 SELECT is_active INTO v_account_active
                   FROM accounts
@@ -330,6 +332,9 @@ def upgrade() -> None:
         RETURNS trigger
         LANGUAGE plpgsql
         AS $$
+        DECLARE
+            v_account_id text;
+            v_account_active boolean;
         BEGIN
             IF EXISTS (
                 SELECT 1
@@ -367,6 +372,25 @@ def upgrade() -> None:
                    OR NEW.posted_by IS DISTINCT FROM OLD.posted_by THEN
                     RAISE EXCEPTION 'Customer-invoice linked journal posting metadata is immutable'
                         USING ERRCODE = '55000';
+                END IF;
+
+                IF OLD.status::text = 'DRAFT' AND NEW.status::text = 'POSTED' THEN
+                    FOR v_account_id IN
+                        SELECT DISTINCT account_id
+                          FROM journal_entry_lines
+                         WHERE journal_entry_id = NEW.id
+                         ORDER BY account_id
+                    LOOP
+                        SELECT is_active INTO v_account_active
+                          FROM accounts
+                         WHERE organization_id = NEW.organization_id
+                           AND id = v_account_id
+                         FOR SHARE;
+                        IF NOT FOUND OR NOT v_account_active THEN
+                            RAISE EXCEPTION 'Customer-invoice linked journal accounts must remain active until posting'
+                                USING ERRCODE = '23514';
+                        END IF;
+                    END LOOP;
                 END IF;
             END IF;
             RETURN NEW;

@@ -10,6 +10,7 @@ from app.models.audit.audit_log import AuditLog
 from app.models.accounting.account import Account
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
+from app.models.customer_invoice_journal_entry import CustomerInvoiceJournalEntry
 from app.models.customer_receipt import CustomerReceipt
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
@@ -650,3 +651,170 @@ async def test_close_checklist_reports_ar_draft_invoices_and_net_unapplied_recei
     assert checks["CUSTOMER_RECEIPTS_WITH_UNAPPLIED_BALANCE"].blocks_close is False
     assert all(check.passed for check in response.checks if check.severity == "BLOCKER")
 
+
+
+@pytest.mark.asyncio
+async def test_close_checklist_reports_issued_customer_invoice_journal_provenance(db_session):
+    organization_id = "org-close-ar-provenance"
+    creator = User(id="close-ar-prov-creator", email="close-ar-prov-creator@example.invalid", hashed_password="test-only-hash")
+    issuer = User(id="close-ar-prov-issuer", email="close-ar-prov-issuer@example.invalid", hashed_password="test-only-hash")
+    journal_creator = User(id="close-ar-prov-journal-creator", email="close-ar-prov-journal-creator@example.invalid", hashed_password="test-only-hash")
+    poster = User(id="close-ar-prov-poster", email="close-ar-prov-poster@example.invalid", hashed_password="test-only-hash")
+    organization = Organization(id=organization_id, name="AR provenance close fixture", functional_currency_code="XAF")
+    customer = Customer(
+        id="close-ar-prov-customer",
+        organization_id=organization_id,
+        code="AR-PROV",
+        legal_name="AR provenance fixture customer",
+        created_by=creator.id,
+        updated_by=creator.id,
+    )
+    year = FiscalYear(
+        id="close-ar-prov-year",
+        organization_id=organization_id,
+        name="2026",
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 12, 31),
+    )
+    january = FiscalPeriod(
+        id="close-ar-prov-january",
+        organization_id=organization_id,
+        fiscal_year_id=year.id,
+        name="January",
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 31),
+    )
+    february = FiscalPeriod(
+        id="close-ar-prov-february",
+        organization_id=organization_id,
+        fiscal_year_id=year.id,
+        name="February",
+        start_date=date(2026, 2, 1),
+        end_date=date(2026, 2, 28),
+    )
+    receivable = Account(
+        id="close-ar-prov-receivable",
+        organization_id=organization_id,
+        code="AR-PROV-1",
+        name="AR provenance receivable fixture",
+        account_type="ASSET",
+        level=1,
+        path="/",
+    )
+    revenue = Account(
+        id="close-ar-prov-revenue",
+        organization_id=organization_id,
+        code="AR-PROV-2",
+        name="AR provenance revenue fixture",
+        account_type="REVENUE",
+        level=1,
+        path="/",
+    )
+
+    def invoice(invoice_id, invoice_date, invoice_status=CustomerInvoiceStatus.ISSUED):
+        issued = invoice_status == CustomerInvoiceStatus.ISSUED
+        return CustomerInvoice(
+            id=invoice_id,
+            organization_id=organization_id,
+            customer_id=customer.id,
+            invoice_number=invoice_id.upper(),
+            invoice_date=invoice_date,
+            due_date=date(2026, 2, 28),
+            currency_code="XAF",
+            subtotal=Decimal("100.00"),
+            tax_amount=Decimal("0.00"),
+            total_amount=Decimal("100.00"),
+            status=invoice_status,
+            issued_at=datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc) if issued else None,
+            issued_by=issuer.id if issued else None,
+            created_by=creator.id,
+            updated_by=issuer.id if issued else creator.id,
+        )
+
+    unlinked = invoice("close-ar-prov-unlinked", date(2026, 1, 10))
+    linked_draft = invoice("close-ar-prov-linked-draft", date(2026, 1, 11))
+    posted_outside = invoice("close-ar-prov-posted-outside", date(2026, 1, 12))
+    posted_inside = invoice("close-ar-prov-posted-inside", date(2026, 1, 13))
+    draft_invoice = invoice("close-ar-prov-draft-invoice", date(2026, 1, 14), CustomerInvoiceStatus.DRAFT)
+
+    def journal(journal_id, invoice_row, period, journal_status, entry_date=None):
+        posted = journal_status == JournalEntryStatus.POSTED
+        return JournalEntry(
+            id=journal_id,
+            organization_id=organization_id,
+            fiscal_period_id=period.id,
+            entry_date=entry_date or invoice_row.invoice_date,
+            reference=invoice_row.invoice_number,
+            description="Disposable AR provenance checklist journal fixture",
+            status=journal_status,
+            idempotency_key=f"customer-invoice:{invoice_row.id}:recognition:v1",
+            idempotency_hash="c" * 64,
+            created_by=journal_creator.id,
+            posted_at=datetime(2026, 1, 20, 10, 0) if posted else None,
+            posted_by=poster.id if posted else None,
+        )
+
+    draft_journal = journal("close-ar-prov-draft-journal", linked_draft, january, JournalEntryStatus.DRAFT)
+    outside_journal = journal(
+        "close-ar-prov-outside-journal",
+        posted_outside,
+        february,
+        JournalEntryStatus.POSTED,
+        entry_date=date(2026, 2, 12),
+    )
+    inside_journal = journal("close-ar-prov-inside-journal", posted_inside, january, JournalEntryStatus.POSTED)
+
+    db_session.add_all([
+        organization, creator, issuer, journal_creator, poster, customer, year, january, february,
+        receivable, revenue, unlinked, linked_draft, posted_outside, posted_inside, draft_invoice,
+        draft_journal, outside_journal, inside_journal,
+    ])
+    await db_session.flush()
+    db_session.add_all([
+        CustomerInvoiceJournalEntry(
+            id="close-ar-prov-link-draft",
+            organization_id=organization_id,
+            invoice_id=linked_draft.id,
+            journal_entry_id=draft_journal.id,
+            receivable_account_id=receivable.id,
+            revenue_account_id=revenue.id,
+            idempotency_key=draft_journal.idempotency_key,
+            request_hash="c" * 64,
+            created_by=journal_creator.id,
+        ),
+        CustomerInvoiceJournalEntry(
+            id="close-ar-prov-link-outside",
+            organization_id=organization_id,
+            invoice_id=posted_outside.id,
+            journal_entry_id=outside_journal.id,
+            receivable_account_id=receivable.id,
+            revenue_account_id=revenue.id,
+            idempotency_key=outside_journal.idempotency_key,
+            request_hash="c" * 64,
+            created_by=journal_creator.id,
+        ),
+        CustomerInvoiceJournalEntry(
+            id="close-ar-prov-link-inside",
+            organization_id=organization_id,
+            invoice_id=posted_inside.id,
+            journal_entry_id=inside_journal.id,
+            receivable_account_id=receivable.id,
+            revenue_account_id=revenue.id,
+            idempotency_key=inside_journal.idempotency_key,
+            request_hash="c" * 64,
+            created_by=journal_creator.id,
+        ),
+    ])
+    await db_session.commit()
+
+    checklist = await FiscalPeriodService(db_session).close_checklist(organization_id, january.id)
+    response = FiscalPeriodCloseChecklistResponse.model_validate(checklist)
+    checks = {check.code: check for check in response.checks}
+
+    assert checks["DRAFT_CUSTOMER_INVOICES"].count == 1
+    assert checks["ISSUED_CUSTOMER_INVOICES_WITHOUT_POSTED_JOURNAL"].count == 2
+    assert checks["ISSUED_CUSTOMER_INVOICES_POSTED_OUTSIDE_PERIOD"].count == 1
+    assert checks["ISSUED_CUSTOMER_INVOICES_WITHOUT_POSTED_JOURNAL"].blocks_close is False
+    assert checks["ISSUED_CUSTOMER_INVOICES_POSTED_OUTSIDE_PERIOD"].blocks_close is False
+    assert checks["ISSUED_CUSTOMER_INVOICES_WITHOUT_POSTED_JOURNAL"].scope == "ACCOUNTS_RECEIVABLE"
+    assert checks["ISSUED_CUSTOMER_INVOICES_POSTED_OUTSIDE_PERIOD"].scope == "ACCOUNTS_RECEIVABLE"
