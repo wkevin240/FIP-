@@ -21,6 +21,12 @@ def upgrade() -> None:
         "fiscal_period_close_runs",
         sa.Column("sequence_number", sa.Integer(), nullable=True),
     )
+    # The close-run register is append-only in normal operation. This
+    # migration backfills only the new sequencing metadata on existing rows.
+    op.execute(
+        "ALTER TABLE fiscal_period_close_runs "
+        "DISABLE TRIGGER trg_fiscal_period_close_runs_immutable"
+    )
     op.execute(
         """
         WITH ranked AS (
@@ -37,6 +43,10 @@ def upgrade() -> None:
           FROM ranked
          WHERE runs.id = ranked.id;
         """
+    )
+    op.execute(
+        "ALTER TABLE fiscal_period_close_runs "
+        "ENABLE TRIGGER trg_fiscal_period_close_runs_immutable"
     )
     op.alter_column(
         "fiscal_period_close_runs", "sequence_number", nullable=False
