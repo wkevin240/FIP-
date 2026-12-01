@@ -473,6 +473,8 @@ jobs:
           END;
           $fip$;
           SQL
+          pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
+          pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
           python -m app.db.runtime_role_preflight --format json --strict
 
       - name: Recreate pre-0060 legacy runtime ACL state and verify forward repair
