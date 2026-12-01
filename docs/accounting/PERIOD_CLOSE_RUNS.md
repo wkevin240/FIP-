@@ -47,7 +47,7 @@ them and provide a reason. Rejection is allowed with a mandatory reason.
 ## Persistence and database controls
 
 - fiscal_period_close_runs stores the immutable snapshot and provenance.
-- fiscal_period_close_run_events stores CREATED, APPROVED, REJECTED or STALE.
+- fiscal_period_close_run_events stores CREATED, APPROVED, REJECTED, STALE or CLOSED.
 - PostgreSQL creates the initial CREATED event in the same transaction as the
   run row.
 - The database enforces active tenant membership, creator/reviewer role
@@ -58,11 +58,45 @@ them and provide a reason. Rejection is allowed with a mandatory reason.
 - AuditLog events are appended in the same transaction as run creation and
   decisions.
 
-## Important boundary
+## Mandatory final close
 
-An APPROVED close run is an approval of the captured checklist snapshot. It
-does not close the fiscal period and does not replace close_period. The existing
-close endpoint continues to re-evaluate its general-ledger hard gates.
+An APPROVED run is necessary but not sufficient to close the period. The
+POST /api/v1/accounting/fiscal-periods/{period_id}/close operation now performs
+the final transition under the fiscal-period row lock:
+
+1. Select the latest close run for the period and require its latest event to
+   be APPROVED. A newer PENDING, REJECTED or STALE run prevents use of an older
+   approval.
+2. Verify the stored canonical snapshot against its SHA-256 and require the
+   current checklist version.
+3. Re-capture the complete AR/AP/Treasury-aware checklist while holding the
+   period lock and compare its digest with the approved digest.
+4. Require the ledger hard gate and any REVIEW acknowledgement to remain valid.
+5. Re-run the ledger close-readiness controls.
+6. Append the immutable CLOSED close-run event, change the period status and
+   append both audit records in the same transaction.
+
+The database requires a CLOSED event for the latest close run before an
+OPEN-to-CLOSED status transition. The event trigger requires the immediately
+preceding event to be APPROVED, the same approval request identifier, an active
+OWNER/ADMIN actor and the latest run for that period. Direct SQL status changes
+without a CLOSED event fail with SQLSTATE 23514. The application service is
+responsible for the canonical snapshot/hash and freshness revalidation; the
+database trigger independently enforces the approved-event and transition
+sequence.
+
+A snapshot changed after approval is refused at final close. The period remains
+OPEN and the approved run reports is_current=false; the operator must capture
+and independently approve a new run. After successful closure, the run reports
+status CLOSED and is_current=true. Reopening a period does not reactivate its
+old close run; a new run and independent approval are required for the next
+closure.
+
+Only OWNER/ADMIN may execute the close operation under the existing
+fiscal_period:close permission. ACCOUNTANT prepares the snapshot and MANAGER
+performs the independent decision. The closer's CLOSED event is separate from
+the approval event.
+
 
 AR source writes now participate in the period-lock protocol. At the
 application-service level, customer-invoice create/update/issue, customer-receipt
