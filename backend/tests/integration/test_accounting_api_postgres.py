@@ -199,6 +199,7 @@ async def test_journal_api_uses_migrated_postgres_contract() -> None:
             await transaction.rollback()
             await engine.dispose()
 
+
 @pytest.mark.asyncio
 async def test_journal_reversal_idempotency_is_bound_to_original_postgres() -> None:
     server = os.getenv("POSTGRES_SERVER")
