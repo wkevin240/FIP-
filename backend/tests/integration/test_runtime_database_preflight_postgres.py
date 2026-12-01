@@ -53,6 +53,11 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert report["summary"]["relations"] >= 2
                 assert "trigger_routines" in inventory
                 assert "event_trigger_routines" in inventory
+                assert not any(
+                    routine["return_type"] in {"trigger", "event_trigger"}
+                    and routine["executable_by_runtime"] is True
+                    for routine in inventory["routines"]
+                ), "runtime must not have EXECUTE on trigger-only entry points"
                 assert all(
                     trigger["can_insert"] or trigger["can_update"] or trigger["can_delete"] or trigger["can_truncate"]
                     for trigger in inventory["trigger_routines"]
