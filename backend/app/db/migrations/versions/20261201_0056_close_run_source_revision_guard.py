@@ -880,6 +880,41 @@ def downgrade() -> None:
         """
     )
 
+    # Restore the sequence trigger function from migration 0054 before
+    # dropping the source_revision column it no longer knows about.
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION fip_assign_fiscal_period_close_run_sequence()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            v_period_status text;
+        BEGIN
+            SELECT status::text
+              INTO v_period_status
+              FROM fiscal_periods
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.fiscal_period_id
+             FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Fiscal period for close run was not found'
+                    USING ERRCODE = '23503';
+            END IF;
+            IF v_period_status <> 'OPEN' THEN
+                RAISE EXCEPTION 'Close runs can only be created for OPEN fiscal periods'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            SELECT coalesce(max(sequence_number), 0) + 1
+              INTO NEW.sequence_number
+              FROM fiscal_period_close_runs
+             WHERE organization_id = NEW.organization_id
+               AND fiscal_period_id = NEW.fiscal_period_id;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+
     op.execute(
         """
         CREATE OR REPLACE FUNCTION fip_guard_customer_receipt_period_lock()
