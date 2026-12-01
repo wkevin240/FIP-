@@ -229,3 +229,28 @@ This closes the AR/AP reconciliation-writer gap for the current Treasury
 source model. The mandatory final-close gate described above now requires a
 current approved run under the period lock and records the CLOSED transition
 in the append-only close-run event stream.
+
+### Database-enforced close-run source revision fence
+
+Migration `20261201_0056` adds a monotonic `fiscal_periods.source_revision`
+counter. PostgreSQL source triggers advance it for date-scoped AR/AP/Treasury
+mutations and for general-ledger journals, journal lines, ledger postings,
+posted-journal reversal events, invoice-to-journal provenance links and period
+boundary edits. The close-run insert trigger captures the current revision
+while holding the period row lock.
+
+APPROVED and CLOSED event inserts now require the captured revision to equal
+the period's current revision. PostgreSQL also re-evaluates the hard general
+ledger gate (draft journals, pending reversal requests, source-line/posting
+reconciliation and trial-balance equality) before accepting either event and
+again before the period status changes to CLOSED. A mutation after snapshot
+capture therefore invalidates the run even when the checklist counts or
+canonical JSON happen to remain unchanged. The service records a terminal
+STALE event and returns HTTP 409 rather than using the old approval.
+
+The application still verifies the canonical SHA-256 snapshot and the complete
+AR/AP/Treasury checklist. The database revision fence is an additional
+concurrency/integrity control, not an OHADA or tax rule. The database owner
+and the trusted application database role remain privileged infrastructure
+boundaries; this guard specifically prevents a stale approved run from being
+closed through a direct event insert.
