@@ -102,6 +102,34 @@ def upgrade() -> None:
         """
     )
 
+    # Do not silently install the stronger guard over an already inconsistent
+    # historical pair. Existing reversals predate the maker-checker event stream,
+    # so validate their journal-line equivalence without inventing approval events.
+    op.execute(
+        """
+        DO $fip$
+        DECLARE
+            v_pair record;
+        BEGIN
+            FOR v_pair IN
+                SELECT organization_id, id AS original_journal_entry_id
+                  FROM journal_entries
+                 WHERE status::text = 'REVERSED'
+                UNION
+                SELECT organization_id, reversal_of_id AS original_journal_entry_id
+                  FROM journal_entries
+                 WHERE reversal_of_id IS NOT NULL
+            LOOP
+                PERFORM fip_assert_journal_reversal_pair_integrity(
+                    v_pair.organization_id,
+                    v_pair.original_journal_entry_id
+                );
+            END LOOP;
+        END;
+        $fip$;
+        """
+    )
+
     # Strengthen the existing deferred status constraint without changing its
     # trigger identity. This also protects legacy reversal pairs when either
     # side of the pair is subsequently transitioned.
