@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
+from app.schemas.accounting.fiscal_period import FiscalPeriodReopen
 from app.schemas.invoicing.customer_receipt import CustomerReceiptCreate
 from app.schemas.supplier_invoice import SupplierInvoiceCreate, SupplierInvoiceUpdate
 from app.schemas.supplier_payment import (
@@ -281,7 +282,6 @@ async def test_close_run_is_idempotent_maker_checker_and_database_immutable():
         ]
         assert closed_run.events[-1].actor_id == tenant["owner_id"]
 
-        from app.schemas.accounting.fiscal_period import FiscalPeriodReopen
 
         await FiscalPeriodService(session).reopen_period(
             tenant["organization_id"],
