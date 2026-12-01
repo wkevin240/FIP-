@@ -172,7 +172,7 @@ async def test_close_period_requires_balanced_ledger(db_session):
 
 
 @pytest.mark.asyncio
-async def test_close_period_transitions_only_after_controls_pass(db_session):
+async def test_close_period_requires_approved_close_run_even_when_ledger_controls_pass(db_session):
     organization_id = "org-3"
     db_session.add(Organization(id=organization_id, name=organization_id))
     year = FiscalYear(id="fy-3", organization_id=organization_id, name="2026", start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
@@ -212,8 +212,11 @@ async def test_close_period_transitions_only_after_controls_pass(db_session):
     assert readiness["pending_journal_reversal_requests"] == 0
     assert readiness["ready_to_close"] is True
 
-    closed = await FiscalPeriodService(db_session).close_period(organization_id, "p-3", "closer-1")
-    assert closed.status == FiscalPeriodStatus.CLOSED
+    with pytest.raises(HTTPException) as missing_approval:
+        await FiscalPeriodService(db_session).close_period(organization_id, "p-3", "closer-1")
+    assert missing_approval.value.status_code == 409
+    assert "approved close run" in missing_approval.value.detail.lower()
+    assert period.status == FiscalPeriodStatus.OPEN
 
 
 @pytest.mark.asyncio
