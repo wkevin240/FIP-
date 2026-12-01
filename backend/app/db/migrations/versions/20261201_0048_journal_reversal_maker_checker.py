@@ -232,12 +232,12 @@ def upgrade() -> None:
         CREATE OR REPLACE FUNCTION fip_reject_journal_reversal_event_truncate()
         RETURNS trigger
         LANGUAGE plpgsql
-        AS $
+        AS $fip$
         BEGIN
             RAISE EXCEPTION 'Journal reversal events are append-only; TRUNCATE is not permitted'
                 USING ERRCODE = '55000';
         END;
-        $;
+        $fip$;
         """
     )
     op.execute(
