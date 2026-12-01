@@ -578,7 +578,7 @@ async def test_close_refuses_an_approved_snapshot_that_changes_before_final_clos
                 tenant["organization_id"], tenant["period_id"], tenant["owner_id"]
             )
         assert stale.value.status_code == 409
-        assert "snapshot is stale" in stale.value.detail.lower()
+        assert "source data changed after approval" in stale.value.detail.lower()
 
         current = await close_service.get(
             tenant["organization_id"], tenant["period_id"], run.id
@@ -1675,76 +1675,46 @@ async def test_database_rejects_close_event_after_source_revision_and_ledger_gat
         assert period_status == "OPEN"
 
 @pytest.mark.asyncio
-async def test_source_revision_invalidates_unchanged_snapshot_and_guards_bank_updates_after_close():
+async def test_source_revision_invalidates_unchanged_snapshot_and_guards_supplier_invoice_mutations_after_close():
     async with postgres_session() as session:
         if session is None:
             pytest.skip("PostgreSQL integration environment is not configured")
         tenant = await create_tenant(session)
         organization_id = tenant["organization_id"]
-        suffix = uuid4().hex
-        ledger_account_id = f"close-run-revision-bank-ledger-{suffix}"
-        bank_account_id = f"close-run-revision-bank-account-{suffix}"
+        supplier_id = f"close-run-revision-supplier-{uuid4().hex}"
 
         await session.execute(
             text(
                 """
-                INSERT INTO accounts (
-                    id, organization_id, code, name, is_active, account_type, level, path
+                INSERT INTO suppliers (
+                    id, organization_id, code, legal_name, is_active, created_by, updated_by
                 ) VALUES (
-                    :id, :organization_id, :code, 'Close-run revision bank ledger',
-                    TRUE, 'ASSET', 1, '/BANK/'
+                    :id, :organization_id, :code, 'Close-run revision supplier',
+                    TRUE, :actor_id, :actor_id
                 )
                 """
             ),
             {
-                "id": ledger_account_id,
+                "id": supplier_id,
                 "organization_id": organization_id,
-                "code": f"R{suffix[:10].upper()}",
+                "code": f"R{uuid4().hex[:12].upper()}",
+                "actor_id": tenant["creator_id"],
             },
         )
-        await session.execute(
-            text(
-                """
-                INSERT INTO treasury_bank_accounts (
-                    id, organization_id, ledger_account_id, bank_name, account_name,
-                    currency_code, is_active, created_by
-                ) VALUES (
-                    :id, :organization_id, :ledger_account_id, 'Integration bank',
-                    'Revision fence account', 'XAF', TRUE, :created_by
-                )
-                """
-            ),
-            {
-                "id": bank_account_id,
-                "organization_id": organization_id,
-                "ledger_account_id": ledger_account_id,
-                "created_by": tenant["creator_id"],
-            },
-        )
-
-        statement = (
-            "external_id,transaction_date,value_date,amount,description,reference\n"
-            "REVISION-FENCE-1,2026-12-10,,100.00,Original description,REVISION-FENCE-1\n"
-        ).encode("utf-8")
-        imported = await BankStatementImportService(session).import_csv(
+        invoice = await SupplierInvoiceService(session).create(
             organization_id,
             tenant["creator_id"],
-            bank_account_id,
-            f"revision-fence-import-{suffix}",
-            "revision-fence.csv",
-            statement,
-        )
-        transaction_id = await session.scalar(
-            text(
-                """
-                SELECT id FROM bank_transactions
-                 WHERE organization_id = :org
-                   AND source_import_id = :import_id
-                """
+            SupplierInvoiceCreate(
+                supplier_id=supplier_id,
+                invoice_number=f"AP-REVISION-{uuid4().hex[:10]}",
+                invoice_date=date(2026, 12, 10),
+                due_date=date(2026, 12, 25),
+                currency_code="XAF",
+                subtotal=Decimal("100.00"),
+                tax_amount=Decimal("0.00"),
+                total_amount=Decimal("100.00"),
             ),
-            {"org": organization_id, "import_id": imported["id"]},
         )
-        assert transaction_id is not None
 
         close_service = FiscalPeriodCloseRunService(session)
         run = await close_service.create(
@@ -1755,19 +1725,19 @@ async def test_source_revision_invalidates_unchanged_snapshot_and_guards_bank_up
         )
         assert run.source_revision is not None
 
-        # The description is not part of the close checklist, so its canonical
-        # digest remains identical. The source revision must still invalidate
-        # the approval candidate.
+        # Description is not part of the close checklist. This mutation must
+        # invalidate the run through source_revision even though its digest
+        # remains byte-for-byte identical.
         await session.execute(
             text(
                 """
-                UPDATE bank_transactions
+                UPDATE supplier_invoices
                    SET description = 'Corrected source description'
                  WHERE organization_id = :org
-                   AND id = :transaction_id
+                   AND id = :invoice_id
                 """
             ),
-            {"org": organization_id, "transaction_id": transaction_id},
+            {"org": organization_id, "invoice_id": invoice.id},
         )
         current_revision = await session.scalar(
             text(
@@ -1830,20 +1800,20 @@ async def test_source_revision_invalidates_unchanged_snapshot_and_guards_bank_up
 
         for statement_sql in (
             """
-            UPDATE bank_transactions
+            UPDATE supplier_invoices
                SET description = 'Post-close direct mutation'
-             WHERE organization_id = :org AND id = :transaction_id
+             WHERE organization_id = :org AND id = :invoice_id
             """,
             """
-            DELETE FROM bank_transactions
-             WHERE organization_id = :org AND id = :transaction_id
+            DELETE FROM supplier_invoices
+             WHERE organization_id = :org AND id = :invoice_id
             """,
         ):
             with pytest.raises(DBAPIError) as blocked:
                 async with session.begin_nested():
                     await session.execute(
                         text(statement_sql),
-                        {"org": organization_id, "transaction_id": transaction_id},
+                        {"org": organization_id, "invoice_id": invoice.id},
                     )
             assert getattr(blocked.value.orig, "sqlstate", None) == "23514"
 
