@@ -21,6 +21,9 @@ from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.invoicing.customer_invoice_repository import CustomerInvoiceRepository
 from app.schemas.accounting.journal_entry import JournalEntryCreate, JournalEntryLineCreate
 from app.services.accounting.journal_entry_service import JournalEntryService
+from app.services.accounting.fiscal_period_mutation_lock import (
+    lock_open_fiscal_periods_for_dates,
+)
 from app.schemas.invoicing.customer_invoice import (
     CustomerInvoiceAccountingEntryCreate,
     CustomerInvoiceAccountingEntryVoidDecision,
@@ -156,6 +159,9 @@ class CustomerInvoiceService:
         if not customer.is_active:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cannot invoice an inactive customer")
 
+        await lock_open_fiscal_periods_for_dates(
+            self.session, organization_id, [data.invoice_date]
+        )
         invoice = CustomerInvoice(
             organization_id=organization_id,
             customer_id=data.customer_id,
@@ -182,13 +188,28 @@ class CustomerInvoiceService:
         actor_id: str,
         data: CustomerInvoiceUpdate,
     ) -> CustomerInvoice:
+        invoice_date_snapshot = await self.session.scalar(
+            select(CustomerInvoice.invoice_date).where(
+                CustomerInvoice.organization_id == organization_id,
+                CustomerInvoice.id == invoice_id,
+            )
+        )
+        if invoice_date_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        changes = data.model_dump(exclude_unset=True)
+        await lock_open_fiscal_periods_for_dates(
+            self.session,
+            organization_id,
+            [invoice_date_snapshot, changes.get("invoice_date", invoice_date_snapshot)],
+        )
         invoice = await self.repository.get_for_update(organization_id, invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        if invoice.invoice_date != invoice_date_snapshot:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Customer invoice date changed concurrently; retry the update")
         if invoice.status != CustomerInvoiceStatus.DRAFT:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only draft invoices can be updated")
 
-        changes = data.model_dump(exclude_unset=True)
         if not changes:
             return invoice
         if any(value is None for value in changes.values()):
@@ -217,9 +238,22 @@ class CustomerInvoiceService:
         return invoice
 
     async def issue(self, organization_id: str, invoice_id: str, actor_id: str) -> CustomerInvoice:
+        invoice_date_snapshot = await self.session.scalar(
+            select(CustomerInvoice.invoice_date).where(
+                CustomerInvoice.organization_id == organization_id,
+                CustomerInvoice.id == invoice_id,
+            )
+        )
+        if invoice_date_snapshot is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        await lock_open_fiscal_periods_for_dates(
+            self.session, organization_id, [invoice_date_snapshot]
+        )
         invoice = await self.repository.get_for_update(organization_id, invoice_id)
         if invoice is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer invoice not found")
+        if invoice.invoice_date != invoice_date_snapshot:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Customer invoice date changed concurrently; retry the issue")
         if invoice.status != CustomerInvoiceStatus.DRAFT:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only draft invoices can be issued")
         if invoice.created_by == actor_id:
