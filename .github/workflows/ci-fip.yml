@@ -572,6 +572,44 @@ jobs:
           END;
           $fip$;
           SQL
+          # A runtime login must not inherit the former fip_user role. The
+          # migration must fail before changing the Alembic revision; remove
+          # the temporary membership and prove the same upgrade then succeeds.
+          PGPASSWORD=ci-only-database-password psql -h localhost -U postgres -d fip_quoted_role_db \
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'GRANT fip_user TO %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          SQL
+          if alembic upgrade head > /tmp/fip-legacy-role-membership.log 2>&1; then
+            cat /tmp/fip-legacy-role-membership.log
+            echo "Expected migration 0060 to reject runtime membership in fip_user"
+            exit 1
+          fi
+          if ! grep -Fq "Configured API runtime role inherits legacy fip_user privileges" /tmp/fip-legacy-role-membership.log; then
+            cat /tmp/fip-legacy-role-membership.log
+            echo "Migration failed for an unexpected reason"
+            exit 1
+          fi
+          test "$(PGPASSWORD=ci-only-database-password psql -h localhost -U postgres -d fip_quoted_role_db -Atqc 'SELECT version_num FROM alembic_version')" = "20261201_0059"
+          PGPASSWORD=ci-only-database-password psql -h localhost -U postgres -d fip_quoted_role_db \
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'REVOKE fip_user FROM %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          SQL
           alembic upgrade head
           pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
           pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
