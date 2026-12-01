@@ -115,13 +115,13 @@ remaining serialization work.
 
 ## AR source-mutation serialization
 
-Customer-invoice insert, update and delete at the database boundary, plus
-create, update and issue in the service; customer-receipt creation; receipt
-allocation; and allocation reversal now lock the configured fiscal period
-covering the affected invoice or receipt date. PostgreSQL triggers enforce the
-same OPEN-period requirement for direct writes, including writes that bypass
-the application services. Exact allocation retries remain read-only and can
-return the already-persisted allocation without attempting a new mutation.
+Application services acquire the configured fiscal-period lock before
+customer-invoice create/update/issue, customer-receipt creation, receipt
+allocation and allocation reversal. PostgreSQL BEFORE triggers enforce the
+same OPEN-period requirement for customer-invoice INSERT/UPDATE/DELETE and
+receipt/allocation/reversal INSERTs, including direct SQL writes that bypass
+the services. Exact allocation retries remain read-only and can return the
+already-persisted allocation without attempting a new mutation.
 
 This is not yet a complete period-close write barrier: AP and Treasury source
 mutations are the next domains to align. Source dates outside configured fiscal

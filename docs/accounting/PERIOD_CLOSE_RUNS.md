@@ -64,14 +64,15 @@ An APPROVED close run is an approval of the captured checklist snapshot. It
 does not close the fiscal period and does not replace close_period. The existing
 close endpoint continues to re-evaluate its general-ledger hard gates.
 
-AR source writes now participate in the period-lock protocol. Customer-invoice
-insert/update/delete operations at PostgreSQL level and create/update/issue
-operations in the application service, customer-receipt creation, receipt allocation
-and allocation reversal acquire the relevant configured fiscal-period row
-lock in the application service. PostgreSQL BEFORE triggers repeat the
-open-period guard for direct SQL writes to the same source tables. An AR
-mutation touching a configured CLOSED period is rejected. The service locks
-periods in chronological order before locking the invoice or receipt rows.
+AR source writes now participate in the period-lock protocol. At the
+application-service level, customer-invoice create/update/issue, customer-receipt
+creation, receipt allocation and allocation reversal acquire the relevant
+configured fiscal-period row lock before source-row locks. At the database
+level, PostgreSQL BEFORE triggers guard customer-invoice INSERT/UPDATE/DELETE
+and receipt/allocation/reversal INSERTs, including direct SQL writes that
+bypass the application services. An AR mutation touching a configured CLOSED
+period is rejected. The service locks periods in chronological order before
+locking invoice or receipt rows.
 
 This is a domain-scoped increment, not a complete close barrier. AP invoice and
 payment mutations, customer-receipt and supplier-payment bank-reconciliation
