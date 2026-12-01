@@ -96,6 +96,13 @@ The deployment must ensure that existing application objects are owned by
 object ownership and ACLs before transferring ownership; do not blindly run a
 broad `REASSIGN OWNED` in a database that contains unrelated objects.
 
+For an existing dedicated FIP database, provision runtime grants on the
+already-created application tables and sequences only after reviewing the
+per-table contract. Do not apply broad grants to a shared database. The
+close-run register is a deliberate exception: its ACL must remain
+SELECT/INSERT only, so any bulk DML grant must be followed by explicit revokes
+on both close-run tables.
+
 Migration-created close-run tables explicitly grant SELECT/INSERT to
 `fip_user` and revoke UPDATE/DELETE/TRUNCATE. Those ACLs are effective only
 when `fip_user` is not the owner and cannot assume the owner role. Column-level
@@ -108,9 +115,13 @@ triggers remain a second line of defense for privileged maintenance sessions.
 - Alembic connection: `POSTGRES_MIGRATION_USER=fip_migrator` and
   `POSTGRES_MIGRATION_PASSWORD`.
 - Both use the same server, port and database settings.
-- In `ENVIRONMENT=production`, the settings model requires a distinct
-  migration user and password. Alembic uses the migration URI; the API engine
-  continues to use the runtime URI.
+- The production API process requires only the runtime credentials.
+  Do not provide migration credentials to the API deployment when migrations
+  run as a separate release job.
+- Alembic resolves `migration_async_database_uri` and fails closed in
+  production if either migration credential is absent. The migration job must
+  provide both credentials, and the migration login must differ from
+  `POSTGRES_USER`.
 
 Keep migration credentials out of the API deployment if migrations run in a
 separate release job. In that deployment model, only the migration job
