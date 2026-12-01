@@ -52,20 +52,35 @@ async def test_supplier_postgres_constraints_and_index_are_deployed() -> None:
             assert definitions[name]["contype"] == constraint_type
             assert definitions[name]["convalidated"] is True
 
+        # information_schema.key_column_usage hides constraints on tables the
+        # runtime role does not own. Read PostgreSQL's public catalog instead.
         foreign_keys = await connection.fetch(
             """
-            SELECT kcu.column_name, ccu.table_name AS referenced_table, ccu.column_name AS referenced_column
-            FROM information_schema.table_constraints AS tc
-            JOIN information_schema.key_column_usage AS kcu
-              ON tc.constraint_schema = kcu.constraint_schema
-             AND tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema = kcu.table_schema
-             AND tc.table_name = kcu.table_name
-            JOIN information_schema.constraint_column_usage AS ccu
-              ON tc.constraint_schema = ccu.constraint_schema
-             AND tc.constraint_name = ccu.constraint_name
-            WHERE tc.table_schema = 'public' AND tc.table_name = 'suppliers'
-              AND tc.constraint_type = 'FOREIGN KEY'
+            SELECT source_attribute.attname AS column_name,
+                   target_relation.relname AS referenced_table,
+                   target_attribute.attname AS referenced_column
+              FROM pg_constraint AS constraint_row
+              JOIN pg_class AS source_relation
+                ON source_relation.oid = constraint_row.conrelid
+              JOIN pg_namespace AS source_namespace
+                ON source_namespace.oid = source_relation.relnamespace
+              JOIN pg_class AS target_relation
+                ON target_relation.oid = constraint_row.confrelid
+              JOIN LATERAL unnest(constraint_row.conkey)
+                   WITH ORDINALITY AS source_key(attnum, position) ON TRUE
+              JOIN LATERAL unnest(constraint_row.confkey)
+                   WITH ORDINALITY AS target_key(attnum, position)
+                ON target_key.position = source_key.position
+              JOIN pg_attribute AS source_attribute
+                ON source_attribute.attrelid = source_relation.oid
+               AND source_attribute.attnum = source_key.attnum
+              JOIN pg_attribute AS target_attribute
+                ON target_attribute.attrelid = target_relation.oid
+               AND target_attribute.attnum = target_key.attnum
+             WHERE constraint_row.contype = 'f'
+               AND source_namespace.nspname = 'public'
+               AND source_relation.relname = 'suppliers'
+             ORDER BY source_attribute.attnum
             """
         )
         assert {
