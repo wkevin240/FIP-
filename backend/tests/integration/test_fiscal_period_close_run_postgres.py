@@ -666,6 +666,7 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
                 total_amount=Decimal("100.00"),
             ),
         )
+        approved_invoice_id = approved_invoice.id
         await invoice_service.approve(organization_id, approved_invoice_id, reviewer_id)
 
         payment_service = SupplierPaymentService(session)
@@ -688,7 +689,7 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
             creator_id,
             payment_one["id"],
             SupplierPaymentAllocationCreate(
-                invoice_id=approved_invoice.id,
+                invoice_id=approved_invoice_id,
                 amount=Decimal("10.00"),
             ),
             allocation_key,
@@ -741,7 +742,6 @@ async def test_ap_source_mutations_are_serialized_with_period_close_and_closed_p
             ),
         )
         draft_invoice_id = draft_invoice.id
-        approved_invoice_id = approved_invoice.id
 
         with pytest.raises(HTTPException) as stale:
             await close_service.decide(
