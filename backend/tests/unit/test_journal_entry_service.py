@@ -418,6 +418,8 @@ async def test_reversal_idempotency_key_is_bound_to_original_journal(db_session)
 
     first = await create_and_post("reversal-source-first", "First posted source")
     second = await create_and_post("reversal-source-second", "Second posted source")
+    first_id = first.id
+    second_id = second.id
     shared_reversal = JournalEntryReverse(
         idempotency_key="shared-reversal-idempotency-key",
         description="Controlled correction",
