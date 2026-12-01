@@ -219,7 +219,13 @@ global PUBLIC EXECUTE grant. The migration also revokes PUBLIC EXECUTE from
 all trigger entry points owned by the migration login and the seven
 non-trigger helper routines called by invoker-context database triggers. The
 API receives no EXECUTE grant on trigger entry points; it receives EXECUTE only
-on those seven helper signatures. Existing triggers continue to fire under
+on those seven helper signatures. The target role is passed from the API's
+`POSTGRES_USER` setting through Alembic's environment configuration and is
+quoted as a PostgreSQL identifier; it is not hard-coded to a particular role
+name. The migration fails closed if that runtime role is missing, equals the
+migration identity, or has elevated role attributes. CI deliberately uses the
+non-default name `fip_runtime_ci` so a regression to a hard-coded role is
+exercised by the full PostgreSQL suite. Existing triggers continue to fire under
 the runtime role, as exercised by the PostgreSQL integration suites. The
 migration does not grant EXECUTE broadly on all routines. The Python service, API and
 repository layers were inspected for direct calls to these helpers; no direct
