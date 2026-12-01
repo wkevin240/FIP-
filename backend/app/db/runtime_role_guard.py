@@ -80,7 +80,8 @@ async def assert_runtime_database_role(
                  ORDER BY role.rolname
                 """
             )
-        ).mappings().all()
+        )
+    ).mappings().all()
     if dangerous_memberships:
         violations.append(
             "runtime role is a member of privileged roles: "
