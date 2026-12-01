@@ -365,6 +365,13 @@ async def test_journal_reversal_requires_approval_and_blocks_period_close_postgr
                 }
                 decision_reason = "Independent approval of the requested reversal"
 
+                manager_request_forbidden = await client.post(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests",
+                    headers=manager_headers,
+                    json={"reason": "Managers decide but do not request"},
+                )
+                assert manager_request_forbidden.status_code == 403
+
                 first_request = await client.post(
                     f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests",
                     headers=owner_headers,
@@ -373,11 +380,40 @@ async def test_journal_reversal_requires_approval_and_blocks_period_close_postgr
                 assert first_request.status_code == 201, first_request.text
                 first_request_id = first_request.json()["request_id"]
 
+                request_retry = await client.post(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests",
+                    headers=owner_headers,
+                    json={"reason": "Correct the first posted journal"},
+                )
+                assert request_retry.status_code == 201, request_retry.text
+                assert request_retry.json()["id"] == first_request.json()["id"]
+
                 first_decision_payload = {
                     "approve": True,
                     "reason": decision_reason,
                     "reversal": reversal_payload,
                 }
+                requester_decision_forbidden = await client.post(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests/{first_request_id}/decision",
+                    headers=owner_headers,
+                    json=first_decision_payload,
+                )
+                assert requester_decision_forbidden.status_code == 403
+
+                creator_decision_forbidden = await client.post(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests/{first_request_id}/decision",
+                    headers=creator_headers,
+                    json=first_decision_payload,
+                )
+                assert creator_decision_forbidden.status_code == 403
+
+                reverse_while_pending = await client.post(
+                    f"/api/v1/accounting/journal-entries/{first_original_id}/reverse",
+                    headers=owner_headers,
+                    json={**reversal_payload, "request_id": first_request_id},
+                )
+                assert reverse_while_pending.status_code == 409
+
                 first_decision = await client.post(
                     f"/api/v1/accounting/journal-entries/{first_original_id}/reversal-requests/{first_request_id}/decision",
                     headers=manager_headers,
@@ -396,6 +432,13 @@ async def test_journal_reversal_requires_approval_and_blocks_period_close_postgr
                 )
                 assert same_source_retry.status_code == 200, same_source_retry.text
                 assert same_source_retry.json()["reversal"]["id"] == reversal_id
+
+                second_manager_request_forbidden = await client.post(
+                    f"/api/v1/accounting/journal-entries/{second_original_id}/reversal-requests",
+                    headers=manager_headers,
+                    json={"reason": "Manager cannot initiate a reversal"},
+                )
+                assert second_manager_request_forbidden.status_code == 403
 
                 different_source_request = await client.post(
                     f"/api/v1/accounting/journal-entries/{second_original_id}/reversal-requests",
