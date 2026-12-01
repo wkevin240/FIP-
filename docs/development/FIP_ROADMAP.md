@@ -307,9 +307,9 @@ SQL event/link inserts rejected with SQLSTATE 23514.
 
 This closes the AR/AP reconciliation-event and ledger-link source-mutation
 gap for configured periods. Dates outside configured periods remain outside
-the protocol. An approved close run is still not a mandatory close gate; the
-final close command must revalidate a current approved run under the period
-lock. No OHADA/SYSCOHADA or tax treatment is introduced.
+the protocol. The subsequent mandatory-close increment below now requires a
+current approved run under the period lock. No OHADA/SYSCOHADA or tax treatment
+is introduced.
 
 
 ### Mandatory approved period close — PR increment
@@ -325,8 +325,9 @@ transaction as the OPEN-to-CLOSED status transition and both audit records.
 PostgreSQL rejects a direct status transition unless the latest close run has
 a CLOSED event; the event guard requires the immediately preceding APPROVED
 event, the same approval request ID, the latest run and an active OWNER/ADMIN
-closer. A snapshot that changes after approval is refused and remains
-is_current=false; a new run and independent approval are required.
+closer. A snapshot that changes after approval is refused, records a terminal
+STALE event and remains is_current=false; a new run and independent approval
+are required. Direct insertion of a CLOSED period is rejected.
 Reopening does not reactivate the previous close run.
 Historical CLOSED runs remain readable but are not reported current after a later reopen/re-close cycle.
 This mandatory-close increment supersedes the earlier roadmap notes above that described the approved run as non-mandatory while AR/AP/Treasury source locks were incomplete.
