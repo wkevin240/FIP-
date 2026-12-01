@@ -579,6 +579,8 @@ def upgrade() -> None:
                     ON posting.organization_id = p_organization_id
                    AND posting.journal_entry_id = journal.id
                    AND posting.journal_entry_line_id = line.id
+                   AND posting.fiscal_period_id = p_period_id
+                   AND posting.posting_date BETWEEN v_start_date AND v_end_date
                  WHERE journal.fiscal_period_id = p_period_id
                    AND journal.entry_date BETWEEN v_start_date AND v_end_date
                    AND journal.status::text IN ('POSTED', 'REVERSED')
