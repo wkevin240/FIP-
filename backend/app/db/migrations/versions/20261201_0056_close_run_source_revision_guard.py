@@ -30,6 +30,11 @@ def upgrade() -> None:
         "fiscal_period_close_runs",
         "source_revision IS NULL OR source_revision >= 0",
     )
+    op.create_check_constraint(
+        "ck_fiscal_periods_source_revision_nonnegative",
+        "fiscal_periods",
+        "source_revision >= 0",
+    )
 
     # Existing date-based AR/AP/Treasury guards already serialize on the period.
     # Make each successful source mutation advance the period's monotonic fence.
@@ -382,6 +387,59 @@ def upgrade() -> None:
         CREATE TRIGGER trg_00_fiscal_period_metadata_source_revision
         BEFORE UPDATE OF start_date, end_date, fiscal_year_id ON fiscal_periods
         FOR EACH ROW EXECUTE FUNCTION fip_bump_fiscal_period_metadata_revision();
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION fip_guard_fiscal_period_source_revision_monotonic()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $
+        BEGIN
+            IF NEW.source_revision < OLD.source_revision THEN
+                RAISE EXCEPTION 'Fiscal-period source revision cannot move backwards'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_00_fiscal_period_source_revision_monotonic
+        BEFORE UPDATE OF source_revision ON fiscal_periods
+        FOR EACH ROW EXECUTE FUNCTION fip_guard_fiscal_period_source_revision_monotonic();
+        """
+    )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION fip_guard_account_organization_with_ledger()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $
+        BEGIN
+            IF NEW.organization_id IS DISTINCT FROM OLD.organization_id
+               AND EXISTS (
+                   SELECT 1
+                     FROM ledger_postings
+                    WHERE account_id = OLD.id
+               ) THEN
+                RAISE EXCEPTION 'An account referenced by ledger postings cannot move between organizations'
+                    USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END;
+        $;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_00_account_ledger_tenant_immutable
+        BEFORE UPDATE OF organization_id ON accounts
+        FOR EACH ROW EXECUTE FUNCTION fip_guard_account_organization_with_ledger();
         """
     )
 
@@ -810,6 +868,14 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION IF EXISTS fip_guard_close_run_source_revision()")
     op.execute("DROP FUNCTION IF EXISTS fip_period_ledger_gate_passed(text, text)")
     op.execute(
+        "DROP TRIGGER IF EXISTS trg_00_account_ledger_tenant_immutable ON accounts"
+    )
+    op.execute("DROP FUNCTION IF EXISTS fip_guard_account_organization_with_ledger()")
+    op.execute(
+        "DROP TRIGGER IF EXISTS trg_00_fiscal_period_source_revision_monotonic ON fiscal_periods"
+    )
+    op.execute("DROP FUNCTION IF EXISTS fip_guard_fiscal_period_source_revision_monotonic()")
+    op.execute(
         "DROP TRIGGER IF EXISTS trg_00_fiscal_period_metadata_source_revision ON fiscal_periods"
     )
     op.execute("DROP FUNCTION IF EXISTS fip_bump_fiscal_period_metadata_revision()")
@@ -987,6 +1053,11 @@ def downgrade() -> None:
     op.drop_constraint(
         "ck_fiscal_period_close_runs_source_revision_nonnegative",
         "fiscal_period_close_runs",
+        type_="check",
+    )
+    op.drop_constraint(
+        "ck_fiscal_periods_source_revision_nonnegative",
+        "fiscal_periods",
         type_="check",
     )
     op.drop_column("fiscal_period_close_runs", "source_revision")
