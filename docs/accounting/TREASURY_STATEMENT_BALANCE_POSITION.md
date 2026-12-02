@@ -23,9 +23,10 @@ Les statuts sont :
 - \`NO_IMPORTED_STATEMENT\` : aucun lot exploitable n'existe pour le compte.
 - \`BALANCE_NOT_PROVIDED\` : le dernier lot est CSV_V1 ou ne porte pas de solde de clôture.
 - \`AMBIGUOUS_LATEST_STATEMENT\` : plusieurs contenus différents partagent la dernière date de transaction.
+- `SOURCE_EVIDENCE_UNAVAILABLE` : le dernier lot CSV_V2 porte un solde de clôture, mais le fichier source n'est pas conservé en base.
 - \`BALANCE_AVAILABLE\` : un seul contenu distinct est présent à la dernière date et le lot est CSV_V2 avec un solde de clôture.
 
-Le champ \`reported_closing_balance\` est renseigné uniquement pour \`BALANCE_AVAILABLE\`. Les références du lot candidat et son hash SHA-256 permettent de retrouver la preuve source.
+Le champ \`reported_closing_balance\` est renseigné uniquement pour \`BALANCE_AVAILABLE\`. Le champ `candidate_source_available` indique si les octets du fichier source sont encore conservés. Un hash stocké sans fichier conservé ne suffit pas à publier le solde : le compte reçoit `SOURCE_EVIDENCE_UNAVAILABLE` et le montant reste `null`. Les références du lot candidat et son hash SHA-256 permettent de retrouver la preuve source lorsqu'elle est conservée. Cet endpoint contrôle la présence déclarée des octets via `source_size_bytes` ; il ne relit pas ni ne recalcule le SHA-256 du fichier.
 
 ## Totaux et couverture
 
@@ -37,7 +38,7 @@ La couverture globale est complète uniquement si l'organisation possède au moi
 
 ## Limites explicites
 
-- L'import est une preuve de provenance fournie par l'opérateur. Le hash garantit l'intégrité des octets conservés, pas l'origine bancaire.
+- L'import est une preuve de provenance fournie par l'opérateur. La présence du fichier source ne prouve pas son origine bancaire. Le hash permet de contrôler l'intégrité seulement s'il est recalculé sur les octets conservés et comparé à la valeur stockée ; cet endpoint ne réalise pas ce recalcul.
 - La date exposée est la date de transaction de la dernière ligne source, pas une date officielle de relevé ni une garantie d'exhaustivité de la période.
 - Une absence de relevé plus récent ne prouve pas que le solde est actuel.
 - Les soldes rapportés ne sont pas rapprochés automatiquement avec le grand livre.
