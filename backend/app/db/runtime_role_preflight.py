@@ -29,6 +29,24 @@ PROTECTED_TABLES = (
     "fiscal_period_close_run_events",
 )
 
+# pg_trigger.tgtype bit flags documented by PostgreSQL.
+_TRIGGER_ROW = 1
+_TRIGGER_BEFORE = 2
+_TRIGGER_DELETE = 8
+_TRIGGER_UPDATE = 16
+_TRIGGER_TRUNCATE = 32
+
+TREASURY_SOURCE_GUARD_TRIGGERS = (
+    ("treasury_bank_accounts", "trg_treasury_bank_account_config", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
+    ("bank_statement_imports", "trg_bank_imports_immutable", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
+    ("bank_transactions", "trg_bank_transactions_immutable", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
+    ("bank_statement_import_lines", "trg_bank_import_lines_immutable", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
+    ("treasury_bank_accounts", "trg_treasury_bank_accounts_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
+    ("bank_statement_imports", "trg_bank_statement_imports_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
+    ("bank_transactions", "trg_bank_transactions_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
+    ("bank_statement_import_lines", "trg_bank_statement_import_lines_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
+)
+
 
 async def _fetch_rows(
     connection: AsyncConnection | AsyncSession,
@@ -413,6 +431,32 @@ async def collect_runtime_database_inventory(
         },
     )
 
+    treasury_source_guard_triggers = await _fetch_rows(
+        connection,
+        """
+        SELECT namespace.nspname AS table_schema,
+               relation.relname AS table_name,
+               trigger_row.tgname AS trigger_name,
+               trigger_row.tgenabled AS enabled_mode,
+               trigger_row.tgtype::int AS trigger_type,
+               trigger_row.tgisinternal AS is_internal
+          FROM pg_trigger AS trigger_row
+          JOIN pg_class AS relation
+            ON relation.oid = trigger_row.tgrelid
+          JOIN pg_namespace AS namespace
+            ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname = 'public'
+           AND relation.relname IN (
+               'treasury_bank_accounts',
+               'bank_statement_imports',
+               'bank_transactions',
+               'bank_statement_import_lines'
+           )
+           AND NOT trigger_row.tgisinternal
+         ORDER BY relation.relname, trigger_row.tgname
+        """,
+    )
+
     return {
         "expected_role": expected_role,
         "role": role_rows[0],
@@ -429,6 +473,7 @@ async def collect_runtime_database_inventory(
         "default_privileges": default_privileges,
         "default_function_privileges": default_function_privileges,
         "protected_tables": protected_tables,
+        "treasury_source_guard_triggers": treasury_source_guard_triggers,
     }
 
 
@@ -875,6 +920,39 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 object_name=table_name,
             )
 
+    treasury_guard_rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in inventory.get("treasury_source_guard_triggers", [])
+    }
+    for table_name, trigger_name, required_type in TREASURY_SOURCE_GUARD_TRIGGERS:
+        object_name = f"public.{table_name}.{trigger_name}"
+        trigger = treasury_guard_rows.get((table_name, trigger_name))
+        if trigger is None:
+            add(
+                "TREASURY_SOURCE_GUARD_MISSING",
+                "A required immutable Treasury source trigger is missing",
+                object_name=object_name,
+            )
+            continue
+
+        if trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "TREASURY_SOURCE_GUARD_NOT_ENABLED",
+                "A required Treasury source trigger is disabled or only enabled for replica sessions",
+                object_name=object_name,
+            )
+
+        try:
+            actual_type = int(trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            actual_type = 0
+        if actual_type & required_type != required_type:
+            add(
+                "TREASURY_SOURCE_GUARD_DEFINITION_MISMATCH",
+                "A required Treasury source trigger no longer covers its expected BEFORE row mutation or statement TRUNCATE event",
+                object_name=object_name,
+            )
+
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
     status = "FAIL" if critical_count else "PASS_WITH_WARNINGS" if warning_count else "PASS"
@@ -903,6 +981,11 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             "default_function_execute_grants": len(inventory.get("default_function_privileges", [])),
             "runtime_reachable_triggers": len(inventory.get("trigger_routines", [])),
             "enabled_event_triggers": len(inventory.get("event_trigger_routines", [])),
+            "treasury_source_guard_triggers": sum(
+                1
+                for table_name, trigger_name, _ in TREASURY_SOURCE_GUARD_TRIGGERS
+                if (table_name, trigger_name) in treasury_guard_rows
+            ),
         },
         "findings": findings,
     }
@@ -949,7 +1032,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["extensions"]} extensions, '
             f'{summary["default_function_execute_grants"]} future function EXECUTE grants, '
             f'{summary["runtime_reachable_triggers"]} runtime-reachable table triggers, '
-            f'{summary["enabled_event_triggers"]} enabled event triggers'
+            f'{summary["enabled_event_triggers"]} enabled event triggers, '
+            f'{summary["treasury_source_guard_triggers"]} Treasury source integrity guards'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
