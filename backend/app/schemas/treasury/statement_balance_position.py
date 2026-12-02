@@ -9,6 +9,7 @@ class StatementBalanceStatus(str, Enum):
     NO_IMPORTED_STATEMENT = "NO_IMPORTED_STATEMENT"
     BALANCE_NOT_PROVIDED = "BALANCE_NOT_PROVIDED"
     AMBIGUOUS_LATEST_STATEMENT = "AMBIGUOUS_LATEST_STATEMENT"
+    SOURCE_EVIDENCE_UNAVAILABLE = "SOURCE_EVIDENCE_UNAVAILABLE"
     BALANCE_AVAILABLE = "BALANCE_AVAILABLE"
 
 
@@ -23,6 +24,7 @@ class TreasuryStatementBalanceAccount(BaseModel):
     last_transaction_date: date | None
     candidate_format_version: str | None
     candidate_content_count: int | None
+    candidate_source_available: bool
     source_content_hash: str | None
     reported_closing_balance: Decimal | None
     status: StatementBalanceStatus
