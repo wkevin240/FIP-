@@ -1,3 +1,4 @@
+import hashlib
 import json
 from decimal import Decimal
 
