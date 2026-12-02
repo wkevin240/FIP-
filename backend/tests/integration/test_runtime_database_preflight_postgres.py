@@ -10,6 +10,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.db.runtime_role_preflight import (
+    CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     AUDIT_LOGS_ROW_GUARD_TRIGGERS,
     AUDIT_LOGS_TRUNCATE_GUARD,
     LEDGER_POSTINGS_ROW_GUARD_TRIGGERS,
@@ -937,3 +938,168 @@ async def test_runtime_preflight_detects_a_disabled_audit_logs_row_guard() -> No
             await cleanup_connection.close()
             await engine.dispose()
 
+
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_a_disabled_period_close_run_immutability_guard() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for period-close trigger drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+    table_name, trigger_name, _, _ = CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS[0]
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    disabled = False
+    try:
+        await cleanup_connection.execute(
+            f'ALTER TABLE public."{table_name}" DISABLE TRIGGER "{trigger_name}"'
+        )
+        disabled = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "CLOSE_RUN_IMMUTABILITY_GUARD_NOT_ENABLED"
+                    and item.get("object") == f"public.{table_name}.{trigger_name}"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if disabled:
+                await cleanup_connection.execute(
+                    f'ALTER TABLE public."{table_name}" ENABLE TRIGGER "{trigger_name}"'
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_period_close_run_immutability_function_body_drift() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for period-close function drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    function_replaced = False
+    try:
+        await cleanup_connection.execute(
+            """
+            CREATE OR REPLACE FUNCTION public.fip_reject_fiscal_period_close_run_mutation()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $fip$
+            BEGIN
+                RETURN NULL;
+            END;
+            $fip$;
+            """
+        )
+        function_replaced = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "CLOSE_RUN_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH"
+                    and item.get("object")
+                    == "public.fip_reject_fiscal_period_close_run_mutation"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if function_replaced:
+                await cleanup_connection.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION public.fip_reject_fiscal_period_close_run_mutation()
+                    RETURNS trigger
+                    LANGUAGE plpgsql
+                    AS $fip$
+                    BEGIN
+                        RAISE EXCEPTION '% is immutable', TG_TABLE_NAME
+                            USING ERRCODE = '55000';
+                        RETURN NULL;
+                    END;
+                    $fip$;
+                    """
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
