@@ -717,7 +717,6 @@ async def test_postgres_customer_reconciliation_database_guard_rejects_missing_o
 
 
 @pytest.mark.asyncio
-async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_audited():@pytest.mark.asyncio
 async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_audited():
     async with postgres_session() as session:
         if session is None:
