@@ -983,7 +983,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
         if trigger is None:
             add(
                 "TREASURY_SOURCE_GUARD_MISSING",
-                "A required immutable Treasury source trigger is missing",
+                "A required Treasury source integrity trigger is missing",
                 object_name=object_name,
             )
             continue
