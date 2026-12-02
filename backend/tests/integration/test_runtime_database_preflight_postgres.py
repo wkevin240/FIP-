@@ -55,35 +55,7 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     expected_role=username,
                 )
                 report = build_runtime_preflight_report(inventory)
-                print(
-                    "Observed user-defined reconciliation triggers:",
-                    sorted(
-                        (row["table_name"], row["trigger_name"])
-                        for row in inventory["trigger_routines"]
-                        if row["table_name"] in {
-                            "bank_reconciliation_events",
-                            "supplier_payment_bank_reconciliation_events",
-                            "bank_reconciliation_ledger_links",
-                            "supplier_payment_bank_reconciliation_ledger_links",
-                        }
-                        and not row["trigger_name"].startswith("RI_")
-                    ),
-                )
-
-                assert report["status"] == "PASS", {
-                    "findings": report["findings"],
-                    "observed_reconciliation_event_triggers": [
-                        (row["table_name"], row["trigger_name"])
-                        for row in inventory["trigger_routines"]
-                        if row["table_name"] in {
-                            "bank_reconciliation_events",
-                            "supplier_payment_bank_reconciliation_events",
-                            "bank_reconciliation_ledger_links",
-                            "supplier_payment_bank_reconciliation_ledger_links",
-                        }
-                        and not row["trigger_name"].startswith("RI_")
-                    ],
-                }
+                assert report["status"] == "PASS", report["findings"]
                 assert report["summary"]["critical"] == 0
                 assert report["summary"]["warnings"] == 0
                 assert report["summary"]["default_function_execute_grants"] == 0
@@ -323,6 +295,17 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     for row in inventory["reconciliation_cross_domain_guard_triggers"]
                 }
                 assert reconciliation_cross_domain_keys == set(observed_cross_domain_guards)
+
+                supplier_link_trigger_names = {
+                    row["trigger_name"]
+                    for row in inventory["trigger_routines"]
+                    if row["table_name"] == "supplier_payment_bank_reconciliation_ledger_links"
+                    and not row["trigger_name"].startswith("RI_")
+                }
+                assert "trg_supplier_recon_ledger_link_cross_domain_guard" in supplier_link_trigger_names
+                assert "trg_supplier_recon_ledger_links_no_truncate" in supplier_link_trigger_names
+                assert "trg_supplier_payment_bank_reconciliation_ledger_link_z_cross_do" not in supplier_link_trigger_names
+                assert "trg_supplier_payment_bank_reconciliation_ledger_links_no_trunca" not in supplier_link_trigger_names
                 expected_cross_domain_types = {
                     (table_name, trigger_name): required_type
                     for table_name, trigger_name, required_type, _, _
