@@ -37,14 +37,46 @@ _TRIGGER_UPDATE = 16
 _TRIGGER_TRUNCATE = 32
 
 TREASURY_SOURCE_GUARD_TRIGGERS = (
-    ("treasury_bank_accounts", "trg_treasury_bank_account_config", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
-    ("bank_statement_imports", "trg_bank_imports_immutable", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
-    ("bank_transactions", "trg_bank_transactions_immutable", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
-    ("bank_statement_import_lines", "trg_bank_import_lines_immutable", _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE),
-    ("treasury_bank_accounts", "trg_treasury_bank_accounts_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
-    ("bank_statement_imports", "trg_bank_statement_imports_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
-    ("bank_transactions", "trg_bank_transactions_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
-    ("bank_statement_import_lines", "trg_bank_statement_import_lines_no_truncate", _TRIGGER_BEFORE | _TRIGGER_TRUNCATE),
+    (
+        "treasury_bank_accounts",
+        "trg_treasury_bank_account_config",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+    ),
+    (
+        "bank_statement_imports",
+        "trg_bank_imports_immutable",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+    ),
+    (
+        "bank_transactions",
+        "trg_bank_transactions_immutable",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+    ),
+    (
+        "bank_statement_import_lines",
+        "trg_bank_import_lines_immutable",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+    ),
+    (
+        "treasury_bank_accounts",
+        "trg_treasury_bank_accounts_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+    ),
+    (
+        "bank_statement_imports",
+        "trg_bank_statement_imports_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+    ),
+    (
+        "bank_transactions",
+        "trg_bank_transactions_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+    ),
+    (
+        "bank_statement_import_lines",
+        "trg_bank_statement_import_lines_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+    ),
 )
 
 
@@ -946,10 +978,13 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             actual_type = int(trigger.get("trigger_type"))
         except (TypeError, ValueError):
             actual_type = 0
-        if actual_type & required_type != required_type:
+        if actual_type != required_type:
             add(
                 "TREASURY_SOURCE_GUARD_DEFINITION_MISMATCH",
-                "A required Treasury source trigger no longer covers its expected BEFORE row mutation or statement TRUNCATE event",
+                (
+                    "A required Treasury source trigger no longer matches its expected "
+                    "BEFORE row mutation or statement TRUNCATE definition"
+                ),
                 object_name=object_name,
             )
 
