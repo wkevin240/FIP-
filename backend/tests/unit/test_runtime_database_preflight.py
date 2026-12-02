@@ -7,6 +7,7 @@ from app.db.runtime_role_preflight import (
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
     RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS,
+    RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES,
     _normalize_trigger_when_condition,
     _extract_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
@@ -596,6 +597,10 @@ DECLARE
             """.split()
         ),
     }
+    # Reuse the reviewed production bodies for cross-domain guards so fixtures
+    # cannot silently drift when a new guard function is introduced.
+    function_sources.update(RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES)
+
     for trigger in inventory["treasury_source_guard_triggers"]:
         trigger["function_language"] = "plpgsql"
         trigger["function_argument_count"] = 0
