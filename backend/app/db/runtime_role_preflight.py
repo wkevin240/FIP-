@@ -145,8 +145,40 @@ TREASURY_SOURCE_GUARD_FUNCTIONS = {
 
 
 def _normalize_trigger_function_source(source: Any) -> str:
-    """Normalize whitespace only; executable source tokens remain significant."""
-    return " ".join(str(source or "").split())
+    """Collapse formatting whitespace without changing quoted SQL literals."""
+    raw = str(source or "")
+    normalized: list[str] = []
+    quote: str | None = None
+    pending_space = False
+    index = 0
+
+    while index < len(raw):
+        character = raw[index]
+        if quote is not None:
+            normalized.append(character)
+            if character == quote:
+                if index + 1 < len(raw) and raw[index + 1] == quote:
+                    normalized.append(raw[index + 1])
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+
+        if character.isspace():
+            pending_space = True
+            index += 1
+            continue
+
+        if pending_space and normalized:
+            normalized.append(" ")
+        pending_space = False
+        normalized.append(character)
+        if character in {"'", '"'}:
+            quote = character
+        index += 1
+
+    return "".join(normalized).strip()
 
 
 async def _fetch_rows(
