@@ -228,6 +228,10 @@ def _inventory() -> dict:
         trigger["function_language"] = "plpgsql"
         trigger["function_argument_count"] = 0
         trigger["function_source"] = function_sources[trigger["function_name"]]
+        trigger["update_column_count"] = 0
+        trigger["has_when_condition"] = False
+        trigger["trigger_argument_count"] = 0
+        trigger["trigger_argument_bytes"] = 0
     return inventory
 
 
@@ -790,3 +794,55 @@ def test_trigger_source_normalizer_preserves_whitespace_inside_quoted_literals()
     ) == _normalize_trigger_function_source(
         "BEGIN RETURN NEW; END;"
     )
+
+
+def test_preflight_fails_when_a_treasury_guard_is_restricted_to_update_columns() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["trigger_name"] == "trg_treasury_bank_account_config"
+    )
+    trigger["update_column_count"] = 1
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.treasury_bank_accounts.trg_treasury_bank_account_config"
+
+
+def test_preflight_fails_when_a_treasury_guard_has_a_when_predicate() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["trigger_name"] == "trg_bank_imports_immutable"
+    )
+    trigger["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_treasury_guard_has_trigger_arguments() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["trigger_name"] == "trg_bank_transactions_immutable"
+    )
+    trigger["trigger_argument_count"] = 1
+    trigger["trigger_argument_bytes"] = 4
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
