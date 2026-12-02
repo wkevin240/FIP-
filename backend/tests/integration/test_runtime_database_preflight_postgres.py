@@ -55,6 +55,20 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     expected_role=username,
                 )
                 report = build_runtime_preflight_report(inventory)
+                supplier_reversal_catalog_row = next(
+                    row
+                    for row in inventory["reconciliation_cross_domain_guard_triggers"]
+                    if row["trigger_name"]
+                    == "trg_supplier_payment_reconciliation_linked_entry_reversal_guard"
+                )
+                print(
+                    "Supplier reversal trigger WHEN diagnostic:",
+                    supplier_reversal_catalog_row.get("trigger_definition"),
+                    supplier_reversal_catalog_row.get("when_condition"),
+                    _normalize_trigger_when_condition(
+                        supplier_reversal_catalog_row.get("when_condition")
+                    ),
+                )
                 assert report["status"] == "PASS", report["findings"]
                 assert report["summary"]["critical"] == 0
                 assert report["summary"]["warnings"] == 0
@@ -1633,7 +1647,7 @@ async def test_supplier_reconciliation_events_reject_privileged_truncate() -> No
         pool_pre_ping=True,
     )
     child_table = "supplier_payment_bank_reconciliation_ledger_links"
-    child_truncate_trigger = "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate"
+    child_truncate_trigger = "trg_supplier_recon_ledger_links_no_truncate"
     child_guard_disabled = False
     try:
         async with engine.connect() as connection:
