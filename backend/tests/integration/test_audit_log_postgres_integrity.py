@@ -52,7 +52,7 @@ async def test_audit_log_schema_is_tenant_scoped_and_append_ordered() -> None:
 
         triggers = await connection.fetch(
             """
-            SELECT tgname, pg_get_triggerdef(oid) AS definition
+            SELECT tgname, tgenabled, pg_get_triggerdef(oid) AS definition
             FROM pg_trigger
             WHERE tgrelid = 'audit_logs'::regclass
               AND NOT tgisinternal
@@ -60,6 +60,7 @@ async def test_audit_log_schema_is_tenant_scoped_and_append_ordered() -> None:
             """
         )
         trigger_definitions = {row["tgname"]: row["definition"] for row in triggers}
+        trigger_enabled_modes = {row["tgname"]: row["tgenabled"] for row in triggers}
         assert "trg_audit_logs_no_update" in trigger_definitions
         assert "trg_audit_logs_no_delete" in trigger_definitions
         assert "BEFORE UPDATE" in trigger_definitions["trg_audit_logs_no_update"]
@@ -69,6 +70,14 @@ async def test_audit_log_schema_is_tenant_scoped_and_append_ordered() -> None:
         assert "trg_audit_logs_no_truncate" in trigger_definitions
         assert "BEFORE TRUNCATE" in trigger_definitions["trg_audit_logs_no_truncate"]
         assert "fip_audit_logs_append_only" in trigger_definitions["trg_audit_logs_no_truncate"]
+        assert all(
+            trigger_enabled_modes.get(name) in {"O", "A"}
+            for name in (
+                "trg_audit_logs_no_update",
+                "trg_audit_logs_no_delete",
+                "trg_audit_logs_no_truncate",
+            )
+        )
     finally:
         await connection.close()
 
