@@ -827,7 +827,6 @@ jobs:
               );
           END;
           $fip$;
-          SQL
           REVOKE fip_audit_truncate_ci FROM fip_audit_truncate_parent_ci;
           REVOKE TRUNCATE ON TABLE public.audit_logs
               FROM fip_audit_truncate_ci;
