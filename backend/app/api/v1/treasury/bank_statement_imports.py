@@ -9,6 +9,7 @@ from app.core.validation import validate_pagination
 from app.db.session import get_db
 from app.schemas.treasury.bank_statement_import import (
     BankStatementImportResponse,
+    BankStatementSourceIntegrityResponse,
     BankTransactionResponse,
 )
 from app.services.treasury.bank_statement_import_service import BankStatementImportService
@@ -51,6 +52,22 @@ async def read_bank_statement_import(
     service: BankStatementImportService = Depends(get_service),
 ) -> BankStatementImportResponse:
     return await service.get_import(tenant.organization_id, import_id)
+
+
+@router.post(
+    "/imports/{import_id}/source-integrity-check",
+    response_model=BankStatementSourceIntegrityResponse,
+)
+async def verify_bank_statement_source_integrity(
+    import_id: str,
+    tenant: CurrentTenant = Depends(require_permission("bank_statement:read")),
+    service: BankStatementImportService = Depends(get_service),
+) -> BankStatementSourceIntegrityResponse:
+    return await service.verify_source_integrity(
+        tenant.organization_id,
+        tenant.user_id,
+        import_id,
+    )
 
 
 @router.get("/imports/{import_id}/source", response_class=Response)
