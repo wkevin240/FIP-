@@ -304,6 +304,8 @@ jobs:
           POSTGRES_USER: fip_runtime_ci
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
         run: pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
       - name: Run PostgreSQL runtime preflight CLI
         env:
@@ -483,9 +485,12 @@ jobs:
           END;
           $fip$;
           SQL
+          # Re-apply the runtime-role migrations with fip_user configured as the API identity.
+          alembic upgrade head
           pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
           pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
           python -m app.db.runtime_role_preflight --format json --strict
+          alembic check
 
       - name: Recreate pre-0060 legacy runtime ACL state and verify forward repair
         env:
