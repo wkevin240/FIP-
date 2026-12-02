@@ -52,7 +52,8 @@ async def test_receivables_aging_nets_active_allocations_and_separates_currencie
     ]
     xaf = rows[1]
     assert xaf["current_amount"] == Decimal("0.00")
-    assert xaf["overdue_1_30_amount"] == Decimal("155.00")
+    assert xaf["overdue_1_30_amount"] == Decimal("75.00")
+    assert xaf["overdue_61_90_amount"] == Decimal("80.00")
     assert xaf["total_amount"] == Decimal("155.00")
     assert rows[0]["total_amount"] == Decimal("10.00")
 
