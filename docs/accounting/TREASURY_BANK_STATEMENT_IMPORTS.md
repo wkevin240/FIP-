@@ -661,8 +661,9 @@ a reconciliation event.
 Migration `20261202_0066` adds
 `trg_01_bank_reconciliation_source_evidence_guard` on
 `bank_reconciliation_events`. Its SECURITY INVOKER function locks and checks
-the bank transaction, bank account, retained import, exact imported line and
-customer receipt before accepting a `PROPOSED` event. It recalculates the
+the bank transaction, customer receipt and bank account in the same lock order
+as the existing event-state trigger, then the retained import and exact imported
+line, before accepting a `PROPOSED` event. It recalculates the
 source SHA-256, requires the imported line's `row_hash` to match the movement,
 and independently enforces positive amount plus exact receipt amount, operation
 date and bank-account currency. It verifies whether the recorded matching basis
