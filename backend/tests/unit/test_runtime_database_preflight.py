@@ -877,6 +877,7 @@ def test_preflight_fails_when_a_treasury_guard_has_trigger_arguments() -> None:
         item["code"] for item in report["findings"]
     }
 
+
 def test_preflight_fails_when_ledger_postings_truncate_guard_is_missing() -> None:
     inventory = _inventory()
     inventory["ledger_postings_truncate_guard"] = []
