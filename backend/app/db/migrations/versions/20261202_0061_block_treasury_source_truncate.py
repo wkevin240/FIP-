@@ -64,6 +64,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Keep TRUNCATE revoked after downgrade; the API never needs this privilege.
     for table_name, trigger_name in _PROTECTED_TABLES:
         op.execute(
             f"DROP TRIGGER IF EXISTS {trigger_name} ON public.{table_name}"
