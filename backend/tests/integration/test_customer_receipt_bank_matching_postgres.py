@@ -699,6 +699,7 @@ async def test_postgres_customer_reconciliation_guard_rejects_incomplete_source(
             ("missing-bytes", {"source_content": None}),
             ("hash-mismatch", {"source_content_hash": "0" * 64}),
             ("missing-line", {"include_source_line": False}),
+            ("missing-evidence-snapshot", {}),
         )
         for suffix, source_options in cases:
             unique_suffix = f"raw-{suffix}-{uuid4().hex}"
