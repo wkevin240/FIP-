@@ -21,6 +21,22 @@ async def connect_postgres() -> asyncpg.Connection | None:
     )
 
 
+async def connect_postgres_cleanup() -> asyncpg.Connection | None:
+    """Connect with the CI-only privileged identity for trigger-boundary tests."""
+    server = os.getenv("POSTGRES_SERVER")
+    user = os.getenv("POSTGRES_CLEANUP_USER")
+    password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not user or not password:
+        return None
+    return await asyncpg.connect(
+        host=server,
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        user=user,
+        password=password,
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+
+
 @asynccontextmanager
 async def rollback_transaction(connection: asyncpg.Connection):
     transaction = connection.transaction()
@@ -290,6 +306,10 @@ async def test_bank_statement_schema_constraints_and_triggers_are_deployed():
                 "trg_bank_transactions_immutable",
                 "trg_bank_imports_immutable",
                 "trg_bank_import_lines_immutable",
+                "trg_treasury_bank_accounts_no_truncate",
+                "trg_bank_statement_imports_no_truncate",
+                "trg_bank_transactions_no_truncate",
+                "trg_bank_statement_import_lines_no_truncate",
             }.issubset(trigger_names)
     finally:
         await connection.close()
@@ -520,6 +540,96 @@ async def test_bank_statement_import_cannot_cross_tenant_bank_profiles():
     finally:
         await connection.close()
 
+
+
+@pytest.mark.asyncio
+async def test_treasury_source_tables_reject_truncate_and_runtime_lacks_truncate_grants():
+    connection = await connect_postgres_cleanup()
+    if connection is None:
+        pytest.skip("Privileged PostgreSQL integration credentials are not configured")
+    try:
+        async with rollback_transaction(connection):
+            organization_id, actor_id, bank_account_id, _ = await create_bank_profile(
+                connection
+            )
+            import_id = f"bank-import-truncate-{uuid4().hex}"
+            transaction_id = f"bank-transaction-truncate-{uuid4().hex}"
+            line_id = f"bank-line-truncate-{uuid4().hex}"
+            row_hash = "e" * 64
+
+            await insert_import(
+                connection,
+                organization_id=organization_id,
+                actor_id=actor_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                idempotency_key=f"truncate-key-{uuid4().hex}",
+            )
+            await insert_transaction(
+                connection,
+                organization_id=organization_id,
+                bank_account_id=bank_account_id,
+                import_id=import_id,
+                transaction_id=transaction_id,
+                external_id="EXT-TRUNCATE-GUARD",
+                row_hash=row_hash,
+            )
+            await insert_line(
+                connection,
+                organization_id=organization_id,
+                import_id=import_id,
+                line_id=line_id,
+                transaction_id=transaction_id,
+                external_id="EXT-TRUNCATE-GUARD",
+                row_hash=row_hash,
+            )
+            await connection.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+            runtime_role = os.getenv("POSTGRES_USER", "fip_user")
+            protected_tables = (
+                "treasury_bank_accounts",
+                "bank_statement_imports",
+                "bank_transactions",
+                "bank_statement_import_lines",
+            )
+            for table_name in protected_tables:
+                has_truncate = await connection.fetchval(
+                    "SELECT has_table_privilege($1, $2, 'TRUNCATE')",
+                    runtime_role,
+                    f"public.{table_name}",
+                )
+                assert has_truncate is False, (
+                    f"configured runtime role still has TRUNCATE on {table_name}"
+                )
+
+                with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
+                    async with connection.transaction():
+                        await connection.execute(
+                            f"TRUNCATE TABLE public.{table_name}"
+                        )
+
+            assert await connection.fetchval(
+                "SELECT count(*) FROM bank_statement_imports WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                import_id,
+            ) == 1
+            assert await connection.fetchval(
+                "SELECT count(*) FROM bank_transactions WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                transaction_id,
+            ) == 1
+            assert await connection.fetchval(
+                "SELECT count(*) FROM bank_statement_import_lines WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                line_id,
+            ) == 1
+            assert await connection.fetchval(
+                "SELECT count(*) FROM treasury_bank_accounts WHERE organization_id = $1 AND id = $2",
+                organization_id,
+                bank_account_id,
+            ) == 1
+    finally:
+        await connection.close()
 
 
 @pytest.mark.asyncio
