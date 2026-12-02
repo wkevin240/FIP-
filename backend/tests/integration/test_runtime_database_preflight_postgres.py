@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.db.runtime_role_preflight import (
     CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
+    SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     AUDIT_LOGS_ROW_GUARD_TRIGGERS,
     AUDIT_LOGS_TRUNCATE_GUARD,
     LEDGER_POSTINGS_ROW_GUARD_TRIGGERS,
@@ -221,6 +222,41 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     for key in journal_reversal_guard_keys
                 )
                 assert report["summary"]["journal_reversal_event_guard_triggers"] == 2
+                supplier_reconciliation_guard_keys = {
+                    (table_name, trigger_name)
+                    for table_name, trigger_name, _, _
+                    in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+                }
+                observed_supplier_reconciliation_guards = {
+                    (row["table_name"], row["trigger_name"]): row
+                    for row in inventory[
+                        "supplier_payment_reconciliation_event_immutability_guard_triggers"
+                    ]
+                }
+                assert supplier_reconciliation_guard_keys.issubset(
+                    observed_supplier_reconciliation_guards
+                )
+                expected_supplier_reconciliation_types = {
+                    (table_name, trigger_name): required_type
+                    for table_name, trigger_name, required_type, _
+                    in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+                }
+                assert all(
+                    observed_supplier_reconciliation_guards[key]["enabled_mode"] in {"O", "A"}
+                    and observed_supplier_reconciliation_guards[key]["trigger_type"]
+                    == expected_supplier_reconciliation_types[key]
+                    and observed_supplier_reconciliation_guards[key]["function_schema"] == "public"
+                    and observed_supplier_reconciliation_guards[key]["function_name"]
+                    == "reject_supplier_payment_mutation"
+                    and observed_supplier_reconciliation_guards[key]["return_type"] == "trigger"
+                    and observed_supplier_reconciliation_guards[key]["security_definer"] is False
+                    for key in supplier_reconciliation_guard_keys
+                )
+                assert (
+                    report["summary"][
+                        "supplier_payment_reconciliation_event_immutability_guard_triggers"
+                    ] == 2
+                )
                 assert not any(
                     routine["return_type"] in {"trigger", "event_trigger"}
                     and routine["executable_by_runtime"] is True
@@ -1323,3 +1359,236 @@ BEGIN
         finally:
             await cleanup_connection.close()
             await engine.dispose()
+
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_a_disabled_supplier_reconciliation_immutability_guard() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for supplier reconciliation trigger-drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+    table_name = "supplier_payment_bank_reconciliation_events"
+    trigger_name = "trg_supplier_payment_bank_reconciliation_events_append_only"
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    disabled = False
+    try:
+        await cleanup_connection.execute(
+            f'ALTER TABLE public."{table_name}" DISABLE TRIGGER "{trigger_name}"'
+        )
+        disabled = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"]
+                    == "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_NOT_ENABLED"
+                    and item.get("object") == f"public.{table_name}.{trigger_name}"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if disabled:
+                await cleanup_connection.execute(
+                    f'ALTER TABLE public."{table_name}" ENABLE TRIGGER "{trigger_name}"'
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_supplier_reconciliation_mutation_function_body_drift() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for supplier reconciliation function-drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    function_replaced = False
+    try:
+        await cleanup_connection.execute(
+            """
+            CREATE OR REPLACE FUNCTION public.reject_supplier_payment_mutation()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $fip$
+            BEGIN
+                RETURN NULL;
+            END;
+            $fip$;
+            """
+        )
+        function_replaced = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"]
+                    == "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH"
+                    and item.get("object") == "public.reject_supplier_payment_mutation"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if function_replaced:
+                await cleanup_connection.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION public.reject_supplier_payment_mutation()
+                    RETURNS trigger
+                    LANGUAGE plpgsql
+                    AS $fip$
+                    BEGIN
+                        RAISE EXCEPTION '% is append-only', TG_TABLE_NAME
+                            USING ERRCODE = '55000';
+                    END;
+                    $fip$;
+                    """
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supplier_reconciliation_events_reject_privileged_truncate() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for TRUNCATE guard verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                runtime_can_truncate = await connection.scalar(
+                    text(
+                        "SELECT has_table_privilege("
+                        "current_user, "
+                        "'public.supplier_payment_bank_reconciliation_events', "
+                        "'TRUNCATE')"
+                    )
+                )
+                assert runtime_can_truncate is False
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+
+        before_count = await cleanup_connection.fetchval(
+            "SELECT COUNT(*) FROM public.supplier_payment_bank_reconciliation_events"
+        )
+        with pytest.raises(asyncpg.PostgresError) as denied:
+            await cleanup_connection.execute(
+                "TRUNCATE TABLE public.supplier_payment_bank_reconciliation_events"
+            )
+        assert denied.value.sqlstate == "55000"
+        after_count = await cleanup_connection.fetchval(
+            "SELECT COUNT(*) FROM public.supplier_payment_bank_reconciliation_events"
+        )
+        assert after_count == before_count
+    finally:
+        await cleanup_connection.close()
+        await engine.dispose()
