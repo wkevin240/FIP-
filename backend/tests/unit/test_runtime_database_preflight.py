@@ -2,11 +2,14 @@
 
 from copy import deepcopy
 
-from app.db.runtime_role_preflight import build_runtime_preflight_report
+from app.db.runtime_role_preflight import (
+    _normalize_trigger_function_source,
+    build_runtime_preflight_report,
+)
 
 
 def _inventory() -> dict:
-    return {
+    inventory = {
         "expected_role": "fip_user",
         "role": {
             "database_name": "fip_db",
@@ -181,6 +184,55 @@ def _inventory() -> dict:
             },
         ],
     }
+
+    function_sources = {
+        "fip_guard_treasury_bank_account_config": " ".join(
+            """
+            BEGIN
+                IF TG_OP = 'DELETE' THEN
+                    RAISE EXCEPTION 'Treasury bank account profiles cannot be deleted'
+                        USING ERRCODE = '55000';
+                END IF;
+                IF NEW.organization_id IS DISTINCT FROM OLD.organization_id
+                   OR NEW.ledger_account_id IS DISTINCT FROM OLD.ledger_account_id
+                   OR NEW.bank_name IS DISTINCT FROM OLD.bank_name
+                   OR NEW.account_name IS DISTINCT FROM OLD.account_name
+                   OR NEW.currency_code IS DISTINCT FROM OLD.currency_code
+                   OR NEW.created_by IS DISTINCT FROM OLD.created_by THEN
+                    RAISE EXCEPTION 'Treasury bank account identity and currency are immutable'
+                        USING ERRCODE = '55000';
+                END IF;
+                RETURN NEW;
+            END;
+            """.split()
+        ),
+        "fip_reject_bank_source_mutation": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION '% is append-only; create a new source record instead', TG_TABLE_NAME
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+        "fip_reject_treasury_source_truncate": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION
+                    'TRUNCATE is not allowed on protected Treasury source tables'
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+    }
+    for trigger in inventory["treasury_source_guard_triggers"]:
+        trigger["function_language"] = "plpgsql"
+        trigger["function_argument_count"] = 0
+        trigger["function_source"] = function_sources[trigger["function_name"]]
+        trigger["update_column_count"] = 0
+        trigger["has_when_condition"] = False
+        trigger["trigger_argument_count"] = 0
+        trigger["trigger_argument_bytes"] = 0
+    return inventory
 
 
 def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> None:
@@ -681,5 +733,116 @@ def test_preflight_fails_when_a_treasury_guard_function_target_changes() -> None
 
     assert report["status"] == "FAIL"
     assert "TREASURY_SOURCE_GUARD_FUNCTION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+
+def test_preflight_fails_when_a_treasury_guard_function_body_changes() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["function_name"] == "fip_reject_treasury_source_truncate"
+    )
+    trigger["function_source"] = "BEGIN RETURN NULL; END;"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "TREASURY_SOURCE_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.fip_reject_treasury_source_truncate"
+
+
+def test_preflight_fails_when_a_treasury_guard_function_signature_or_language_changes() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["function_name"] == "fip_guard_treasury_bank_account_config"
+    )
+    trigger["function_language"] = "sql"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "TREASURY_SOURCE_GUARD_FUNCTION_BODY_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+    trigger["function_language"] = "plpgsql"
+    trigger["function_argument_count"] = 1
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "TREASURY_SOURCE_GUARD_FUNCTION_BODY_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+
+def test_trigger_source_normalizer_preserves_whitespace_inside_quoted_literals() -> None:
+    assert _normalize_trigger_function_source(
+        "BEGIN   RAISE EXCEPTION 'two  spaces';   END;"
+    ) != _normalize_trigger_function_source(
+        "BEGIN RAISE EXCEPTION 'two spaces'; END;"
+    )
+    assert _normalize_trigger_function_source(
+        "BEGIN   RETURN   NEW;   END;"
+    ) == _normalize_trigger_function_source(
+        "BEGIN RETURN NEW; END;"
+    )
+
+
+def test_preflight_fails_when_a_treasury_guard_is_restricted_to_update_columns() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["trigger_name"] == "trg_treasury_bank_account_config"
+    )
+    trigger["update_column_count"] = 1
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.treasury_bank_accounts.trg_treasury_bank_account_config"
+
+
+def test_preflight_fails_when_a_treasury_guard_has_a_when_predicate() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["trigger_name"] == "trg_bank_imports_immutable"
+    )
+    trigger["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_treasury_guard_has_trigger_arguments() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["trigger_name"] == "trg_bank_transactions_immutable"
+    )
+    trigger["trigger_argument_count"] = 1
+    trigger["trigger_argument_bytes"] = 4
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH" in {
         item["code"] for item in report["findings"]
     }

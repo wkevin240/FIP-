@@ -401,21 +401,34 @@ For each required trigger, the preflight verifies that it exists, is enabled
 for ordinary application sessions (tgenabled = O) or always enabled
 (tgenabled = A), and still carries the exact expected event/row-level bits
 from pg_trigger.tgtype. It also verifies the expected public trigger-function
-name, trigger return type and SECURITY INVOKER mode. A missing trigger, a
-disabled trigger (D), a replica-only trigger (R), a changed event definition
-or a changed function target/security mode is a critical finding. The
-preflight remains read-only: it reports drift and never attempts to recreate
-or enable a trigger. It does not fingerprint the PL/pgSQL function body.
+name, trigger return type and SECURITY INVOKER mode. For the three shared
+guard functions installed by migrations `20261129_0032` and `20261202_0061`,
+it additionally checks the PL/pgSQL language, zero-argument signature and
+normalized `pg_proc.prosrc` against the reviewed migration body. Whitespace
+differences are ignored; changes to executable source are critical findings.
+This detects a same-name no-op replacement that trigger metadata alone cannot
+detect. A missing trigger, a disabled trigger (D), a replica-only trigger (R),
+a changed event definition, function target/security mode, language,
+signature or body is a critical finding. The catalog check also requires
+zero UPDATE-column filters (`pg_trigger.tgattr`), no WHEN predicate
+(`pg_trigger.tgqual IS NULL`), and no trigger arguments
+(`tgnargs = 0` and an empty `tgargs` byte string). This prevents a
+same-name trigger with the same event bit mask and function from silently
+running only for selected UPDATE columns or only when a predicate is true.
+The preflight remains read-only: it reports drift and never attempts to
+recreate, replace or enable a trigger.
 
 The PostgreSQL integration contract temporarily disables one TRUNCATE guard
-with the CI-only privileged cleanup identity, runs the preflight through the
-configured runtime login, verifies a critical finding, and re-enables the
-trigger in a finally cleanup path. This changes only CI catalog metadata;
-the test creates no accounting, payment or bank-statement business rows.
+and separately replaces its function body with a no-op while preserving the
+trigger target, language, signature and SECURITY INVOKER mode. Both mutations
+are performed with the CI-only privileged cleanup identity, checked through
+the configured runtime login, and restored in finally cleanup paths. These
+checks change only CI catalog metadata; they create no accounting, payment or
+bank-statement business rows.
 
 This check is deliberately scoped to the four Treasury source tables above.
 It is not a catalog-wide assertion that every append-only table in FIP has
-all of its guards enabled, and it cannot protect against a superuser disabling
-a trigger after the preflight has completed.
+all of its guards enabled. It is a point-in-time preflight: a superuser can
+still alter a function or disable a trigger after the check has completed.
 
 PostgreSQL reference: [pg_trigger catalog](https://www.postgresql.org/docs/15/catalog-pg-trigger.html).
