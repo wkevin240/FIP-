@@ -192,3 +192,99 @@ async def test_runtime_preflight_detects_a_disabled_treasury_source_guard_trigge
         finally:
             await cleanup_connection.close()
             await engine.dispose()
+
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_treasury_trigger_function_body_drift() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for trigger-body drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    function_replaced = False
+    try:
+        # Keep the trigger, signature, language and SECURITY INVOKER mode
+        # unchanged while replacing its guard body with a no-op implementation.
+        await cleanup_connection.execute(
+            """
+            CREATE OR REPLACE FUNCTION public.fip_reject_treasury_source_truncate()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $fip$
+            BEGIN
+                RETURN NULL;
+            END;
+            $fip$;
+            """
+        )
+        function_replaced = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "TREASURY_SOURCE_GUARD_FUNCTION_BODY_MISMATCH"
+                )
+                assert finding["severity"] == "critical"
+                assert finding["object"] == "public.fip_reject_treasury_source_truncate"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if function_replaced:
+                # Restore the exact body installed by migration 0061 even if
+                # the assertion or runtime preflight fails.
+                await cleanup_connection.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION public.fip_reject_treasury_source_truncate()
+                    RETURNS trigger
+                    LANGUAGE plpgsql
+                    AS $fip$
+                    BEGIN
+                        RAISE EXCEPTION
+                            'TRUNCATE is not allowed on protected Treasury source tables'
+                            USING ERRCODE = '55000';
+                    END;
+                    $fip$;
+                    """
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
