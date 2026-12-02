@@ -608,7 +608,9 @@ def test_preflight_fails_when_a_required_treasury_source_guard_is_missing() -> N
         item for item in report["findings"]
         if item["code"] == "TREASURY_SOURCE_GUARD_MISSING"
     )
-    assert finding["object"] == "public.bank_statement_imports.trg_bank_statement_imports_no_truncate"
+    assert finding["object"] == (
+        "public.bank_statement_imports.trg_bank_statement_imports_no_truncate"
+    )
 
 
 def test_preflight_fails_when_a_treasury_source_guard_is_disabled_or_replica_only() -> None:
