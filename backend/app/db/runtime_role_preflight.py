@@ -872,9 +872,6 @@ BEGIN
 }
 
 
-def _normalize_trigger_function_source}
-
-
 def _normalize_trigger_function_source(source: Any) -> str:
     """Collapse formatting whitespace without changing quoted SQL literals."""
     raw = str(source or "")
