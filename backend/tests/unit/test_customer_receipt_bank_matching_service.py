@@ -224,7 +224,6 @@ async def test_missing_import_line_blocks_customer_receipt_candidate():
 
 
 @pytest.mark.asyncio
-async def test_candidate_list_truncation_is_ambiguous():@pytest.mark.asyncio
 async def test_candidate_list_truncation_is_ambiguous():
     rows = [receipt(id=f"receipt-{index}", receipt_number=f"RCPT-{index}") for index in range(3)]
     service = make_service(candidates=rows)
