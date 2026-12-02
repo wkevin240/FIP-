@@ -298,7 +298,7 @@ RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS = (
         "trg_supplier_payment_reconciliation_linked_entry_reversal_guard",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
         "fip_guard_supplier_reconciliation_linked_entry_reversal",
-        "event_type='REVERSED'",
+        "event_type='reversed'",
     ),
 )
 
