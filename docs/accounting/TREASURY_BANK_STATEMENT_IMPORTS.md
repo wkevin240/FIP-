@@ -599,3 +599,43 @@ CI connection restores the original definitions in cleanup. These tests
 change only disposable PostgreSQL catalog metadata and create no customer
 receipts, supplier payments, reconciliation events, ledger links or journal
 entries.
+
+
+## Supplier-payment reconciliation ledger-link immutability
+
+Migration `20261130_0041` installs two append-only protections on
+`public.supplier_payment_bank_reconciliation_ledger_links`:
+
+| Trigger | PostgreSQL boundary |
+| --- | --- |
+| `trg_supplier_payment_bank_reconciliation_ledger_links_immutable` | BEFORE ROW UPDATE OR DELETE |
+| `trg_supplier_recon_ledger_links_no_truncate` | BEFORE STATEMENT TRUNCATE |
+
+Both invoke the same public trigger function, whose catalog identifier is
+`fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut`. The source
+migration spells the identifier with an additional trailing `ation`, but that
+spelling exceeds PostgreSQL's 63-byte identifier limit and PostgreSQL stores
+the truncated 63-byte name shown here. The function rejects the operation with
+SQLSTATE `55000` and is shared by the row-level and statement-level triggers.
+
+The read-only runtime preflight now verifies both trigger definitions, enabled
+modes, absence of column filters, WHEN predicates and trigger arguments, the
+public SECURITY INVOKER PL/pgSQL function target, zero-argument signature and
+reviewed function body. A missing, disabled, retargeted, filtered or
+body-drifted guard is a critical finding. The JSON and text summaries expose
+the two ledger-link immutability guards separately from the supplier
+reconciliation event guards.
+
+This is a point-in-time catalog check. It does not prove that a ledger link is
+economically correct or that the linked journal entry remains POSTED; those
+lifecycle and cross-domain invariants are enforced by separate INSERT guards
+and application workflows. A database superuser can still alter catalog
+objects after preflight completes.
+
+CI verifies that the runtime preflight detects a disabled row guard and a
+replacement non-enforcing function body. A separate privileged PostgreSQL
+test first asserts that the link table is empty, then attempts TRUNCATE and
+requires SQLSTATE `55000`; it confirms that the row count is unchanged. If the
+CI table is unexpectedly non-empty, the test stops before issuing TRUNCATE. These tests create no
+payment, reconciliation, ledger-link or journal-entry business rows and do
+not modify staging or production databases.
