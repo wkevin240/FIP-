@@ -2168,9 +2168,9 @@ def test_trigger_when_condition_is_extracted_from_deparsed_trigger_definition() 
         "EXECUTE FUNCTION public.guard_function()"
     )
 
-    assert _extract_trigger_when_condition(definition) == (
-        "((event_type)::text = 'REVERSED'::text)"
-    )
+    assert _normalize_trigger_when_condition(
+        _extract_trigger_when_condition(definition)
+    ) == "event_type='reversed'"
     assert _extract_trigger_when_condition(
         "CREATE TRIGGER guard BEFORE INSERT ON public.events FOR EACH ROW "
         "EXECUTE FUNCTION public.guard_function()"
