@@ -13,6 +13,8 @@ from app.db.runtime_role_preflight import (
     CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
     RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
+    RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS,
+    _normalize_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     AUDIT_LOGS_ROW_GUARD_TRIGGERS,
     AUDIT_LOGS_TRUNCATE_GUARD,
@@ -53,7 +55,6 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     expected_role=username,
                 )
                 report = build_runtime_preflight_report(inventory)
-
                 assert report["status"] == "PASS", report["findings"]
                 assert report["summary"]["critical"] == 0
                 assert report["summary"]["warnings"] == 0
@@ -283,6 +284,50 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     for key in reconciliation_period_lock_keys
                 )
                 assert report["summary"]["reconciliation_period_lock_guard_triggers"] == 4
+
+                reconciliation_cross_domain_keys = {
+                    (table_name, trigger_name)
+                    for table_name, trigger_name, _, _, _ 
+                    in RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS
+                }
+                observed_cross_domain_guards = {
+                    (row["table_name"], row["trigger_name"]): row
+                    for row in inventory["reconciliation_cross_domain_guard_triggers"]
+                }
+                assert reconciliation_cross_domain_keys == set(observed_cross_domain_guards)
+
+                supplier_link_trigger_names = {
+                    row["trigger_name"]
+                    for row in inventory["supplier_payment_reconciliation_ledger_link_triggers"]
+                    if not row["trigger_name"].startswith("RI_")
+                }
+                assert "trg_supplier_recon_ledger_link_cross_domain_guard" in supplier_link_trigger_names
+                assert "trg_supplier_recon_ledger_links_no_truncate" in supplier_link_trigger_names
+                assert "trg_supplier_payment_bank_reconciliation_ledger_link_z_cross_do" not in supplier_link_trigger_names
+                assert "trg_supplier_payment_bank_reconciliation_ledger_links_no_trunca" not in supplier_link_trigger_names
+                expected_cross_domain_types = {
+                    (table_name, trigger_name): required_type
+                    for table_name, trigger_name, required_type, _, _
+                    in RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS
+                }
+                assert all(
+                    observed_cross_domain_guards[key]["enabled_mode"] in {"O", "A"}
+                    and observed_cross_domain_guards[key]["trigger_type"] == expected_cross_domain_types[key]
+                    and observed_cross_domain_guards[key]["function_schema"] == "public"
+                    and observed_cross_domain_guards[key]["return_type"] == "trigger"
+                    and observed_cross_domain_guards[key]["security_definer"] is False
+                    for key in reconciliation_cross_domain_keys
+                )
+                supplier_reversal_guard = observed_cross_domain_guards[
+                    (
+                        "supplier_payment_bank_reconciliation_events",
+                        "trg_supplier_payment_reconciliation_linked_entry_reversal_guard",
+                    )
+                ]
+                assert _normalize_trigger_when_condition(
+                    supplier_reversal_guard["when_condition"]
+                ) == "new.event_type='REVERSED'"
+                assert report["summary"]["reconciliation_cross_domain_guard_triggers"] == 4
                 assert not any(
                     routine["return_type"] in {"trigger", "event_trigger"}
                     and routine["executable_by_runtime"] is True
@@ -1587,7 +1632,7 @@ async def test_supplier_reconciliation_events_reject_privileged_truncate() -> No
         pool_pre_ping=True,
     )
     child_table = "supplier_payment_bank_reconciliation_ledger_links"
-    child_truncate_trigger = "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate"
+    child_truncate_trigger = "trg_supplier_recon_ledger_links_no_truncate"
     child_guard_disabled = False
     try:
         async with engine.connect() as connection:
@@ -1791,6 +1836,271 @@ async def test_runtime_preflight_detects_reconciliation_period_lock_function_bod
                     await transaction.rollback()
     finally:
         try:
+            if original_definition:
+                await cleanup_connection.execute(original_definition)
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_a_disabled_reconciliation_cross_domain_guard() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for reconciliation cross-domain trigger drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+    table_name, trigger_name, _, _, _ = RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS[0]
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    disabled = False
+    try:
+        await cleanup_connection.execute(
+            f'ALTER TABLE public."{table_name}" DISABLE TRIGGER "{trigger_name}"'
+        )
+        disabled = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "RECONCILIATION_CROSS_DOMAIN_GUARD_NOT_ENABLED"
+                    and item.get("object") == f"public.{table_name}.{trigger_name}"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if disabled:
+                await cleanup_connection.execute(
+                    f'ALTER TABLE public."{table_name}" ENABLE TRIGGER "{trigger_name}"'
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "function_name",
+    (
+        "fip_guard_reconciliation_reversal_link_status",
+        "fip_guard_cross_domain_reconciliation_ledger_link",
+        "fip_guard_supplier_reconciliation_linked_entry_reversal",
+    ),
+)
+async def test_runtime_preflight_detects_reconciliation_cross_domain_function_body_drift(
+    function_name: str,
+) -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for reconciliation cross-domain function drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    original_definition = None
+    try:
+        original_definition = await cleanup_connection.fetchval(
+            f"SELECT pg_get_functiondef('public.{function_name}()'::regprocedure)"
+        )
+        assert original_definition
+
+        await cleanup_connection.execute(
+            f"""
+            CREATE OR REPLACE FUNCTION public.{function_name}()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $fip$
+            BEGIN
+                RETURN NEW;
+            END;
+            $fip$;
+            """
+        )
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "RECONCILIATION_CROSS_DOMAIN_GUARD_FUNCTION_BODY_MISMATCH"
+                    and item.get("object") == f"public.{function_name}"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if original_definition:
+                await cleanup_connection.execute(original_definition)
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_supplier_reversal_when_predicate_drift() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for reconciliation WHEN-predicate drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+    table_name = "supplier_payment_bank_reconciliation_events"
+    trigger_name = "trg_supplier_payment_reconciliation_linked_entry_reversal_guard"
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    original_definition = None
+    replaced = False
+    try:
+        original_definition = await cleanup_connection.fetchval(
+            """
+            SELECT pg_get_triggerdef(trigger_row.oid)
+              FROM pg_trigger AS trigger_row
+              JOIN pg_class AS relation ON relation.oid = trigger_row.tgrelid
+              JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+             WHERE namespace.nspname = 'public'
+               AND relation.relname = $1
+               AND trigger_row.tgname = $2
+               AND NOT trigger_row.tgisinternal
+            """,
+            table_name,
+            trigger_name,
+        )
+        assert original_definition
+
+        await cleanup_connection.execute(
+            f'DROP TRIGGER "{trigger_name}" ON public."{table_name}"'
+        )
+        await cleanup_connection.execute(
+            f"""
+            CREATE TRIGGER "{trigger_name}"
+            BEFORE INSERT ON public."{table_name}"
+            FOR EACH ROW WHEN (NEW.event_type = 'CONFIRMED')
+            EXECUTE FUNCTION public.fip_guard_supplier_reconciliation_linked_entry_reversal()
+            """
+        )
+        replaced = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "RECONCILIATION_CROSS_DOMAIN_GUARD_FILTER_MISMATCH"
+                    and item.get("object")
+                    == f"public.{table_name}.{trigger_name}"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if replaced:
+                await cleanup_connection.execute(
+                    f'DROP TRIGGER IF EXISTS "{trigger_name}" ON public."{table_name}"'
+                )
             if original_definition:
                 await cleanup_connection.execute(original_definition)
         finally:
