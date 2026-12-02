@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from app.db.runtime_role_preflight import (
+    CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     _normalize_trigger_function_source,
     build_runtime_preflight_report,
 )
@@ -248,6 +249,15 @@ def _inventory() -> dict:
             END;
             """.split()
         ),
+        "fip_reject_fiscal_period_close_run_mutation": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION '% is immutable', TG_TABLE_NAME
+                    USING ERRCODE = '55000';
+                RETURN NULL;
+            END;
+            """.split()
+        ),
     }
     for trigger in inventory["treasury_source_guard_triggers"]:
         trigger["function_language"] = "plpgsql"
@@ -374,6 +384,28 @@ def _inventory() -> dict:
             "trigger_argument_bytes": 0,
         }
     ]
+    inventory["close_run_immutability_guard_triggers"] = [
+        {
+            "table_name": table_name,
+            "trigger_name": trigger_name,
+            "function_schema": "public",
+            "function_name": function_name,
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": trigger_type,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources[function_name],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        }
+        for table_name, trigger_name, trigger_type, function_name
+        in CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS
+    ]
     return inventory
 
 
@@ -386,6 +418,7 @@ def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> No
     assert report["database"]["current_role"] == "fip_user"
     assert report["findings"] == []
     assert report["summary"]["ledger_postings_row_guard_triggers"] == 2
+    assert report["summary"]["close_run_immutability_guard_triggers"] == 4
 
 
 def test_preflight_fails_for_owner_membership_or_create_in_any_non_system_schema() -> None:
@@ -1252,3 +1285,92 @@ def test_preflight_fails_when_audit_logs_row_guard_function_body_changes() -> No
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.fip_audit_logs_append_only"
 
+
+
+
+def test_preflight_fails_when_a_close_run_immutability_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["close_run_immutability_guard_triggers"] = [
+        row
+        for row in inventory["close_run_immutability_guard_triggers"]
+        if row["trigger_name"] != "trg_fiscal_period_close_run_events_no_truncate"
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "CLOSE_RUN_IMMUTABILITY_GUARD_MISSING"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == (
+        "public.fiscal_period_close_run_events.trg_fiscal_period_close_run_events_no_truncate"
+    )
+
+
+def test_preflight_fails_when_a_close_run_immutability_guard_is_disabled() -> None:
+    inventory = _inventory()
+    inventory["close_run_immutability_guard_triggers"][0]["enabled_mode"] = "R"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "CLOSE_RUN_IMMUTABILITY_GUARD_NOT_ENABLED"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_a_close_run_immutability_guard_definition_changes() -> None:
+    inventory = _inventory()
+    inventory["close_run_immutability_guard_triggers"][0]["trigger_type"] = 19
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "CLOSE_RUN_IMMUTABILITY_GUARD_DEFINITION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_close_run_immutability_guard_has_filters() -> None:
+    inventory = _inventory()
+    inventory["close_run_immutability_guard_triggers"][0]["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "CLOSE_RUN_IMMUTABILITY_GUARD_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_close_run_immutability_guard_function_target_changes() -> None:
+    inventory = _inventory()
+    inventory["close_run_immutability_guard_triggers"][0]["function_name"] = "replacement_noop"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "CLOSE_RUN_IMMUTABILITY_GUARD_FUNCTION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_close_run_immutability_function_body_changes() -> None:
+    inventory = _inventory()
+    inventory["close_run_immutability_guard_triggers"][0]["function_source"] = (
+        "BEGIN RETURN NULL; END;"
+    )
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "CLOSE_RUN_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.fip_reject_fiscal_period_close_run_mutation"
