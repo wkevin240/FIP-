@@ -537,3 +537,57 @@ completes. CI proves detection of a disabled period-lock trigger and a
 replacement function body using disposable PostgreSQL catalog changes that
 are restored during cleanup; no reconciliation or accounting business rows
 are created by those drift checks.
+
+
+## Cross-domain reconciliation and linked-journal reversal guards
+
+Migrations `20261129_0038` and `20261130_0041` install database triggers that
+protect the relationship between customer/supplier bank reconciliations and
+posted journal entries.
+
+The runtime preflight now inventories four existing triggers:
+
+| Table | Trigger | Purpose |
+| --- | --- | --- |
+| `bank_reconciliation_events` | `trg_bank_reconciliation_event_guard_ledger_link` | A customer reconciliation reversal cannot precede reversal of its latest linked journal entry. |
+| `bank_reconciliation_ledger_links` | `trg_bank_reconciliation_ledger_link_z_cross_domain_guard` | Prevents a journal entry already linked to a supplier reconciliation from also being linked to a customer reconciliation. |
+| `supplier_payment_bank_reconciliation_ledger_links` | `trg_supplier_payment_bank_reconciliation_ledger_link_z_cross_domain_guard` | Enforces the reciprocal customer/supplier ledger-link exclusivity. |
+| `supplier_payment_bank_reconciliation_events` | `trg_supplier_payment_reconciliation_linked_entry_reversal_guard` | A supplier reconciliation reversal cannot precede reversal of its latest linked journal entry. |
+
+The customer and supplier reversal guards intentionally allow a reversal when
+there is no ledger link for the event being reversed. When a link exists, its
+latest linked journal entry must already have status `REVERSED`. The two
+cross-domain link guards serialize on the target journal-entry row and reject
+a link when the same entry is already associated with the opposite
+reconciliation domain.
+
+The supplier reversal trigger is intentionally conditional:
+`WHEN (NEW.event_type = 'REVERSED')`. The preflight reads the deparsed
+PostgreSQL expression with `pg_get_expr` and compares its normalized operands
+and operator with the reviewed predicate. It does not treat every non-empty
+WHEN expression as equivalent. Parentheses and PostgreSQL's presentation-only
+text/varchar casts are normalized; a changed event value or predicate fails
+the check.
+
+For all four guards, the read-only preflight checks presence, enabled mode,
+exact BEFORE ROW INSERT event mask, absence of column filters and trigger
+arguments, the expected public SECURITY INVOKER PL/pgSQL function, its
+zero-argument signature and the normalized function body installed by the
+corresponding migration. Missing, disabled, retargeted, filtered or
+body-drifted guards produce critical findings. The JSON and text summaries
+report the four cross-domain guards separately from append-only and
+period-lock controls.
+
+This is a point-in-time catalog verification. It does not prove that a
+reconciliation is economically correct, that a bank statement is authentic,
+or that every application-level transition is authorized; it verifies that
+these specific database invariants remain installed. A database superuser can
+still change catalog objects after preflight completes.
+
+CI tests disable a real guard, replace each reviewed function body with a
+non-enforcing body, and replace the supplier reversal WHEN predicate with a
+different event value. The runtime preflight must fail closed. The privileged
+CI connection restores the original definitions in cleanup. These tests
+change only disposable PostgreSQL catalog metadata and create no customer
+receipts, supplier payments, reconciliation events, ledger links or journal
+entries.
