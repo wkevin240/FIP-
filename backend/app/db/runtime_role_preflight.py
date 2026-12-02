@@ -729,10 +729,10 @@ BEGIN
         """
         DECLARE
             v_transaction public.bank_transactions%ROWTYPE;
+            v_receipt public.customer_receipts%ROWTYPE;
             v_bank_account public.treasury_bank_accounts%ROWTYPE;
             v_import public.bank_statement_imports%ROWTYPE;
             v_line public.bank_statement_import_lines%ROWTYPE;
-            v_receipt public.customer_receipts%ROWTYPE;
         BEGIN
             IF NEW.event_type <> 'PROPOSED' THEN
                 RETURN NEW;
@@ -748,11 +748,22 @@ BEGIN
                     USING ERRCODE = '23514';
             END IF;
         
+            -- Keep the shared event lock order: transaction, receipt, then bank account.
+            SELECT * INTO v_receipt
+              FROM public.customer_receipts
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.receipt_id
+             FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Customer reconciliation receipt is unavailable'
+                    USING ERRCODE = '23514';
+            END IF;
+        
             SELECT * INTO v_bank_account
               FROM public.treasury_bank_accounts
              WHERE organization_id = NEW.organization_id
                AND id = v_transaction.treasury_bank_account_id
-             FOR SHARE;
+             FOR UPDATE;
             IF NOT FOUND THEN
                 RAISE EXCEPTION 'Customer reconciliation bank account is unavailable'
                     USING ERRCODE = '23514';
@@ -788,16 +799,6 @@ BEGIN
                OR v_line.row_hash IS DISTINCT FROM v_transaction.row_hash
                OR v_line.line_number < 2 THEN
                 RAISE EXCEPTION 'Customer reconciliation requires the exact imported source row'
-                    USING ERRCODE = '23514';
-            END IF;
-        
-            SELECT * INTO v_receipt
-              FROM public.customer_receipts
-             WHERE organization_id = NEW.organization_id
-               AND id = NEW.receipt_id
-             FOR SHARE;
-            IF NOT FOUND THEN
-                RAISE EXCEPTION 'Customer reconciliation receipt is unavailable'
                     USING ERRCODE = '23514';
             END IF;
         
