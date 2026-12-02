@@ -477,7 +477,7 @@ async def collect_runtime_database_inventory(
         SELECT namespace.nspname AS table_schema,
                relation.relname AS table_name,
                trigger_row.tgname AS trigger_name,
-               trigger_row.tgenabled AS enabled_mode,
+               trigger_row.tgenabled::text AS enabled_mode,
                trigger_row.tgtype::int AS trigger_type,
                trigger_row.tgisinternal AS is_internal,
                routine_namespace.nspname AS function_schema,
