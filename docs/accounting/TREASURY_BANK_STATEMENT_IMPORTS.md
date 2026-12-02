@@ -453,3 +453,49 @@ configurée restent explicitement hors de ce verrouillage.
 La protection sérialise ces mutations avec les snapshots de clôture ; elle ne
 prouve pas l'authenticité indépendante du relevé bancaire et ne transforme pas
 un rapprochement confirmé en preuve de règlement externe.
+
+
+## Supplier-payment reconciliation event immutability
+
+The `supplier_payment_bank_reconciliation_events` table is the append-only
+history for matching bank debits to supplier payments. Migration
+`20261130_0040` already rejects row-level UPDATE and DELETE through
+`trg_supplier_payment_bank_reconciliation_events_append_only`. Those row
+triggers do not run for PostgreSQL `TRUNCATE`.
+
+Migration `20261202_0064` closes that statement-level path:
+
+- revoke `TRUNCATE` from `PUBLIC` and the configured API runtime role;
+- inspect direct and transitive role membership, including roles that the
+  runtime can assume with `SET ROLE`, and abort with SQLSTATE `42501` if a
+  reachable role retains the privilege;
+- install `trg_supplier_payment_bank_reconciliation_events_no_truncate`,
+  a `BEFORE TRUNCATE FOR EACH STATEMENT` trigger using the existing
+  `reject_supplier_payment_mutation()` function. A privileged attempt is
+  rejected with SQLSTATE `55000`.
+
+The downgrade removes the new trigger but deliberately does not restore
+`TRUNCATE` to `PUBLIC` or the runtime role.
+
+The read-only runtime preflight verifies both append-only boundaries on this
+event table: the existing row-level UPDATE/DELETE trigger and the new
+statement-level TRUNCATE trigger. It checks their exact event masks, enabled
+state, absence of filters/arguments, public SECURITY INVOKER function target,
+PL/pgSQL language, zero-argument signature and reviewed function body. A
+missing or altered guard is a critical finding; preflight does not repair
+catalog drift.
+
+This check is limited to the event table's UPDATE/DELETE/TRUNCATE immutability
+boundary. It does not replace the existing INSERT lifecycle state-machine
+trigger or the separate cross-domain reversal guard added by migration
+`20261130_0041`. Those business validation triggers remain distinct controls
+and are not counted in the two immutability guards reported by this preflight
+inventory. The checks are point-in-time and cannot prevent a database
+superuser from changing objects after preflight completes.
+
+CI exercises the migration's inherited-role rejection on a disposable
+PostgreSQL database, verifies that a privileged TRUNCATE is rejected, and
+temporarily disables/replaces the guard metadata to prove preflight fails
+closed. No supplier payment, bank transaction, reconciliation event or other
+business row is created by these drift tests; temporary catalog changes are
+restored during cleanup.

@@ -5,6 +5,7 @@ from copy import deepcopy
 from app.db.runtime_role_preflight import (
     CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
+    SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     _normalize_trigger_function_source,
     _render_text,
     build_runtime_preflight_report,
@@ -405,6 +406,13 @@ BEGIN
         END;
             """.split()
         ),
+        "reject_supplier_payment_mutation": " ".join(
+            """
+BEGIN
+            RAISE EXCEPTION '% is append-only', TG_TABLE_NAME USING ERRCODE = '55000';
+        END;
+            """.split()
+        ),
     }
     for trigger in inventory["treasury_source_guard_triggers"]:
         trigger["function_language"] = "plpgsql"
@@ -576,6 +584,28 @@ BEGIN
         for table_name, trigger_name, trigger_type, function_name
         in JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS
     ]
+    inventory["supplier_payment_reconciliation_event_immutability_guard_triggers"] = [
+        {
+            "table_name": table_name,
+            "trigger_name": trigger_name,
+            "function_schema": "public",
+            "function_name": function_name,
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": trigger_type,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources[function_name],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        }
+        for table_name, trigger_name, trigger_type, function_name
+        in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+    ]
     return inventory
 
 
@@ -590,8 +620,10 @@ def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> No
     assert report["summary"]["ledger_postings_row_guard_triggers"] == 2
     assert report["summary"]["close_run_immutability_guard_triggers"] == 4
     assert report["summary"]["journal_reversal_event_guard_triggers"] == 2
+    assert report["summary"]["supplier_payment_reconciliation_event_immutability_guard_triggers"] == 2
     assert "4 period-close evidence immutability guards" in _render_text(report)
     assert "2 journal-reversal event guards" in _render_text(report)
+    assert "2 supplier-payment reconciliation event immutability guards" in _render_text(report)
 
 
 def test_preflight_fails_for_owner_membership_or_create_in_any_non_system_schema() -> None:
@@ -1636,3 +1668,81 @@ def test_preflight_fails_when_a_journal_reversal_event_guard_function_body_chang
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.fip_guard_journal_entry_reversal_event"
 
+
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_event_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_event_immutability_guard_triggers"] = [
+        row
+        for row in inventory["supplier_payment_reconciliation_event_immutability_guard_triggers"]
+        if row["trigger_name"] != "trg_supplier_payment_bank_reconciliation_events_no_truncate"
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_MISSING"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == (
+        "public.supplier_payment_bank_reconciliation_events."
+        "trg_supplier_payment_bank_reconciliation_events_no_truncate"
+    )
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_event_guard_is_disabled() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_event_immutability_guard_triggers"][0]["enabled_mode"] = "D"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_NOT_ENABLED"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_event_guard_definition_changes() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_event_immutability_guard_triggers"][0]["trigger_type"] = 19
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_DEFINITION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_event_guard_has_a_filter() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_event_immutability_guard_triggers"][0]["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_event_mutation_function_body_changes() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_event_immutability_guard_triggers"][0]["function_source"] = (
+        "BEGIN RETURN NULL; END;"
+    )
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.reject_supplier_payment_mutation"
