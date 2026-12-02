@@ -418,7 +418,7 @@ BEGIN
         END;
             """.split()
         ),
-        "fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation": " ".join(
+        "fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut": " ".join(
             """
 BEGIN
             RAISE EXCEPTION 'Supplier payment bank reconciliation ledger links are append-only'
@@ -2079,7 +2079,7 @@ def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_mutati
         if item["code"] == "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH"
     )
     assert finding["severity"] == "critical"
-    assert finding["object"] == "public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation"
+    assert finding["object"] == "public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut"
 
 
 def test_preflight_fails_when_a_reconciliation_period_lock_guard_is_missing() -> None:

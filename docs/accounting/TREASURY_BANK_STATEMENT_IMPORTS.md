@@ -611,10 +611,12 @@ Migration `20261130_0041` installs two append-only protections on
 | `trg_supplier_payment_bank_reconciliation_ledger_links_immutable` | BEFORE ROW UPDATE OR DELETE |
 | `trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate` | BEFORE STATEMENT TRUNCATE |
 
-Both invoke
-`public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation()`.
-The function rejects the operation with SQLSTATE `55000`; the same function
-is intentionally shared by the row-level and statement-level triggers.
+Both invoke the same public trigger function, whose catalog identifier is
+`fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut`. The source
+migration spells the identifier with an additional trailing `ation`, but that
+spelling exceeds PostgreSQL's 63-byte identifier limit and PostgreSQL stores
+the truncated 63-byte name shown here. The function rejects the operation with
+SQLSTATE `55000` and is shared by the row-level and statement-level triggers.
 
 The read-only runtime preflight now verifies both trigger definitions, enabled
 modes, absence of column filters, WHEN predicates and trigger arguments, the

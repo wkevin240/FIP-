@@ -1711,7 +1711,7 @@ async def test_runtime_preflight_detects_supplier_reconciliation_ledger_link_mut
     try:
         await cleanup_connection.execute(
             """
-            CREATE OR REPLACE FUNCTION public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation()
+            CREATE OR REPLACE FUNCTION public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut()
             RETURNS trigger
             LANGUAGE plpgsql
             AS $fip$
@@ -1737,7 +1737,7 @@ async def test_runtime_preflight_detects_supplier_reconciliation_ledger_link_mut
                     item for item in report["findings"]
                     if item["code"]
                     == "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH"
-                    and item.get("object") == "public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation"
+                    and item.get("object") == "public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut"
                 )
                 assert finding["severity"] == "critical"
                 assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
@@ -1749,7 +1749,7 @@ async def test_runtime_preflight_detects_supplier_reconciliation_ledger_link_mut
             if function_replaced:
                 await cleanup_connection.execute(
                     """
-                    CREATE OR REPLACE FUNCTION public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation()
+                    CREATE OR REPLACE FUNCTION public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut()
                     RETURNS trigger
                     LANGUAGE plpgsql
                     AS $fip$
