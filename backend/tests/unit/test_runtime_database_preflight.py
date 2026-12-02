@@ -2374,7 +2374,7 @@ def test_preflight_fails_when_customer_reconciliation_source_evidence_function_b
     assert finding["severity"] == "critical"
 
 
-def test_reconciliation_cross_domain_trigger_names_fit_postgresql_identifier_limit()def test_reconciliation_cross_domain_trigger_names_fit_postgresql_identifier_limit() -> None:
+def test_reconciliation_cross_domain_trigger_names_fit_postgresql_identifier_limit() -> None:
     assert all(
         len(trigger_name.encode("utf-8")) <= 63
         for _, trigger_name, _, _, _ in RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS
