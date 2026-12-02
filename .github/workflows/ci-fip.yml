@@ -625,3 +625,62 @@ jobs:
           pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
           python -m app.db.runtime_role_preflight --format json --strict
           alembic check
+
+      - name: Reject inherited Treasury TRUNCATE grants for runtime role
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+          PGPASSWORD: "ci-only-database-password"
+        run: |
+          # Exercise migration 0061 from its immediate predecessor. The
+          # downgrade intentionally keeps direct TRUNCATE grants revoked.
+          alembic downgrade 20261201_0060
+          psql -h localhost -U postgres -d fip_quoted_role_db \
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          CREATE ROLE fip_treasury_truncate_ci
+              NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+          GRANT TRUNCATE ON TABLE public.treasury_bank_accounts
+              TO fip_treasury_truncate_ci;
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'GRANT fip_treasury_truncate_ci TO %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          SQL
+          if alembic upgrade head > /tmp/fip-inherited-truncate-role.log 2>&1; then
+            cat /tmp/fip-inherited-truncate-role.log
+            echo "Expected migration 0061 to reject an assumable TRUNCATE grant"
+            exit 1
+          fi
+          if ! grep -Fq "retains direct or assumable TRUNCATE privilege on public.treasury_bank_accounts" /tmp/fip-inherited-truncate-role.log; then
+            cat /tmp/fip-inherited-truncate-role.log
+            echo "Migration failed for an unexpected reason"
+            exit 1
+          fi
+          test "$(psql -h localhost -U postgres -d fip_quoted_role_db -Atqc 'SELECT version_num FROM alembic_version')" = "20261201_0060"
+          psql -h localhost -U postgres -d fip_quoted_role_db \
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'REVOKE fip_treasury_truncate_ci FROM %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          REVOKE TRUNCATE ON TABLE public.treasury_bank_accounts
+              FROM fip_treasury_truncate_ci;
+          DROP ROLE fip_treasury_truncate_ci;
+          SQL
+          alembic upgrade head
+          pytest -q backend/tests/integration/test_bank_statement_import_postgres_integrity.py
+          python -m app.db.runtime_role_preflight --format json --strict
+          alembic check
