@@ -131,9 +131,9 @@ La recherche est volontairement conservatrice et explicable :
 - aucune tolérance de date, conversion de devise, égalité partielle ou rapprochement approximatif n'est supposé ;
 - les candidats multiples, les mouvements concurrents de même montant/date et les listes tronquées sont signalés comme ambigus.
 
-Les statuts `NOT_APPLICABLE`, `NO_CANDIDATE`, `CANDIDATE_FOUND`, `AMBIGUOUS` et `REFERENCE_CONFLICT` décrivent uniquement le résultat de la recherche. Même un candidat unique n'est pas une confirmation bancaire. L'endpoint ne crée aucune association, n'alloue aucun reçu, ne modifie aucun mouvement, ne poste aucune écriture et ne produit aucun événement d'audit de mutation. Une décision humaine et un workflow persistant de rapprochement restent nécessaires.
+Les statuts `NOT_APPLICABLE`, `NO_CANDIDATE`, `CANDIDATE_FOUND`, `EVIDENCE_INCOMPLETE`, `AMBIGUOUS` et `REFERENCE_CONFLICT` décrivent uniquement le résultat de la recherche. Même un candidat unique n'est pas une confirmation bancaire. L'endpoint ne crée aucune association, n'alloue aucun reçu, ne modifie aucun mouvement, ne poste aucune écriture et ne produit aucun événement d'audit de mutation. Une décision humaine et un workflow persistant de rapprochement restent nécessaires.
 
-La réponse expose également le lot source, son format et son hash SHA-256. `source_available` indique si les octets originaux sont conservés ; un hash ou un CSV fourni par un opérateur ne constitue pas, à lui seul, une confirmation indépendante de la banque.
+La réponse expose également le lot source, son format, son hash SHA-256 et la ligne importée exacte. `source_available` indique que les octets originaux sont conservés avec une taille cohérente ; `source_sha256_verified` confirme que le hash recalculé correspond au contenu ; `source_line_available` confirme qu'une ligne `IMPORTED` du même lot référence le mouvement avec le même identifiant externe et le même `row_hash`. Un candidat exact dont une de ces preuves manque ou diverge reçoit `EVIDENCE_INCOMPLETE` et ne peut pas être proposé. Le fichier fourni par l'opérateur ne constitue toujours pas, à lui seul, une confirmation indépendante de la banque.
 
 ## Contrat PostgreSQL de la prévisualisation
 
@@ -159,9 +159,9 @@ Le workflow persistant utilise les routes suivantes :
 - POST `.../customer-reconciliation/confirmations/{confirmation_event_id}/reversal`
 - GET `.../customer-reconciliation/events`
 
-Chaque écriture exige une clé `idempotency_key` propre à l'acteur et au mouvement. Une proposition n'est acceptée que si la prévisualisation retourne un candidat unique, non ambigu, avec égalité exacte du montant, de la date d'opération et de la devise. Les références seules ne suffisent jamais à proposer une confirmation.
+Chaque écriture exige une clé `idempotency_key` propre à l'acteur et au mouvement. Une proposition n'est acceptée que si la prévisualisation retourne un candidat unique, non ambigu, avec égalité exacte du montant, de la date d'opération et de la devise, et si les octets du relevé passent le contrôle SHA-256 avec une ligne `IMPORTED` dont le `row_hash` correspond au mouvement. Les références seules ne suffisent jamais à proposer une confirmation.
 
-Le registre `bank_reconciliation_events` conserve les événements `PROPOSED`, `CONFIRMED`, `REJECTED` et `REVERSED`, avec une séquence tenant/mouvement, le lien vers l'événement précédent, l'acteur, l'heure UTC, la raison éventuelle et un instantané JSON de la preuve utilisée lors de la proposition. Les octets source restent ceux du lot d'import ; `source_available` est conservé dans l'instantané et un fichier fourni par un opérateur ne devient pas une confirmation indépendante de la banque.
+Le registre `bank_reconciliation_events` conserve les événements `PROPOSED`, `CONFIRMED`, `REJECTED` et `REVERSED`, avec une séquence tenant/mouvement, le lien vers l'événement précédent, l'acteur, l'heure UTC, la raison éventuelle et un instantané JSON de la preuve utilisée lors de la proposition. Cet instantané conserve le hash du lot, le numéro de ligne, le `row_hash` et les résultats des vérifications SHA-256/provenance. Les octets source restent ceux du lot d'import ; ils ne deviennent pas une confirmation indépendante de la banque.
 
 La base PostgreSQL verrouille le mouvement et le reçu, impose la séquence et les transitions autorisées, exige un acteur membre actif du tenant, interdit l'auto-confirmation et l'auto-rejet par le proposant, interdit l'auto-annulation par le confirmateur, et empêche qu'un reçu soit simultanément confirmé contre deux mouvements différents. Les événements ne peuvent être ni modifiés, ni supprimés, ni tronqués. Les événements Audit correspondants sont ajoutés dans la même transaction.
 
@@ -583,8 +583,9 @@ arguments, the expected public SECURITY INVOKER PL/pgSQL function, its
 zero-argument signature and the normalized function body installed by the
 corresponding migration. Missing, disabled, retargeted, filtered or
 body-drifted guards produce critical findings. The JSON and text summaries
-report the four cross-domain guards separately from append-only and
-period-lock controls.
+report five reconciliation-integrity guards: the four cross-domain/lifecycle
+guards plus the customer source-evidence guard, separately from append-only
+and period-lock controls.
 
 This is a point-in-time catalog verification. It does not prove that a
 reconciliation is economically correct, that a bank statement is authentic,
