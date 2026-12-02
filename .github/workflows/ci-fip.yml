@@ -415,6 +415,8 @@ jobs:
           POSTGRES_USER: 'fip runtime "quoted'' ci'
           POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
           POSTGRES_DB: fip_quoted_role_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
         run: |
           pytest -q backend/tests/integration/test_runtime_database_role_postgres.py
           pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
@@ -443,6 +445,8 @@ jobs:
           POSTGRES_USER: fip_user
           POSTGRES_PASSWORD: "ci-only-legacy-runtime-password"
           POSTGRES_DB: fip_quoted_role_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
           PGPASSWORD: "ci-only-database-password"
         run: |
           alembic downgrade 20261201_0059
@@ -499,6 +503,8 @@ jobs:
           POSTGRES_USER: 'fip runtime "quoted'' ci'
           POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
           POSTGRES_DB: fip_quoted_role_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
           PGPASSWORD: "ci-only-migration-password"
         run: |
           alembic downgrade 20261201_0059
