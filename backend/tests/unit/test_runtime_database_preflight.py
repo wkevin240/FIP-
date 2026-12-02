@@ -8,6 +8,7 @@ from app.db.runtime_role_preflight import (
     RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS,
     _normalize_trigger_when_condition,
+    _extract_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     _normalize_trigger_function_source,
     _render_text,
@@ -2158,3 +2159,19 @@ def test_preflight_fails_when_a_reconciliation_cross_domain_function_body_change
     )
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.fip_guard_reconciliation_reversal_link_status"
+
+
+def test_trigger_when_condition_is_extracted_from_deparsed_trigger_definition() -> None:
+    definition = (
+        "CREATE TRIGGER guard BEFORE INSERT ON public.events FOR EACH ROW "
+        "WHEN (((event_type)::text = 'REVERSED'::text)) "
+        "EXECUTE FUNCTION public.guard_function()"
+    )
+
+    assert _extract_trigger_when_condition(definition) == (
+        "((event_type)::text = 'REVERSED'::text)"
+    )
+    assert _extract_trigger_when_condition(
+        "CREATE TRIGGER guard BEFORE INSERT ON public.events FOR EACH ROW "
+        "EXECUTE FUNCTION public.guard_function()"
+    ) is None
