@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Any
@@ -268,6 +269,158 @@ RECONCILIATION_PERIOD_LOCK_FUNCTION_SOURCE = " ".join(
     END;
     """.split()
 )
+
+
+RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS = (
+    (
+        "bank_reconciliation_events",
+        "trg_bank_reconciliation_event_guard_ledger_link",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_reconciliation_reversal_link_status",
+        None,
+    ),
+    (
+        "bank_reconciliation_ledger_links",
+        "trg_bank_reconciliation_ledger_link_z_cross_domain_guard",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_cross_domain_reconciliation_ledger_link",
+        None,
+    ),
+    (
+        "supplier_payment_bank_reconciliation_ledger_links",
+        "trg_supplier_payment_bank_reconciliation_ledger_link_z_cross_domain_guard",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_cross_domain_reconciliation_ledger_link",
+        None,
+    ),
+    (
+        "supplier_payment_bank_reconciliation_events",
+        "trg_supplier_payment_reconciliation_linked_entry_reversal_guard",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_supplier_reconciliation_linked_entry_reversal",
+        "event_type='REVERSED'",
+    ),
+)
+
+RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES = {
+    "fip_guard_reconciliation_reversal_link_status": " ".join(
+        """
+        DECLARE
+            v_latest_link bank_reconciliation_ledger_links%ROWTYPE;
+            v_has_link boolean;
+            v_linked_entry_status text;
+        BEGIN
+            IF NEW.event_type <> 'REVERSED' THEN
+                RETURN NEW;
+            END IF;
+
+            -- Use the same bank-movement serialization root as both application services.
+            PERFORM 1
+              FROM bank_transactions
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.bank_transaction_id
+             FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Reconciliation bank transaction is not available in this tenant'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            SELECT * INTO v_latest_link
+              FROM bank_reconciliation_ledger_links
+             WHERE organization_id = NEW.organization_id
+               AND reconciliation_event_id = NEW.previous_event_id
+             ORDER BY link_sequence DESC
+             LIMIT 1
+             FOR UPDATE;
+            v_has_link := FOUND;
+
+            IF v_has_link THEN
+                SELECT status::text
+                  INTO v_linked_entry_status
+                  FROM journal_entries
+                 WHERE organization_id = NEW.organization_id
+                   AND id = v_latest_link.journal_entry_id
+                 FOR UPDATE;
+
+                IF NOT FOUND OR v_linked_entry_status IS DISTINCT FROM 'REVERSED' THEN
+                    RAISE EXCEPTION 'Linked journal entry must be reversed before reconciliation reversal'
+                        USING ERRCODE = '23514';
+                END IF;
+            END IF;
+
+            RETURN NEW;
+        END;
+        """.split()
+    ),
+    "fip_guard_cross_domain_reconciliation_ledger_link": " ".join(
+        """
+        DECLARE
+            v_entry_id text;
+        BEGIN
+            SELECT id INTO v_entry_id
+              FROM journal_entries
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.journal_entry_id
+             FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Journal entry is not available in this tenant'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            IF TG_TABLE_NAME = 'bank_reconciliation_ledger_links' THEN
+                IF EXISTS (
+                    SELECT 1
+                      FROM supplier_payment_bank_reconciliation_ledger_links
+                     WHERE organization_id = NEW.organization_id
+                       AND journal_entry_id = NEW.journal_entry_id
+                ) THEN
+                    RAISE EXCEPTION 'Journal entry is already linked to a supplier reconciliation'
+                        USING ERRCODE = '23505';
+                END IF;
+            ELSE
+                IF EXISTS (
+                    SELECT 1
+                      FROM bank_reconciliation_ledger_links
+                     WHERE organization_id = NEW.organization_id
+                       AND journal_entry_id = NEW.journal_entry_id
+                ) THEN
+                    RAISE EXCEPTION 'Journal entry is already linked to a customer reconciliation'
+                        USING ERRCODE = '23505';
+                END IF;
+            END IF;
+            RETURN NEW;
+        END;
+        """.split()
+    ),
+    "fip_guard_supplier_reconciliation_linked_entry_reversal": " ".join(
+        """
+        DECLARE
+            v_latest_link supplier_payment_bank_reconciliation_ledger_links%ROWTYPE;
+            v_entry_status text;
+        BEGIN
+            SELECT * INTO v_latest_link
+              FROM supplier_payment_bank_reconciliation_ledger_links
+             WHERE organization_id = NEW.organization_id
+               AND reconciliation_event_id = NEW.previous_event_id
+             ORDER BY link_sequence DESC
+             LIMIT 1
+             FOR UPDATE;
+            IF FOUND THEN
+                SELECT status::text INTO v_entry_status
+                  FROM journal_entries
+                 WHERE organization_id = NEW.organization_id
+                   AND id = v_latest_link.journal_entry_id
+                 FOR UPDATE;
+                IF v_entry_status IS DISTINCT FROM 'REVERSED' THEN
+                    RAISE EXCEPTION 'Reverse the linked supplier journal entry before reversing its bank reconciliation'
+                        USING ERRCODE = '23514';
+                END IF;
+            END IF;
+            RETURN NEW;
+        END;
+        """.split()
+    ),
+}
 
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
 # by migrations 20260911_0009, 20261129_0032, 20261201_0048-0049 and 20261202_0061-0064. Whitespace is ignored, but
@@ -574,6 +727,25 @@ def _normalize_trigger_function_source(source: Any) -> str:
         index += 1
 
     return "".join(normalized).strip()
+
+
+def _normalize_trigger_when_condition(source: Any) -> str | None:
+    """Canonicalize the reviewed simple reconciliation WHEN predicate.
+
+    PostgreSQL may render varchar equality with explicit text/character casts
+    and redundant parentheses. Those presentation details are ignored; the
+    remaining operator and operands must still match exactly.
+    """
+    raw = str(source or "").strip()
+    if not raw:
+        return None
+    raw = re.sub(
+        r"::(?:text|character varying(?:\(\d+\))?|varchar(?:\(\d+\))?)",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"[\s()]", "", raw).lower()
 
 
 async def _fetch_rows(
@@ -977,6 +1149,7 @@ async def collect_runtime_database_inventory(
                routine_language.lanname AS function_language,
                cardinality(trigger_row.tgattr)::int AS update_column_count,
                trigger_row.tgqual IS NOT NULL AS has_when_condition,
+               pg_get_expr(trigger_row.tgqual, trigger_row.tgrelid) AS when_condition,
                trigger_row.tgnargs::int AS trigger_argument_count,
                octet_length(trigger_row.tgargs)::int AS trigger_argument_bytes
           FROM pg_trigger AS trigger_row
@@ -1109,7 +1282,16 @@ async def collect_runtime_database_inventory(
                 for table_name, trigger_name, _, _
                 in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS
             }
+        ],        "reconciliation_cross_domain_guard_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if (row["table_name"], row["trigger_name"])
+            in {
+                (table_name, trigger_name)
+                for table_name, trigger_name, _, _, _ in RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS
+            }
         ],
+
     }
 
 
@@ -2428,6 +2610,116 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             )
             reported_reconciliation_period_lock_function_body_mismatch = True
 
+
+    reconciliation_cross_domain_guard_rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in inventory.get("reconciliation_cross_domain_guard_triggers", [])
+    }
+    reported_reconciliation_cross_domain_function_body_mismatches: set[str] = set()
+    for (
+        table_name,
+        trigger_name,
+        required_type,
+        expected_function_name,
+        expected_when_condition,
+    ) in RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS:
+        object_name = f"public.{table_name}.{trigger_name}"
+        trigger = reconciliation_cross_domain_guard_rows.get((table_name, trigger_name))
+        if trigger is None:
+            add(
+                "RECONCILIATION_CROSS_DOMAIN_GUARD_MISSING",
+                "A required cross-domain reconciliation or linked-entry reversal guard is missing",
+                object_name=object_name,
+            )
+            continue
+
+        if trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "RECONCILIATION_CROSS_DOMAIN_GUARD_NOT_ENABLED",
+                "A cross-domain reconciliation guard is disabled or only enabled for replica sessions",
+                object_name=object_name,
+            )
+
+        try:
+            actual_type = int(trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            actual_type = 0
+        if actual_type != required_type:
+            add(
+                "RECONCILIATION_CROSS_DOMAIN_GUARD_DEFINITION_MISMATCH",
+                "A cross-domain reconciliation guard no longer matches its exact BEFORE ROW INSERT definition",
+                object_name=object_name,
+            )
+
+        try:
+            update_column_count = int(trigger.get("update_column_count"))
+            trigger_argument_count = int(trigger.get("trigger_argument_count"))
+            trigger_argument_bytes = int(trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            update_column_count = -1
+            trigger_argument_count = -1
+            trigger_argument_bytes = -1
+        actual_when_condition = _normalize_trigger_when_condition(
+            trigger.get("when_condition")
+        )
+        expected_when_matches = (
+            actual_when_condition == expected_when_condition
+            and trigger.get("has_when_condition") is (expected_when_condition is not None)
+        )
+        if (
+            update_column_count != 0
+            or not expected_when_matches
+            or trigger_argument_count != 0
+            or trigger_argument_bytes != 0
+        ):
+            add(
+                "RECONCILIATION_CROSS_DOMAIN_GUARD_FILTER_MISMATCH",
+                "Cross-domain reconciliation guards must retain their reviewed WHEN predicate and have no column filter or trigger arguments",
+                object_name=object_name,
+            )
+
+        function_target_matches = (
+            trigger.get("function_schema") == "public"
+            and trigger.get("function_name") == expected_function_name
+            and trigger.get("return_type") == "trigger"
+            and trigger.get("security_definer") is False
+        )
+        if not function_target_matches:
+            add(
+                "RECONCILIATION_CROSS_DOMAIN_GUARD_FUNCTION_MISMATCH",
+                "A cross-domain reconciliation guard no longer invokes its expected public SECURITY INVOKER function",
+                object_name=object_name,
+            )
+            continue
+
+        expected_source = RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES.get(
+            expected_function_name
+        )
+        try:
+            actual_argument_count = int(trigger.get("function_argument_count"))
+        except (TypeError, ValueError):
+            actual_argument_count = -1
+        body_matches = (
+            expected_source is not None
+            and trigger.get("function_language") == "plpgsql"
+            and actual_argument_count == 0
+            and _normalize_trigger_function_source(trigger.get("function_source"))
+            == expected_source
+        )
+        if (
+            not body_matches
+            and expected_function_name
+            not in reported_reconciliation_cross_domain_function_body_mismatches
+        ):
+            add(
+                "RECONCILIATION_CROSS_DOMAIN_GUARD_FUNCTION_BODY_MISMATCH",
+                "A cross-domain reconciliation guard function no longer matches its reviewed migration body",
+                object_name=f"public.{expected_function_name}",
+            )
+            reported_reconciliation_cross_domain_function_body_mismatches.add(
+                expected_function_name
+            )
+
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
     status = "FAIL" if critical_count else "PASS_WITH_WARNINGS" if warning_count else "PASS"
@@ -2495,6 +2787,12 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS
                 if (table_name, trigger_name) in reconciliation_period_lock_guard_rows
             ),
+            "reconciliation_cross_domain_guard_triggers": sum(
+                1
+                for table_name, trigger_name, _, _, _
+                in RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS
+                if (table_name, trigger_name) in reconciliation_cross_domain_guard_rows
+            ),
         },
         "findings": findings,
     }
@@ -2550,7 +2848,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["close_run_immutability_guard_triggers"]} period-close evidence immutability guards, '
             f'{summary["journal_reversal_event_guard_triggers"]} journal-reversal event guards, '
             f'{summary["supplier_payment_reconciliation_event_immutability_guard_triggers"]} supplier-payment reconciliation event immutability guards, '
-            f'{summary["reconciliation_period_lock_guard_triggers"]} reconciliation period-lock guards'
+            f'{summary["reconciliation_period_lock_guard_triggers"]} reconciliation period-lock guards, '
+            f'{summary["reconciliation_cross_domain_guard_triggers"]} reconciliation cross-domain guards'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
