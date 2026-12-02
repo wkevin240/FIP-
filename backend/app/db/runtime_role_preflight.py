@@ -748,6 +748,18 @@ def _normalize_trigger_when_condition(source: Any) -> str | None:
     return re.sub(r"[\s()]", "", raw).lower()
 
 
+
+def _extract_trigger_when_condition(trigger_definition: Any) -> str | None:
+    """Extract a trigger WHEN expression from PostgreSQL's deparsed definition."""
+    raw = str(trigger_definition or "")
+    match = re.search(
+        r"\\bWHEN\\s*\\((.*)\\)\\s*EXECUTE\\s+FUNCTION\\b",
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return match.group(1).strip() if match else None
+
+
 async def _fetch_rows(
     connection: AsyncConnection | AsyncSession,
     statement: str,
@@ -951,6 +963,11 @@ async def collect_runtime_database_inventory(
         {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
     )
 
+    for trigger in treasury_source_guard_triggers:
+        trigger["when_condition"] = _extract_trigger_when_condition(
+            trigger.get("trigger_definition")
+        )
+
     event_trigger_routines = await _fetch_rows(
         connection,
         """
@@ -1149,7 +1166,7 @@ async def collect_runtime_database_inventory(
                routine_language.lanname AS function_language,
                cardinality(trigger_row.tgattr)::int AS update_column_count,
                trigger_row.tgqual IS NOT NULL AS has_when_condition,
-               pg_get_expr(trigger_row.tgqual, trigger_row.tgrelid) AS when_condition,
+               pg_get_triggerdef(trigger_row.oid, true) AS trigger_definition,
                trigger_row.tgnargs::int AS trigger_argument_count,
                octet_length(trigger_row.tgargs)::int AS trigger_argument_bytes
           FROM pg_trigger AS trigger_row
