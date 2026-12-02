@@ -298,7 +298,7 @@ RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS = (
         "trg_supplier_payment_reconciliation_linked_entry_reversal_guard",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
         "fip_guard_supplier_reconciliation_linked_entry_reversal",
-        "event_type='reversed'",
+        "new.event_type='REVERSED'",
     ),
 )
 
@@ -423,7 +423,8 @@ RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES = {
 }
 
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
-# by migrations 20260911_0009, 20261129_0032, 20261201_0048-0049 and 20261202_0061-0064. Whitespace is ignored, but
+# by migrations 20260911_0009, 20261129_0032, 20261129_0038, 20261130_0041,
+# 20261201_0048-0049 and 20261202_0061-0064. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
 IMMUTABILITY_GUARD_FUNCTIONS = {
     "fip_guard_treasury_bank_account_config": {
@@ -730,34 +731,30 @@ def _normalize_trigger_function_source(source: Any) -> str:
 
 
 def _normalize_trigger_when_condition(source: Any) -> str | None:
-    """Canonicalize the reviewed simple reconciliation WHEN predicate.
+    """Canonicalize a PostgreSQL WHEN expression without changing literals.
 
-    PostgreSQL may render varchar equality with explicit text/character casts
-    and redundant parentheses. Those presentation details are ignored; the
-    remaining operator and operands must still match exactly.
+    PostgreSQL may add presentation-only casts and parentheses around a
+    trigger predicate. Normalize those outside SQL string literals only.
+    Identifiers and keywords are case-insensitive; literal values are not.
     """
     raw = str(source or "").strip()
     if not raw:
         return None
-    raw = re.sub(
-        r"::(?:text|character varying(?:\(\d+\))?|varchar(?:\(\d+\))?)",
-        "",
-        raw,
-        flags=re.IGNORECASE,
-    )
-    return re.sub(r"[\s()]", "", raw).lower()
 
-
-
-def _extract_trigger_when_condition(trigger_definition: Any) -> str | None:
-    """Extract a trigger WHEN expression from PostgreSQL's deparsed definition."""
-    raw = str(trigger_definition or "")
-    upper = raw.upper()
-    when_index = upper.find(" WHEN ")
-    execute_index = upper.rfind(" EXECUTE FUNCTION ")
-    if when_index < 0 or execute_index <= when_index:
-        return None
-    return raw[when_index + len(" WHEN "):execute_index].strip()
+    parts = re.split(r"('(?:''|[^'])*')", raw)
+    normalized: list[str] = []
+    for part in parts:
+        if part.startswith("'") and part.endswith("'"):
+            normalized.append(part)
+            continue
+        part = re.sub(
+            r"::(?:text|character varying(?:\(\d+\))?|varchar(?:\(\d+\))?)",
+            "",
+            part,
+            flags=re.IGNORECASE,
+        )
+        normalized.append(re.sub(r"[\s()]", "", part).lower())
+    return "".join(normalized)
 
 
 async def _fetch_rows(
@@ -1161,7 +1158,7 @@ async def collect_runtime_database_inventory(
                routine_language.lanname AS function_language,
                cardinality(trigger_row.tgattr)::int AS update_column_count,
                trigger_row.tgqual IS NOT NULL AS has_when_condition,
-               pg_get_triggerdef(trigger_row.oid, true) AS trigger_definition,
+               pg_get_expr(trigger_row.tgqual, trigger_row.tgrelid) AS when_condition,
                trigger_row.tgnargs::int AS trigger_argument_count,
                octet_length(trigger_row.tgargs)::int AS trigger_argument_bytes
           FROM pg_trigger AS trigger_row
@@ -1195,11 +1192,6 @@ async def collect_runtime_database_inventory(
          ORDER BY relation.relname, trigger_row.tgname
         """,
     )
-
-    for trigger in treasury_source_guard_triggers:
-        trigger["when_condition"] = _extract_trigger_when_condition(
-            trigger.get("trigger_definition")
-        )
 
     return {
         "expected_role": expected_role,

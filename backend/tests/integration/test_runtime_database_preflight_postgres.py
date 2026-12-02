@@ -14,7 +14,6 @@ from app.db.runtime_role_preflight import (
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
     RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS,
-    _normalize_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     AUDIT_LOGS_ROW_GUARD_TRIGGERS,
     AUDIT_LOGS_TRUNCATE_GUARD,
@@ -55,20 +54,6 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     expected_role=username,
                 )
                 report = build_runtime_preflight_report(inventory)
-                supplier_reversal_catalog_row = next(
-                    row
-                    for row in inventory["reconciliation_cross_domain_guard_triggers"]
-                    if row["trigger_name"]
-                    == "trg_supplier_payment_reconciliation_linked_entry_reversal_guard"
-                )
-                print(
-                    "Supplier reversal trigger WHEN diagnostic:",
-                    supplier_reversal_catalog_row.get("trigger_definition"),
-                    supplier_reversal_catalog_row.get("when_condition"),
-                    _normalize_trigger_when_condition(
-                        supplier_reversal_catalog_row.get("when_condition")
-                    ),
-                )
                 assert report["status"] == "PASS", report["findings"]
                 assert report["summary"]["critical"] == 0
                 assert report["summary"]["warnings"] == 0

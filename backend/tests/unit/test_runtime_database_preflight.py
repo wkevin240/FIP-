@@ -8,7 +8,6 @@ from app.db.runtime_role_preflight import (
     RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS,
     _normalize_trigger_when_condition,
-    _extract_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     _normalize_trigger_function_source,
     _render_text,
@@ -2122,15 +2121,40 @@ def test_preflight_requires_the_exact_supplier_reversal_when_predicate() -> None
     assert finding["severity"] == "critical"
 
 
-def test_trigger_when_condition_normalization_ignores_only_presentation_casts() -> None:
+def test_trigger_when_condition_normalization_preserves_new_qualifier_and_literal_case() -> None:
     assert _normalize_trigger_when_condition(
-        "((event_type)::text = 'REVERSED'::text)"
-    ) == "event_type='reversed'"
+        "((NEW.event_type)::text = 'REVERSED'::text)"
+    ) == "new.event_type='REVERSED'"
     assert _normalize_trigger_when_condition(
-        "(event_type = 'CONFIRMED'::character varying(16))"
-    ) == "event_type='confirmed'"
+        "(new.event_type = 'CONFIRMED'::character varying(16))"
+    ) == "new.event_type='CONFIRMED'"
+    assert _normalize_trigger_when_condition(
+        "new.event_type = 'REVERSED::TEXT (X)'::text"
+    ) == "new.event_type='REVERSED::TEXT (X)'"
+    assert _normalize_trigger_when_condition(
+        "new.event_type = 'reversed'::text"
+    ) != "new.event_type='REVERSED'"
     assert _normalize_trigger_when_condition(None) is None
 
+
+def test_preflight_rejects_supplier_reversal_when_predicate_with_changed_literal_case() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row
+        for row in inventory["reconciliation_cross_domain_guard_triggers"]
+        if row["trigger_name"] == "trg_supplier_payment_reconciliation_linked_entry_reversal_guard"
+    )
+    trigger["when_condition"] = "new.event_type = 'reversed'"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "RECONCILIATION_CROSS_DOMAIN_GUARD_FILTER_MISMATCH"
+        and item["object"].endswith("trg_supplier_payment_reconciliation_linked_entry_reversal_guard")
+    )
+    assert finding["severity"] == "critical"
 
 def test_preflight_fails_when_a_reconciliation_cross_domain_function_target_changes() -> None:
     inventory = _inventory()
@@ -2159,22 +2183,6 @@ def test_preflight_fails_when_a_reconciliation_cross_domain_function_body_change
     )
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.fip_guard_reconciliation_reversal_link_status"
-
-
-def test_trigger_when_condition_is_extracted_from_deparsed_trigger_definition() -> None:
-    definition = (
-        "CREATE TRIGGER guard BEFORE INSERT ON public.events FOR EACH ROW "
-        "WHEN (((event_type)::text = 'REVERSED'::text)) "
-        "EXECUTE FUNCTION public.guard_function()"
-    )
-
-    assert _normalize_trigger_when_condition(
-        _extract_trigger_when_condition(definition)
-    ) == "event_type='reversed'"
-    assert _extract_trigger_when_condition(
-        "CREATE TRIGGER guard BEFORE INSERT ON public.events FOR EACH ROW "
-        "EXECUTE FUNCTION public.guard_function()"
-    ) is None
 
 
 def test_reconciliation_cross_domain_trigger_names_fit_postgresql_identifier_limit() -> None:
