@@ -571,8 +571,8 @@ a link when the same entry is already associated with the opposite
 reconciliation domain.
 
 The supplier reversal trigger is intentionally conditional:
-`WHEN (NEW.event_type = 'REVERSED')`. The preflight reads the stored predicate
-with `pg_get_expr(tgqual, tgrelid)` and compares it with the reviewed expression.
+`WHEN (NEW.event_type = 'REVERSED')`. The preflight reads the deparsed trigger
+definition with `pg_get_triggerdef` and extracts its `WHEN` expression.
 Parentheses and PostgreSQL's presentation-only text/varchar casts are normalized
 outside SQL string literals. Identifier case is normalized, but literal case and
 literal contents are preserved; a changed event value or predicate fails the check.

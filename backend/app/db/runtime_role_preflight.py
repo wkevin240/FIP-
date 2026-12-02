@@ -756,6 +756,17 @@ def _normalize_trigger_when_condition(source: Any) -> str | None:
         normalized.append(re.sub(r"[\s()]", "", part).lower())
     return "".join(normalized)
 
+def _extract_trigger_when_condition(trigger_definition: Any) -> str | None:
+    """Extract the WHEN expression from PostgreSQL's deparsed trigger definition."""
+    raw = str(trigger_definition or "")
+    upper = raw.upper()
+    when_index = upper.find(" WHEN ")
+    execute_index = upper.rfind(" EXECUTE FUNCTION ")
+    if when_index < 0 or execute_index <= when_index:
+        return None
+    return raw[when_index + len(" WHEN "):execute_index].strip()
+
+
 
 async def _fetch_rows(
     connection: AsyncConnection | AsyncSession,
@@ -1158,7 +1169,7 @@ async def collect_runtime_database_inventory(
                routine_language.lanname AS function_language,
                cardinality(trigger_row.tgattr)::int AS update_column_count,
                trigger_row.tgqual IS NOT NULL AS has_when_condition,
-               pg_get_expr(trigger_row.tgqual, trigger_row.tgrelid) AS when_condition,
+               pg_get_triggerdef(trigger_row.oid, true) AS trigger_definition,
                trigger_row.tgnargs::int AS trigger_argument_count,
                octet_length(trigger_row.tgargs)::int AS trigger_argument_bytes
           FROM pg_trigger AS trigger_row
@@ -1192,6 +1203,11 @@ async def collect_runtime_database_inventory(
          ORDER BY relation.relname, trigger_row.tgname
         """,
     )
+
+    for trigger in treasury_source_guard_triggers:
+        trigger["when_condition"] = _extract_trigger_when_condition(
+            trigger.get("trigger_definition")
+        )
 
     return {
         "expected_role": expected_role,
