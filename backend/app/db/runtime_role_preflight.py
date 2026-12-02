@@ -159,7 +159,7 @@ CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS = (
 )
 
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
-# by migrations 20260911_0009, 20261129_0032 and 20261202_0061-0063. Whitespace is ignored, but
+# by migrations 20260911_0009, 20261129_0032, 20261201_0049 and 20261202_0061-0063. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
 IMMUTABILITY_GUARD_FUNCTIONS = {
     "fip_guard_treasury_bank_account_config": {
