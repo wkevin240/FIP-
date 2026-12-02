@@ -102,3 +102,26 @@ The same deferred transaction boundary requires all four facts to agree at commi
 4. both journals have a complete, one-to-one `LedgerPosting` projection matching every line's source ID, account, amount, period and posting date.
 
 An approval event without a completed reversal, a posted reversal whose source remains POSTED, a REVERSED source without an exact posted counterpart, or a pair with missing/altered ledger postings cannot commit. Existing line immutability protects both line sets after posting. The database check supplements the service-generated reversal; it does not infer whether the underlying business reason is valid.
+
+## Runtime preflight coverage
+
+The read-only PostgreSQL runtime preflight now inventories the two guards on
+`journal_entry_reversal_events`:
+
+- `trg_journal_entry_reversal_event_guard` — BEFORE row INSERT/UPDATE/DELETE.
+  Its function enforces the reversal request/decision state machine on INSERT
+  and rejects UPDATE/DELETE attempts.
+- `trg_journal_reversal_event_no_truncate` — BEFORE statement TRUNCATE.
+
+For both triggers, preflight checks presence, ordinary/always enabled mode,
+the exact event and row/statement mask, absence of column filters, WHEN
+predicates and trigger arguments, and the expected public SECURITY INVOKER
+PL/pgSQL function with its reviewed zero-argument body. Missing or altered
+objects produce critical findings. The inventory count is exposed in JSON and
+text output.
+
+The check is read-only and point-in-time. It does not replace the event
+state-machine constraints, maker-checker authorization, deferred reversal-pair
+integrity, or application transaction boundaries, and it cannot prevent a
+database superuser from changing objects after the check completes. No
+accounting policy or OHADA/SYSCOHADA rule is inferred by this technical check.
