@@ -2298,6 +2298,9 @@ async def test_supplier_reconciliation_ledger_links_reject_privileged_truncate()
         before_count = await connection.fetchval(
             "SELECT COUNT(*) FROM public.supplier_payment_bank_reconciliation_ledger_links"
         )
+        assert before_count == 0, (
+            "The privileged TRUNCATE contract must run only against an empty CI ledger-link table"
+        )
         with pytest.raises(asyncpg.PostgresError) as denied:
             await connection.execute(
                 "TRUNCATE TABLE public.supplier_payment_bank_reconciliation_ledger_links"

@@ -634,7 +634,8 @@ objects after preflight completes.
 
 CI verifies that the runtime preflight detects a disabled row guard and a
 replacement non-enforcing function body. A separate privileged PostgreSQL
-test attempts TRUNCATE against the empty link table and requires SQLSTATE
-`55000`; it confirms that the row count is unchanged. These tests create no
+test first asserts that the link table is empty, then attempts TRUNCATE and
+requires SQLSTATE `55000`; it confirms that the row count is unchanged. If the
+CI table is unexpectedly non-empty, the test stops before issuing TRUNCATE. These tests create no
 payment, reconciliation, ledger-link or journal-entry business rows and do
 not modify staging or production databases.
