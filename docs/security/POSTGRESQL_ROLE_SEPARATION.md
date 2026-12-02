@@ -460,3 +460,30 @@ point-in-time and cannot prevent a superuser from changing database objects
 after preflight has completed.
 
 PostgreSQL reference: [pg_trigger catalog](https://www.postgresql.org/docs/15/catalog-pg-trigger.html).
+
+## Audit-log TRUNCATE protection
+
+The tenant audit chain is append-only at the row level: migration
+`20260911_0009` rejects UPDATE and DELETE on `public.audit_logs`. Those
+row triggers do not fire for PostgreSQL `TRUNCATE`.
+
+Migration `20261202_0063` revokes TRUNCATE from PUBLIC and the configured
+runtime role, rejects any direct or transitive role-membership path that
+would let the runtime assume a role with TRUNCATE, and installs
+`trg_audit_logs_no_truncate`. It reuses the existing
+`fip_audit_logs_append_only()` function, which rejects the statement with
+SQLSTATE `55000`. Downgrade removes the trigger but does not restore the
+privilege.
+
+The read-only preflight verifies the trigger's presence, enabled mode,
+BEFORE/TRUNCATE event mask, absence of filters and arguments, expected
+SECURITY INVOKER function target, PL/pgSQL language, zero-argument signature
+and reviewed function body. PostgreSQL integration tests verify the runtime
+has no effective TRUNCATE privilege, exercise the trigger with the CI-only
+privileged connection, and temporarily disable/replace the guard to prove
+preflight detects drift.
+
+This is a targeted audit-log persistence control, not a catalog-wide
+append-only certification. It is point-in-time and cannot prevent a
+superuser from changing database objects after preflight completes.
+
