@@ -69,14 +69,62 @@ def _inventory() -> dict:
         "trigger_routines": [],
         "event_trigger_routines": [],
         "treasury_source_guard_triggers": [
-            {"table_name": "treasury_bank_accounts", "trigger_name": "trg_treasury_bank_account_config", "enabled_mode": "O", "trigger_type": 27, "is_internal": False},
-            {"table_name": "bank_statement_imports", "trigger_name": "trg_bank_imports_immutable", "enabled_mode": "O", "trigger_type": 27, "is_internal": False},
-            {"table_name": "bank_transactions", "trigger_name": "trg_bank_transactions_immutable", "enabled_mode": "O", "trigger_type": 27, "is_internal": False},
-            {"table_name": "bank_statement_import_lines", "trigger_name": "trg_bank_import_lines_immutable", "enabled_mode": "O", "trigger_type": 27, "is_internal": False},
-            {"table_name": "treasury_bank_accounts", "trigger_name": "trg_treasury_bank_accounts_no_truncate", "enabled_mode": "O", "trigger_type": 34, "is_internal": False},
-            {"table_name": "bank_statement_imports", "trigger_name": "trg_bank_statement_imports_no_truncate", "enabled_mode": "O", "trigger_type": 34, "is_internal": False},
-            {"table_name": "bank_transactions", "trigger_name": "trg_bank_transactions_no_truncate", "enabled_mode": "O", "trigger_type": 34, "is_internal": False},
-            {"table_name": "bank_statement_import_lines", "trigger_name": "trg_bank_statement_import_lines_no_truncate", "enabled_mode": "O", "trigger_type": 34, "is_internal": False},
+            {
+                "table_name": "treasury_bank_accounts",
+                "trigger_name": "trg_treasury_bank_account_config",
+                "enabled_mode": "O",
+                "trigger_type": 27,
+                "is_internal": False,
+            },
+            {
+                "table_name": "bank_statement_imports",
+                "trigger_name": "trg_bank_imports_immutable",
+                "enabled_mode": "O",
+                "trigger_type": 27,
+                "is_internal": False,
+            },
+            {
+                "table_name": "bank_transactions",
+                "trigger_name": "trg_bank_transactions_immutable",
+                "enabled_mode": "O",
+                "trigger_type": 27,
+                "is_internal": False,
+            },
+            {
+                "table_name": "bank_statement_import_lines",
+                "trigger_name": "trg_bank_import_lines_immutable",
+                "enabled_mode": "O",
+                "trigger_type": 27,
+                "is_internal": False,
+            },
+            {
+                "table_name": "treasury_bank_accounts",
+                "trigger_name": "trg_treasury_bank_accounts_no_truncate",
+                "enabled_mode": "O",
+                "trigger_type": 34,
+                "is_internal": False,
+            },
+            {
+                "table_name": "bank_statement_imports",
+                "trigger_name": "trg_bank_statement_imports_no_truncate",
+                "enabled_mode": "O",
+                "trigger_type": 34,
+                "is_internal": False,
+            },
+            {
+                "table_name": "bank_transactions",
+                "trigger_name": "trg_bank_transactions_no_truncate",
+                "enabled_mode": "O",
+                "trigger_type": 34,
+                "is_internal": False,
+            },
+            {
+                "table_name": "bank_statement_import_lines",
+                "trigger_name": "trg_bank_statement_import_lines_no_truncate",
+                "enabled_mode": "O",
+                "trigger_type": 34,
+                "is_internal": False,
+            },
         ],
         "protected_tables": [
             {
@@ -547,7 +595,9 @@ def test_preflight_fails_when_a_treasury_source_guard_is_disabled_or_replica_onl
             item for item in report["findings"]
             if item["code"] == "TREASURY_SOURCE_GUARD_NOT_ENABLED"
         )
-        assert finding["object"] == "public.bank_statement_imports.trg_bank_statement_imports_no_truncate"
+        assert finding["object"] == (
+            "public.bank_statement_imports.trg_bank_statement_imports_no_truncate"
+        )
 
 
 def test_preflight_fails_when_a_treasury_source_guard_event_definition_changes() -> None:
@@ -556,7 +606,8 @@ def test_preflight_fails_when_a_treasury_source_guard_event_definition_changes()
         row for row in inventory["treasury_source_guard_triggers"]
         if row["trigger_name"] == "trg_bank_imports_immutable"
     )
-    trigger["trigger_type"] = 34
+    # Adding INSERT while retaining UPDATE/DELETE must still be treated as drift.
+    trigger["trigger_type"] = 31
 
     report = build_runtime_preflight_report(inventory)
 
@@ -565,4 +616,6 @@ def test_preflight_fails_when_a_treasury_source_guard_event_definition_changes()
         item for item in report["findings"]
         if item["code"] == "TREASURY_SOURCE_GUARD_DEFINITION_MISMATCH"
     )
-    assert finding["object"] == "public.bank_statement_imports.trg_bank_imports_immutable"
+    assert finding["object"] == (
+        "public.bank_statement_imports.trg_bank_imports_immutable"
+    )
