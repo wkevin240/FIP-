@@ -1560,6 +1560,9 @@ async def test_supplier_reconciliation_events_reject_privileged_truncate() -> No
         ),
         pool_pre_ping=True,
     )
+    child_table = "supplier_payment_bank_reconciliation_ledger_links"
+    child_truncate_trigger = "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate"
+    child_guard_disabled = False
     try:
         async with engine.connect() as connection:
             transaction = await connection.begin()
@@ -1577,18 +1580,39 @@ async def test_supplier_reconciliation_events_reject_privileged_truncate() -> No
                 if transaction.is_active:
                     await transaction.rollback()
 
+        # The immutable ledger-link table references this event table. Disable
+        # only its own TRUNCATE guard so CASCADE reaches the event table's
+        # trigger; the target guard must still reject the privileged command.
+        await cleanup_connection.execute(
+            f'ALTER TABLE public."{child_table}" DISABLE TRIGGER "{child_truncate_trigger}"'
+        )
+        child_guard_disabled = True
+
         before_count = await cleanup_connection.fetchval(
             "SELECT COUNT(*) FROM public.supplier_payment_bank_reconciliation_events"
         )
+        before_link_count = await cleanup_connection.fetchval(
+            "SELECT COUNT(*) FROM public.supplier_payment_bank_reconciliation_ledger_links"
+        )
         with pytest.raises(asyncpg.PostgresError) as denied:
             await cleanup_connection.execute(
-                "TRUNCATE TABLE public.supplier_payment_bank_reconciliation_events"
+                "TRUNCATE TABLE public.supplier_payment_bank_reconciliation_events CASCADE"
             )
         assert denied.value.sqlstate == "55000"
         after_count = await cleanup_connection.fetchval(
             "SELECT COUNT(*) FROM public.supplier_payment_bank_reconciliation_events"
         )
+        after_link_count = await cleanup_connection.fetchval(
+            "SELECT COUNT(*) FROM public.supplier_payment_bank_reconciliation_ledger_links"
+        )
         assert after_count == before_count
+        assert after_link_count == before_link_count
     finally:
-        await cleanup_connection.close()
-        await engine.dispose()
+        try:
+            if child_guard_disabled:
+                await cleanup_connection.execute(
+                    f'ALTER TABLE public."{child_table}" ENABLE TRIGGER "{child_truncate_trigger}"'
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
