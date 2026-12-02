@@ -398,11 +398,13 @@ eight integrity triggers protecting the four immutable Treasury source tables:
 
 For each required trigger, the preflight verifies that it exists, is enabled
 for ordinary application sessions (tgenabled = O) or always enabled
-(tgenabled = A), and still carries the expected event/row-level bits from
-pg_trigger.tgtype. A missing trigger, a disabled trigger (D), a replica-only
-trigger (R) or a changed event definition is a critical finding. The preflight
-remains read-only: it reports drift and never attempts to recreate or enable
-a trigger.
+(tgenabled = A), and still carries the exact expected event/row-level bits
+from pg_trigger.tgtype. It also verifies the expected public trigger-function
+name, trigger return type and SECURITY INVOKER mode. A missing trigger, a
+disabled trigger (D), a replica-only trigger (R), a changed event definition
+or a changed function target/security mode is a critical finding. The
+preflight remains read-only: it reports drift and never attempts to recreate
+or enable a trigger. It does not fingerprint the PL/pgSQL function body.
 
 The PostgreSQL integration contract temporarily disables one TRUNCATE guard
 with the CI-only privileged cleanup identity, runs the preflight through the
