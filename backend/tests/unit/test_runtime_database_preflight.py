@@ -2175,3 +2175,10 @@ def test_trigger_when_condition_is_extracted_from_deparsed_trigger_definition() 
         "CREATE TRIGGER guard BEFORE INSERT ON public.events FOR EACH ROW "
         "EXECUTE FUNCTION public.guard_function()"
     ) is None
+
+
+def test_reconciliation_cross_domain_trigger_names_fit_postgresql_identifier_limit() -> None:
+    assert all(
+        len(trigger_name.encode("utf-8")) <= 63
+        for _, trigger_name, _, _, _ in RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS
+    )
