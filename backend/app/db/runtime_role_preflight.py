@@ -131,8 +131,35 @@ AUDIT_LOGS_TRUNCATE_GUARD = (
     "fip_audit_logs_append_only",
 )
 
+CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS = (
+    (
+        "fiscal_period_close_runs",
+        "trg_fiscal_period_close_runs_immutable",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "fip_reject_fiscal_period_close_run_mutation",
+    ),
+    (
+        "fiscal_period_close_runs",
+        "trg_fiscal_period_close_runs_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "fip_reject_fiscal_period_close_run_mutation",
+    ),
+    (
+        "fiscal_period_close_run_events",
+        "trg_fiscal_period_close_run_events_immutable",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "fip_reject_fiscal_period_close_run_mutation",
+    ),
+    (
+        "fiscal_period_close_run_events",
+        "trg_fiscal_period_close_run_events_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "fip_reject_fiscal_period_close_run_mutation",
+    ),
+)
+
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
-# by migrations 20260911_0009, 20261129_0032 and 20261202_0061-0063. Whitespace is ignored, but
+# by migrations 20260911_0009, 20261129_0032, 20261201_0049 and 20261202_0061-0063. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
 IMMUTABILITY_GUARD_FUNCTIONS = {
     "fip_guard_treasury_bank_account_config": {
@@ -218,6 +245,19 @@ IMMUTABILITY_GUARD_FUNCTIONS = {
             BEGIN
                 RAISE EXCEPTION 'audit_logs is append-only; % is not permitted', TG_OP
                     USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+    },
+    "fip_reject_fiscal_period_close_run_mutation": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION '% is immutable', TG_TABLE_NAME
+                    USING ERRCODE = '55000';
+                RETURN NULL;
             END;
             """.split()
         ),
@@ -683,7 +723,9 @@ async def collect_runtime_database_inventory(
                'bank_transactions',
                'bank_statement_import_lines',
                'ledger_postings',
-               'audit_logs'
+               'audit_logs',
+               'fiscal_period_close_runs',
+               'fiscal_period_close_run_events'
            )
            AND NOT trigger_row.tgisinternal
          ORDER BY relation.relname, trigger_row.tgname
@@ -709,7 +751,12 @@ async def collect_runtime_database_inventory(
         "treasury_source_guard_triggers": [
             row
             for row in treasury_source_guard_triggers
-            if row["table_name"] not in {"ledger_postings", "audit_logs"}
+            if row["table_name"] not in {
+                "ledger_postings",
+                "audit_logs",
+                "fiscal_period_close_runs",
+                "fiscal_period_close_run_events",
+            }
         ],
         "ledger_postings_row_guard_triggers": [
             row
@@ -740,6 +787,15 @@ async def collect_runtime_database_inventory(
             for row in treasury_source_guard_triggers
             if row["table_name"] == AUDIT_LOGS_TRUNCATE_GUARD[0]
             and row["trigger_name"] == AUDIT_LOGS_TRUNCATE_GUARD[1]
+        ],
+        "close_run_immutability_guard_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if (row["table_name"], row["trigger_name"])
+            in {
+                (table_name, trigger_name)
+                for table_name, trigger_name, _, _ in CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS
+            }
         ],
     }
 
@@ -1680,6 +1736,99 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                     object_name=f"public.{audit_function_name}",
                 )
 
+    close_run_guard_rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in inventory.get("close_run_immutability_guard_triggers", [])
+    }
+    reported_close_run_function_body_mismatch = False
+    for (
+        table_name,
+        trigger_name,
+        required_type,
+        expected_function_name,
+    ) in CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS:
+        object_name = f"public.{table_name}.{trigger_name}"
+        trigger = close_run_guard_rows.get((table_name, trigger_name))
+        if trigger is None:
+            add(
+                "CLOSE_RUN_IMMUTABILITY_GUARD_MISSING",
+                "A required period-close evidence UPDATE/DELETE/TRUNCATE guard is missing",
+                object_name=object_name,
+            )
+            continue
+
+        if trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "CLOSE_RUN_IMMUTABILITY_GUARD_NOT_ENABLED",
+                "A required period-close evidence immutability trigger is disabled or only enabled for replica sessions",
+                object_name=object_name,
+            )
+
+        try:
+            actual_type = int(trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            actual_type = 0
+        if actual_type != required_type:
+            add(
+                "CLOSE_RUN_IMMUTABILITY_GUARD_DEFINITION_MISMATCH",
+                "A period-close evidence trigger no longer matches its exact BEFORE row UPDATE/DELETE or statement TRUNCATE definition",
+                object_name=object_name,
+            )
+
+        try:
+            update_column_count = int(trigger.get("update_column_count"))
+            trigger_argument_count = int(trigger.get("trigger_argument_count"))
+            trigger_argument_bytes = int(trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            update_column_count = -1
+            trigger_argument_count = -1
+            trigger_argument_bytes = -1
+        if (
+            update_column_count != 0
+            or trigger.get("has_when_condition") is not False
+            or trigger_argument_count != 0
+            or trigger_argument_bytes != 0
+        ):
+            add(
+                "CLOSE_RUN_IMMUTABILITY_GUARD_FILTER_MISMATCH",
+                "Period-close evidence immutability guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
+                object_name=object_name,
+            )
+
+        function_target_matches = (
+            trigger.get("function_schema") == "public"
+            and trigger.get("function_name") == expected_function_name
+            and trigger.get("return_type") == "trigger"
+            and trigger.get("security_definer") is False
+        )
+        if not function_target_matches:
+            add(
+                "CLOSE_RUN_IMMUTABILITY_GUARD_FUNCTION_MISMATCH",
+                "A period-close evidence trigger no longer invokes its expected public SECURITY INVOKER function",
+                object_name=object_name,
+            )
+            continue
+
+        expected_function = IMMUTABILITY_GUARD_FUNCTIONS.get(expected_function_name)
+        try:
+            actual_argument_count = int(trigger.get("function_argument_count"))
+        except (TypeError, ValueError):
+            actual_argument_count = -1
+        body_matches = (
+            expected_function is not None
+            and trigger.get("function_language") == expected_function["language"]
+            and actual_argument_count == expected_function["argument_count"]
+            and _normalize_trigger_function_source(trigger.get("function_source"))
+            == expected_function["source"]
+        )
+        if not body_matches and not reported_close_run_function_body_mismatch:
+            add(
+                "CLOSE_RUN_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH",
+                "The period-close evidence immutability function no longer matches its reviewed PL/pgSQL body",
+                object_name=f"public.{expected_function_name}",
+            )
+            reported_close_run_function_body_mismatch = True
+
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
     status = "FAIL" if critical_count else "PASS_WITH_WARNINGS" if warning_count else "PASS"
@@ -1725,6 +1874,11 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 if (table_name, trigger_name) in audit_row_guard_rows
             ),
             "audit_logs_truncate_guard": 1 if audit_trigger is not None else 0,
+            "close_run_immutability_guard_triggers": sum(
+                1
+                for table_name, trigger_name, _, _ in CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS
+                if (table_name, trigger_name) in close_run_guard_rows
+            ),
         },
         "findings": findings,
     }
@@ -1776,7 +1930,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["ledger_postings_row_guard_triggers"]} ledger row guards, '
             f'{summary["ledger_postings_truncate_guard"]} ledger TRUNCATE guard, '
             f'{summary["audit_logs_row_guard_triggers"]} audit-log row guards, '
-            f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard'
+            f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard, '
+            f'{summary["close_run_immutability_guard_triggers"]} period-close evidence immutability guards'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
