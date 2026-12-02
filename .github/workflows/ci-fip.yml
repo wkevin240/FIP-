@@ -633,6 +633,8 @@ jobs:
           POSTGRES_USER: 'fip runtime "quoted'' ci'
           POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
           POSTGRES_DB: fip_quoted_role_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
           PGPASSWORD: "ci-only-database-password"
         run: |
           # Exercise migration 0061 from its immediate predecessor. The
