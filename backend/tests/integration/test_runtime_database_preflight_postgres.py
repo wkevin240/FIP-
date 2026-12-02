@@ -67,6 +67,7 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                             "bank_reconciliation_ledger_links",
                             "supplier_payment_bank_reconciliation_ledger_links",
                         }
+                        and not row["trigger_name"].startswith("RI_")
                     ],
                 }
                 assert report["summary"]["critical"] == 0
