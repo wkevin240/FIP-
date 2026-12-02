@@ -177,6 +177,7 @@ async def test_position_reports_available_balance_and_partial_currency_coverage(
     assert position.coverage_complete is False
     assert by_account[first_account.id].status is StatementBalanceStatus.BALANCE_AVAILABLE
     assert by_account[first_account.id].reported_closing_balance == Decimal("1125.00")
+    assert by_account[first_account.id].candidate_source_available is True
     assert by_account[first_account.id].last_transaction_date.isoformat() == "2026-11-28"
     assert by_account[second_account.id].status is StatementBalanceStatus.NO_IMPORTED_STATEMENT
     assert by_account[second_account.id].reported_closing_balance is None
@@ -309,10 +310,10 @@ async def test_csv_v2_balance_is_not_published_without_retained_source_evidence(
 ):
     organization_id, actor_id, bank_account = await create_context(db_session)
     source_bytes = (
-        b"record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\\n"
-        b"OPENING_BALANCE,,,,100.00,,,\\n"
-        b"TRANSACTION,LEGACY-001,2026-11-30,,10.00,110.00,Statement movement,\\n"
-        b"CLOSING_BALANCE,,,,110.00,,,\\n"
+        b"record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\n"
+        b"OPENING_BALANCE,,,,100.00,,,\n"
+        b"TRANSACTION,LEGACY-001,2026-11-30,,10.00,110.00,Statement movement,\n"
+        b"CLOSING_BALANCE,,,,110.00,,,\n"
     )
     statement_import = BankStatementImport(
         organization_id=organization_id,
