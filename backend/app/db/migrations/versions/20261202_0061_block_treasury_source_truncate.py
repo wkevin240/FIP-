@@ -37,6 +37,54 @@ def upgrade() -> None:
         f"REVOKE TRUNCATE ON TABLE {table_list} FROM {runtime_role_identifier}"
     )
 
+    # A direct REVOKE does not remove privileges that the runtime can obtain
+    # by assuming another role. Fail closed for both inherited and SET ROLE
+    # paths, including transitive memberships, before installing the triggers.
+    op.execute(
+        f"""
+        DO $fip$
+        DECLARE
+            v_runtime_role name := {runtime_role_literal}::name;
+            v_table_name text;
+        BEGIN
+            FOREACH v_table_name IN ARRAY ARRAY[
+                'treasury_bank_accounts',
+                'bank_statement_imports',
+                'bank_transactions',
+                'bank_statement_import_lines'
+            ]
+            LOOP
+                IF has_table_privilege(
+                       v_runtime_role,
+                       format('public.%I', v_table_name),
+                       'TRUNCATE'
+                   )
+                   OR EXISTS (
+                       SELECT 1
+                         FROM pg_roles AS inherited_role
+                        WHERE pg_has_role(
+                                  v_runtime_role,
+                                  inherited_role.oid,
+                                  'MEMBER'
+                              )
+                          AND has_table_privilege(
+                                  inherited_role.oid,
+                                  format('public.%I', v_table_name),
+                                  'TRUNCATE'
+                              )
+                   ) THEN
+                    RAISE EXCEPTION
+                        'Configured API runtime role % retains direct or assumable TRUNCATE privilege on public.%',
+                        v_runtime_role,
+                        v_table_name
+                        USING ERRCODE = '42501';
+                END IF;
+            END LOOP;
+        END;
+        $fip$;
+        """
+    )
+
     op.execute(
         """
         CREATE OR REPLACE FUNCTION public.fip_reject_treasury_source_truncate()
