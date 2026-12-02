@@ -86,6 +86,7 @@ class StatementBalancePositionRepository:
                 BankStatementImport.format_version.label("candidate_format_version"),
                 BankStatementImport.closing_balance.label("candidate_closing_balance"),
                 BankStatementImport.content_hash.label("source_content_hash"),
+                BankStatementImport.source_size_bytes.label("candidate_source_size_bytes"),
                 import_dates.c.last_transaction_date,
                 same_date_content.c.distinct_content_count,
                 func.row_number()
@@ -139,6 +140,7 @@ class StatementBalancePositionRepository:
                 latest_imports.c.candidate_format_version,
                 latest_imports.c.candidate_closing_balance,
                 latest_imports.c.source_content_hash,
+                latest_imports.c.candidate_source_size_bytes,
                 latest_imports.c.distinct_content_count,
             )
             .outerjoin(

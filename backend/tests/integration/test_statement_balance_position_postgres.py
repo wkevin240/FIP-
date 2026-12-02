@@ -15,6 +15,7 @@ from app.models.treasury.bank_account import TreasuryBankAccount
 from app.models.treasury.bank_statement_import import BankStatementImport, BankStatementImportLine
 from app.models.treasury.bank_transaction import BankTransaction
 from app.models.user import User
+from app.schemas.treasury.statement_balance_position import StatementBalanceStatus
 from app.services.treasury.statement_balance_position_service import (
     TreasuryStatementBalancePositionService,
 )
@@ -115,6 +116,8 @@ async def test_statement_balance_position_query_runs_on_postgres_without_cross_c
                     idempotency_key=f"statement-position-{suffix}",
                     content_hash=content_hash,
                     source_filename="integration.csv",
+                    source_content=source_bytes,
+                    source_size_bytes=len(source_bytes),
                     format_version="CSV_V2",
                     opening_balance=Decimal("100.00"),
                     closing_balance=Decimal("110.00"),
@@ -154,6 +157,59 @@ async def test_statement_balance_position_query_runs_on_postgres_without_cross_c
                 )
                 await session.flush()
 
+                legacy_source_bytes = (
+                    b"record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\n"
+                    b"OPENING_BALANCE,,,,989.00,,,\n"
+                    b"TRANSACTION,USD-LEGACY-001,2026-11-30,,10.00,999.00,Statement movement,\n"
+                    b"CLOSING_BALANCE,,,,999.00,,,\n"
+                )
+                legacy_import = BankStatementImport(
+                    organization_id=organization.id,
+                    treasury_bank_account_id=usd_bank.id,
+                    imported_by_user_id=actor.id,
+                    idempotency_key=f"legacy-without-source-{suffix}",
+                    content_hash=hashlib.sha256(legacy_source_bytes).hexdigest(),
+                    source_filename="legacy.csv",
+                    source_content=None,
+                    source_size_bytes=None,
+                    format_version="CSV_V2",
+                    opening_balance=Decimal("989.00"),
+                    closing_balance=Decimal("999.00"),
+                    row_count=1,
+                    imported_count=1,
+                    duplicate_count=0,
+                    status="COMPLETED",
+                )
+                session.add(legacy_import)
+                await session.flush()
+                legacy_transaction = BankTransaction(
+                    organization_id=organization.id,
+                    treasury_bank_account_id=usd_bank.id,
+                    source_import_id=legacy_import.id,
+                    transaction_date=date(2026, 11, 30),
+                    value_date=None,
+                    amount=Decimal("10.00"),
+                    running_balance=Decimal("999.00"),
+                    description="Legacy statement movement",
+                    reference=None,
+                    external_id="USD-LEGACY-001",
+                    row_hash=hashlib.sha256(b"usd-legacy-row").hexdigest(),
+                )
+                session.add(legacy_transaction)
+                await session.flush()
+                session.add(
+                    BankStatementImportLine(
+                        organization_id=organization.id,
+                        statement_import_id=legacy_import.id,
+                        line_number=3,
+                        external_id=legacy_transaction.external_id,
+                        bank_transaction_id=legacy_transaction.id,
+                        row_hash=legacy_transaction.row_hash,
+                        status="IMPORTED",
+                    )
+                )
+                await session.flush()
+
                 position = await TreasuryStatementBalancePositionService(
                     session
                 ).get_position(organization.id)
@@ -168,6 +224,10 @@ async def test_statement_balance_position_query_runs_on_postgres_without_cross_c
                 assert position.accounts_with_balance == 1
                 assert position.coverage_complete is False
                 assert by_account[xaf_bank.id].reported_closing_balance == Decimal("110.00")
+                assert by_account[xaf_bank.id].candidate_source_available is True
+                assert by_account[usd_bank.id].status is StatementBalanceStatus.SOURCE_EVIDENCE_UNAVAILABLE
+                assert by_account[usd_bank.id].candidate_source_available is False
+                assert by_account[usd_bank.id].reported_closing_balance is None
                 assert by_currency["XAF"].known_reported_balance_total == Decimal("110.00")
                 assert by_currency["USD"].known_reported_balance_total is None
                 assert by_currency["XAF"].coverage_complete is True
