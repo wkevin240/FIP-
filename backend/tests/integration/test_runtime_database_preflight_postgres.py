@@ -68,7 +68,9 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     observed_guard_rows[key]["enabled_mode"] in {"O", "A"}
                     for key in expected_guard_keys
                 )
-                assert report["summary"]["treasury_source_guard_triggers"] == len(expected_guard_keys)
+                assert report["summary"]["treasury_source_guard_triggers"] == len(
+                    expected_guard_keys
+                )
                 assert not any(
                     routine["return_type"] in {"trigger", "event_trigger"}
                     and routine["executable_by_runtime"] is True
@@ -112,7 +114,9 @@ async def test_runtime_preflight_detects_a_disabled_treasury_source_guard_trigge
     cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
     cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
     if not server or not cleanup_user or not cleanup_password:
-        pytest.skip("Privileged PostgreSQL credentials are required for trigger-drift verification")
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for trigger-drift verification"
+        )
 
     username = os.getenv("POSTGRES_USER", "fip_user")
     password = os.getenv("POSTGRES_PASSWORD", "fip_password")
