@@ -2,7 +2,10 @@
 
 from copy import deepcopy
 
-from app.db.runtime_role_preflight import build_runtime_preflight_report
+from app.db.runtime_role_preflight import (
+    _normalize_trigger_function_source,
+    build_runtime_preflight_report,
+)
 
 
 def _inventory() -> dict:
@@ -773,3 +776,17 @@ def test_preflight_fails_when_a_treasury_guard_function_signature_or_language_ch
     assert "TREASURY_SOURCE_GUARD_FUNCTION_BODY_MISMATCH" in {
         item["code"] for item in report["findings"]
     }
+
+
+
+def test_trigger_source_normalizer_preserves_whitespace_inside_quoted_literals() -> None:
+    assert _normalize_trigger_function_source(
+        "BEGIN   RAISE EXCEPTION 'two  spaces';   END;"
+    ) != _normalize_trigger_function_source(
+        "BEGIN RAISE EXCEPTION 'two spaces'; END;"
+    )
+    assert _normalize_trigger_function_source(
+        "BEGIN   RETURN   NEW;   END;"
+    ) == _normalize_trigger_function_source(
+        "BEGIN RETURN NEW; END;"
+    )
