@@ -963,11 +963,6 @@ async def collect_runtime_database_inventory(
         {"system_schema_pattern": SYSTEM_SCHEMA_PATTERN},
     )
 
-    for trigger in treasury_source_guard_triggers:
-        trigger["when_condition"] = _extract_trigger_when_condition(
-            trigger.get("trigger_definition")
-        )
-
     event_trigger_routines = await _fetch_rows(
         connection,
         """
@@ -1200,6 +1195,11 @@ async def collect_runtime_database_inventory(
          ORDER BY relation.relname, trigger_row.tgname
         """,
     )
+
+    for trigger in treasury_source_guard_triggers:
+        trigger["when_condition"] = _extract_trigger_when_condition(
+            trigger.get("trigger_definition")
+        )
 
     return {
         "expected_role": expected_role,
