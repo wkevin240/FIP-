@@ -41,41 +41,49 @@ TREASURY_SOURCE_GUARD_TRIGGERS = (
         "treasury_bank_accounts",
         "trg_treasury_bank_account_config",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "fip_guard_treasury_bank_account_config",
     ),
     (
         "bank_statement_imports",
         "trg_bank_imports_immutable",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "fip_reject_bank_source_mutation",
     ),
     (
         "bank_transactions",
         "trg_bank_transactions_immutable",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "fip_reject_bank_source_mutation",
     ),
     (
         "bank_statement_import_lines",
         "trg_bank_import_lines_immutable",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "fip_reject_bank_source_mutation",
     ),
     (
         "treasury_bank_accounts",
         "trg_treasury_bank_accounts_no_truncate",
         _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "fip_reject_treasury_source_truncate",
     ),
     (
         "bank_statement_imports",
         "trg_bank_statement_imports_no_truncate",
         _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "fip_reject_treasury_source_truncate",
     ),
     (
         "bank_transactions",
         "trg_bank_transactions_no_truncate",
         _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "fip_reject_treasury_source_truncate",
     ),
     (
         "bank_statement_import_lines",
         "trg_bank_statement_import_lines_no_truncate",
         _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "fip_reject_treasury_source_truncate",
     ),
 )
 
@@ -471,12 +479,20 @@ async def collect_runtime_database_inventory(
                trigger_row.tgname AS trigger_name,
                trigger_row.tgenabled AS enabled_mode,
                trigger_row.tgtype::int AS trigger_type,
-               trigger_row.tgisinternal AS is_internal
+               trigger_row.tgisinternal AS is_internal,
+               routine_namespace.nspname AS function_schema,
+               routine.proname AS function_name,
+               routine.prorettype::regtype::text AS return_type,
+               routine.prosecdef AS security_definer
           FROM pg_trigger AS trigger_row
           JOIN pg_class AS relation
             ON relation.oid = trigger_row.tgrelid
           JOIN pg_namespace AS namespace
             ON namespace.oid = relation.relnamespace
+          JOIN pg_proc AS routine
+            ON routine.oid = trigger_row.tgfoid
+          JOIN pg_namespace AS routine_namespace
+            ON routine_namespace.oid = routine.pronamespace
          WHERE namespace.nspname = 'public'
            AND relation.relname IN (
                'treasury_bank_accounts',
@@ -956,7 +972,12 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
         (row["table_name"], row["trigger_name"]): row
         for row in inventory.get("treasury_source_guard_triggers", [])
     }
-    for table_name, trigger_name, required_type in TREASURY_SOURCE_GUARD_TRIGGERS:
+    for (
+        table_name,
+        trigger_name,
+        required_type,
+        expected_function_name,
+    ) in TREASURY_SOURCE_GUARD_TRIGGERS:
         object_name = f"public.{table_name}.{trigger_name}"
         trigger = treasury_guard_rows.get((table_name, trigger_name))
         if trigger is None:
@@ -984,6 +1005,21 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 (
                     "A required Treasury source trigger no longer matches its expected "
                     "BEFORE row mutation or statement TRUNCATE definition"
+                ),
+                object_name=object_name,
+            )
+
+        if (
+            trigger.get("function_schema") != "public"
+            or trigger.get("function_name") != expected_function_name
+            or trigger.get("return_type") != "trigger"
+            or trigger.get("security_definer") is not False
+        ):
+            add(
+                "TREASURY_SOURCE_GUARD_FUNCTION_MISMATCH",
+                (
+                    "A required Treasury source trigger no longer invokes its expected "
+                    "public SECURITY INVOKER trigger function"
                 ),
                 object_name=object_name,
             )
@@ -1018,7 +1054,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             "enabled_event_triggers": len(inventory.get("event_trigger_routines", [])),
             "treasury_source_guard_triggers": sum(
                 1
-                for table_name, trigger_name, _ in TREASURY_SOURCE_GUARD_TRIGGERS
+                for table_name, trigger_name, _, _ in TREASURY_SOURCE_GUARD_TRIGGERS
                 if (table_name, trigger_name) in treasury_guard_rows
             ),
         },
