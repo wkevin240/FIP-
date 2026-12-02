@@ -5,6 +5,7 @@ from copy import deepcopy
 from app.db.runtime_role_preflight import (
     CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
+    RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     _normalize_trigger_function_source,
     _render_text,
@@ -413,6 +414,57 @@ BEGIN
         END;
             """.split()
         ),
+        "fip_guard_reconciliation_period_lock": " ".join(
+            """
+DECLARE
+            v_bank_transaction_id text;
+            v_transaction_date date;
+        BEGIN
+            IF TG_TABLE_NAME IN (
+                'bank_reconciliation_events',
+                'supplier_payment_bank_reconciliation_events'
+            ) THEN
+                v_bank_transaction_id := NEW.bank_transaction_id;
+            ELSIF TG_TABLE_NAME = 'bank_reconciliation_ledger_links' THEN
+                SELECT bank_transaction_id
+                  INTO v_bank_transaction_id
+                  FROM bank_reconciliation_events
+                 WHERE organization_id = NEW.organization_id
+                   AND id = NEW.reconciliation_event_id;
+            ELSIF TG_TABLE_NAME = 'supplier_payment_bank_reconciliation_ledger_links' THEN
+                SELECT bank_transaction_id
+                  INTO v_bank_transaction_id
+                  FROM supplier_payment_bank_reconciliation_events
+                 WHERE organization_id = NEW.organization_id
+                   AND id = NEW.reconciliation_event_id;
+            ELSE
+                RAISE EXCEPTION 'Unsupported reconciliation period-lock trigger table'
+                    USING ERRCODE = '55000';
+            END IF;
+
+            IF v_bank_transaction_id IS NULL THEN
+                RAISE EXCEPTION 'Reconciliation source event for period lock was not found'
+                    USING ERRCODE = '23503';
+            END IF;
+
+            SELECT transaction_date
+              INTO v_transaction_date
+              FROM bank_transactions
+             WHERE organization_id = NEW.organization_id
+               AND id = v_bank_transaction_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Bank transaction for reconciliation period lock was not found'
+                    USING ERRCODE = '23503';
+            END IF;
+
+            PERFORM fip_lock_open_periods_for_dates(
+                NEW.organization_id,
+                ARRAY[v_transaction_date]
+            );
+            RETURN NEW;
+        END;
+            """.split()
+        ),
     }
     for trigger in inventory["treasury_source_guard_triggers"]:
         trigger["function_language"] = "plpgsql"
@@ -606,6 +658,28 @@ BEGIN
         for table_name, trigger_name, trigger_type, function_name
         in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
     ]
+    inventory["reconciliation_period_lock_guard_triggers"] = [
+        {
+            "table_name": table_name,
+            "trigger_name": trigger_name,
+            "function_schema": "public",
+            "function_name": function_name,
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": trigger_type,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources[function_name],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        }
+        for table_name, trigger_name, trigger_type, function_name
+        in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS
+    ]
     return inventory
 
 
@@ -621,9 +695,11 @@ def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> No
     assert report["summary"]["close_run_immutability_guard_triggers"] == 4
     assert report["summary"]["journal_reversal_event_guard_triggers"] == 2
     assert report["summary"]["supplier_payment_reconciliation_event_immutability_guard_triggers"] == 2
+    assert report["summary"]["reconciliation_period_lock_guard_triggers"] == 4
     assert "4 period-close evidence immutability guards" in _render_text(report)
     assert "2 journal-reversal event guards" in _render_text(report)
     assert "2 supplier-payment reconciliation event immutability guards" in _render_text(report)
+    assert "4 reconciliation period-lock guards" in _render_text(report)
 
 
 def test_preflight_fails_for_owner_membership_or_create_in_any_non_system_schema() -> None:
@@ -1746,3 +1822,89 @@ def test_preflight_fails_when_supplier_payment_reconciliation_event_mutation_fun
     )
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.reject_supplier_payment_mutation"
+
+
+def test_preflight_fails_when_a_reconciliation_period_lock_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["reconciliation_period_lock_guard_triggers"] = [
+        row
+        for row in inventory["reconciliation_period_lock_guard_triggers"]
+        if row["trigger_name"] != "trg_00_bank_reconciliation_event_period_lock"
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "RECONCILIATION_PERIOD_LOCK_GUARD_MISSING"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == (
+        "public.bank_reconciliation_events.trg_00_bank_reconciliation_event_period_lock"
+    )
+
+
+def test_preflight_fails_when_a_reconciliation_period_lock_guard_is_disabled() -> None:
+    inventory = _inventory()
+    inventory["reconciliation_period_lock_guard_triggers"][0]["enabled_mode"] = "D"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "RECONCILIATION_PERIOD_LOCK_GUARD_NOT_ENABLED" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_reconciliation_period_lock_guard_definition_changes() -> None:
+    inventory = _inventory()
+    inventory["reconciliation_period_lock_guard_triggers"][0]["trigger_type"] = 23
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "RECONCILIATION_PERIOD_LOCK_GUARD_DEFINITION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_reconciliation_period_lock_guard_has_a_filter() -> None:
+    inventory = _inventory()
+    inventory["reconciliation_period_lock_guard_triggers"][0]["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "RECONCILIATION_PERIOD_LOCK_GUARD_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_reconciliation_period_lock_function_target_changes() -> None:
+    inventory = _inventory()
+    inventory["reconciliation_period_lock_guard_triggers"][0]["function_name"] = "replacement_noop"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "RECONCILIATION_PERIOD_LOCK_GUARD_FUNCTION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_reconciliation_period_lock_function_body_changes() -> None:
+    inventory = _inventory()
+    inventory["reconciliation_period_lock_guard_triggers"][0]["function_source"] = (
+        "BEGIN RETURN NEW; END;"
+    )
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "RECONCILIATION_PERIOD_LOCK_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.fip_guard_reconciliation_period_lock"
