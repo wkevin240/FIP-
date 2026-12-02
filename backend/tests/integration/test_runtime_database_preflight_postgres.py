@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.db.runtime_role_preflight import (
     CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
+    RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     AUDIT_LOGS_ROW_GUARD_TRIGGERS,
     AUDIT_LOGS_TRUNCATE_GUARD,
@@ -257,6 +258,31 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                         "supplier_payment_reconciliation_event_immutability_guard_triggers"
                     ] == 2
                 )
+                reconciliation_period_lock_keys = {
+                    (table_name, trigger_name)
+                    for table_name, trigger_name, _, _
+                    in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS
+                }
+                observed_period_lock_guards = {
+                    (row["table_name"], row["trigger_name"]): row
+                    for row in inventory["reconciliation_period_lock_guard_triggers"]
+                }
+                assert reconciliation_period_lock_keys.issubset(observed_period_lock_guards)
+                expected_period_lock_types = {
+                    (table_name, trigger_name): required_type
+                    for table_name, trigger_name, required_type, _
+                    in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS
+                }
+                assert all(
+                    observed_period_lock_guards[key]["enabled_mode"] in {"O", "A"}
+                    and observed_period_lock_guards[key]["trigger_type"] == expected_period_lock_types[key]
+                    and observed_period_lock_guards[key]["function_schema"] == "public"
+                    and observed_period_lock_guards[key]["function_name"] == "fip_guard_reconciliation_period_lock"
+                    and observed_period_lock_guards[key]["return_type"] == "trigger"
+                    and observed_period_lock_guards[key]["security_definer"] is False
+                    for key in reconciliation_period_lock_keys
+                )
+                assert report["summary"]["reconciliation_period_lock_guard_triggers"] == 4
                 assert not any(
                     routine["return_type"] in {"trigger", "event_trigger"}
                     and routine["executable_by_runtime"] is True
@@ -1613,6 +1639,160 @@ async def test_supplier_reconciliation_events_reject_privileged_truncate() -> No
                 await cleanup_connection.execute(
                     f'ALTER TABLE public."{child_table}" ENABLE TRIGGER "{child_truncate_trigger}"'
                 )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_a_disabled_reconciliation_period_lock_guard() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for reconciliation period-lock trigger drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+    table_name, trigger_name, _, _ = RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS[0]
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    disabled = False
+    try:
+        await cleanup_connection.execute(
+            f'ALTER TABLE public."{table_name}" DISABLE TRIGGER "{trigger_name}"'
+        )
+        disabled = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "RECONCILIATION_PERIOD_LOCK_GUARD_NOT_ENABLED"
+                    and item.get("object") == f"public.{table_name}.{trigger_name}"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if disabled:
+                await cleanup_connection.execute(
+                    f'ALTER TABLE public."{table_name}" ENABLE TRIGGER "{trigger_name}"'
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_reconciliation_period_lock_function_body_drift() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for reconciliation period-lock function drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    original_definition = None
+    try:
+        original_definition = await cleanup_connection.fetchval(
+            "SELECT pg_get_functiondef('public.fip_guard_reconciliation_period_lock()'::regprocedure)"
+        )
+        assert original_definition
+
+        await cleanup_connection.execute(
+            """
+            CREATE OR REPLACE FUNCTION public.fip_guard_reconciliation_period_lock()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $fip$
+            BEGIN
+                RETURN NEW;
+            END;
+            $fip$;
+            """
+        )
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "RECONCILIATION_PERIOD_LOCK_GUARD_FUNCTION_BODY_MISMATCH"
+                    and item.get("object") == "public.fip_guard_reconciliation_period_lock"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if original_definition:
+                await cleanup_connection.execute(original_definition)
         finally:
             await cleanup_connection.close()
             await engine.dispose()
