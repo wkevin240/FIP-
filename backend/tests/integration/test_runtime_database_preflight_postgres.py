@@ -2011,7 +2011,7 @@ async def test_runtime_preflight_detects_reconciliation_period_lock_function_bod
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard_index", (0, 4))
+@pytest.mark.parametrize("guard_index", (0, 1))
 async def test_runtime_preflight_detects_a_disabled_reconciliation_cross_domain_guard(
     guard_index: int,
 ) -> None:
