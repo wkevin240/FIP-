@@ -1,3 +1,5 @@
+import hashlib
+from datetime import date
 from decimal import Decimal
 from uuid import uuid4
 
@@ -7,6 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.accounting.account import Account
 from app.models.membership import OrganizationMembership
 from app.models.organization import Organization
+from app.models.treasury.bank_statement_import import (
+    BankStatementImport,
+    BankStatementImportLine,
+)
+from app.models.treasury.bank_transaction import BankTransaction
 from app.models.user import User
 from app.schemas.treasury.bank_account import TreasuryBankAccountCreate
 from app.schemas.treasury.statement_balance_position import StatementBalanceStatus
@@ -293,4 +300,76 @@ async def test_position_is_scoped_to_the_requested_organization(db_session: Asyn
     assert position.organization_id == first_org
     assert [account.bank_account_id for account in position.accounts] == [first_account.id]
     assert position.active_bank_accounts == 1
+    assert position.accounts_with_balance == 0
+
+
+@pytest.mark.asyncio
+async def test_csv_v2_balance_is_not_published_without_retained_source_evidence(
+    db_session: AsyncSession,
+):
+    organization_id, actor_id, bank_account = await create_context(db_session)
+    source_bytes = (
+        b"record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\\n"
+        b"OPENING_BALANCE,,,,100.00,,,\\n"
+        b"TRANSACTION,LEGACY-001,2026-11-30,,10.00,110.00,Statement movement,\\n"
+        b"CLOSING_BALANCE,,,,110.00,,,\\n"
+    )
+    statement_import = BankStatementImport(
+        organization_id=organization_id,
+        treasury_bank_account_id=bank_account.id,
+        imported_by_user_id=actor_id,
+        idempotency_key="legacy-import-without-retained-source",
+        content_hash=hashlib.sha256(source_bytes).hexdigest(),
+        source_filename="legacy.csv",
+        source_content=None,
+        source_size_bytes=None,
+        format_version="CSV_V2",
+        opening_balance=Decimal("100.00"),
+        closing_balance=Decimal("110.00"),
+        row_count=1,
+        imported_count=1,
+        duplicate_count=0,
+        status="COMPLETED",
+    )
+    db_session.add(statement_import)
+    await db_session.flush()
+
+    transaction = BankTransaction(
+        organization_id=organization_id,
+        treasury_bank_account_id=bank_account.id,
+        source_import_id=statement_import.id,
+        transaction_date=date(2026, 11, 30),
+        value_date=None,
+        amount=Decimal("10.00"),
+        running_balance=Decimal("110.00"),
+        description="Legacy statement movement",
+        reference=None,
+        external_id="LEGACY-001",
+        row_hash=hashlib.sha256(b"legacy-row").hexdigest(),
+    )
+    db_session.add(transaction)
+    await db_session.flush()
+    db_session.add(
+        BankStatementImportLine(
+            organization_id=organization_id,
+            statement_import_id=statement_import.id,
+            line_number=3,
+            external_id=transaction.external_id,
+            bank_transaction_id=transaction.id,
+            row_hash=transaction.row_hash,
+            status="IMPORTED",
+        )
+    )
+    await db_session.flush()
+
+    position = await TreasuryStatementBalancePositionService(db_session).get_position(
+        organization_id
+    )
+    account = position.accounts[0]
+
+    assert account.candidate_import_id == statement_import.id
+    assert account.candidate_source_available is False
+    assert account.source_content_hash == hashlib.sha256(source_bytes).hexdigest()
+    assert account.status is StatementBalanceStatus.SOURCE_EVIDENCE_UNAVAILABLE
+    assert account.reported_closing_balance is None
     assert position.accounts_with_balance == 0
