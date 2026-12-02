@@ -26,7 +26,7 @@ _PROTECTED_TABLES = (
 
 
 def upgrade() -> None:
-    _, runtime_role_identifier, _ = configured_runtime_role_sql()
+    _, runtime_role_identifier, runtime_role_literal = configured_runtime_role_sql()
     table_list = ", ".join(f"public.{table_name}" for table_name, _ in _PROTECTED_TABLES)
 
     # TRUNCATE bypasses row-level UPDATE/DELETE triggers. Remove the privilege
