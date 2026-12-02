@@ -1,3 +1,5 @@
+import hashlib
+import json
 from decimal import Decimal
 
 import pytest
@@ -14,6 +16,7 @@ from app.models.treasury.bank_statement_import import BankStatementImport, BankS
 from app.models.treasury.bank_transaction import BankTransaction
 from app.models.user import User
 from app.schemas.treasury.bank_account import TreasuryBankAccountCreate
+from app.schemas.treasury.bank_statement_import import BankStatementSourceIntegrityStatus
 from app.services.treasury.bank_statement_import_service import BankStatementImportService
 from app.services.treasury.treasury_bank_account_service import TreasuryBankAccountService
 
@@ -306,6 +309,161 @@ async def test_source_retrieval_rejects_hash_mismatch_without_audit_access(
         )
     )
     assert access_count == 0
+
+
+@pytest.mark.asyncio
+async def test_source_integrity_check_verifies_hash_and_size_without_returning_bytes(
+    db_session: AsyncSession,
+):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    original = CSV.encode("utf-8")
+    imported = await BankStatementImportService(db_session).import_csv(
+        organization_id,
+        actor_id,
+        bank_account.id,
+        "source-integrity-verified",
+        "statement.csv",
+        original,
+    )
+
+    result = await BankStatementImportService(db_session).verify_source_integrity(
+        organization_id,
+        actor_id,
+        imported["id"],
+    )
+
+    assert result["status"] is BankStatementSourceIntegrityStatus.VERIFIED
+    assert result["source_available"] is True
+    assert result["expected_content_hash"] == imported["content_hash"]
+    assert result["actual_content_hash"] == imported["content_hash"]
+    assert result["expected_source_size_bytes"] == len(original)
+    assert result["actual_source_size_bytes"] == len(original)
+    assert "source_content" not in result
+
+    audit = await db_session.scalar(
+        select(AuditLog).where(
+            AuditLog.organization_id == organization_id,
+            AuditLog.action == "BANK_STATEMENT_SOURCE_INTEGRITY_CHECKED",
+        )
+    )
+    assert audit is not None
+    assert json.loads(audit.payload_json)["status"] == "VERIFIED"
+
+
+@pytest.mark.asyncio
+async def test_source_integrity_check_reports_legacy_source_unavailable(
+    db_session: AsyncSession,
+):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    imported = await BankStatementImportService(db_session).import_csv(
+        organization_id,
+        actor_id,
+        bank_account.id,
+        "source-integrity-unavailable",
+        "statement.csv",
+        CSV.encode("utf-8"),
+    )
+    service = BankStatementImportService(db_session)
+    stored = await service.repository.get_import_with_source(
+        organization_id,
+        imported["id"],
+    )
+    assert stored is not None
+    stored.source_content = None
+    stored.source_size_bytes = None
+
+    result = await service.verify_source_integrity(
+        organization_id,
+        actor_id,
+        imported["id"],
+    )
+
+    assert result["status"] is BankStatementSourceIntegrityStatus.SOURCE_UNAVAILABLE
+    assert result["source_available"] is False
+    assert result["actual_content_hash"] is None
+    assert result["actual_source_size_bytes"] is None
+    audit = await db_session.scalar(
+        select(AuditLog).where(
+            AuditLog.organization_id == organization_id,
+            AuditLog.action == "BANK_STATEMENT_SOURCE_INTEGRITY_CHECKED",
+        )
+    )
+    assert audit is not None
+    assert json.loads(audit.payload_json)["status"] == "SOURCE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_source_integrity_check_reports_hash_mismatch_and_audits_failure(
+    db_session: AsyncSession,
+):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    imported = await BankStatementImportService(db_session).import_csv(
+        organization_id,
+        actor_id,
+        bank_account.id,
+        "source-integrity-mismatch",
+        "statement.csv",
+        CSV.encode("utf-8"),
+    )
+    service = BankStatementImportService(db_session)
+    stored = await service.repository.get_import_with_source(
+        organization_id,
+        imported["id"],
+    )
+    assert stored is not None
+    stored.source_content = b"tampered source"
+
+    result = await service.verify_source_integrity(
+        organization_id,
+        actor_id,
+        imported["id"],
+    )
+
+    assert result["status"] is BankStatementSourceIntegrityStatus.INTEGRITY_MISMATCH
+    assert result["source_available"] is True
+    assert result["actual_content_hash"] != result["expected_content_hash"]
+    assert result["actual_source_size_bytes"] == len(b"tampered source")
+    audit = await db_session.scalar(
+        select(AuditLog).where(
+            AuditLog.organization_id == organization_id,
+            AuditLog.action == "BANK_STATEMENT_SOURCE_INTEGRITY_CHECKED",
+        )
+    )
+    assert audit is not None
+    assert json.loads(audit.payload_json)["status"] == "INTEGRITY_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_source_download_rejects_size_mismatch_even_when_hash_matches(
+    db_session: AsyncSession,
+):
+    organization_id, actor_id = await create_treasury_context(db_session)
+    bank_account = await create_bank_profile(db_session, organization_id, actor_id)
+    imported = await BankStatementImportService(db_session).import_csv(
+        organization_id,
+        actor_id,
+        bank_account.id,
+        "source-integrity-size-mismatch",
+        "statement.csv",
+        CSV.encode("utf-8"),
+    )
+    service = BankStatementImportService(db_session)
+    stored = await service.repository.get_import_with_source(
+        organization_id,
+        imported["id"],
+    )
+    assert stored is not None
+    tampered = b"replacement"
+    stored.source_content = tampered
+    stored.content_hash = hashlib.sha256(tampered).hexdigest()
+
+    with pytest.raises(HTTPException) as error:
+        await service.get_source(organization_id, actor_id, imported["id"])
+
+    assert error.value.status_code == 500
 
 
 CSV_V2 = (

@@ -28,6 +28,20 @@ Les statuts sont :
 
 Le champ \`reported_closing_balance\` est renseigné uniquement pour \`BALANCE_AVAILABLE\`. Le champ `candidate_source_available` indique si les octets du fichier source sont encore conservés. Un hash stocké sans fichier conservé ne suffit pas à publier le solde : le compte reçoit `SOURCE_EVIDENCE_UNAVAILABLE` et le montant reste `null`. Les références du lot candidat et son hash SHA-256 permettent de retrouver la preuve source lorsqu'elle est conservée. Cet endpoint contrôle la présence déclarée des octets via `source_size_bytes` ; il ne relit pas ni ne recalcule le SHA-256 du fichier.
 
+## Vérification ponctuelle de l'intégrité source
+
+L'endpoint `POST /api/v1/treasury/bank-statements/imports/{import_id}/source-integrity-check` vérifie un import précis sans renvoyer le fichier. Il nécessite `bank_statement:read`, charge uniquement la source de cet import (limite d'import : 5 MiB), recalcule SHA-256 sur les octets conservés et compare également leur longueur à `source_size_bytes`.
+
+Les statuts retournés sont :
+
+- `VERIFIED` : le SHA-256 recalculé et la longueur correspondent aux métadonnées enregistrées.
+- `SOURCE_UNAVAILABLE` : aucun octet source n'est conservé ; aucun hash actuel ne peut être calculé.
+- `INTEGRITY_MISMATCH` : le hash ou la longueur diffère des métadonnées enregistrées.
+
+Chaque contrôle ajoute un événement `BANK_STATEMENT_SOURCE_INTEGRITY_CHECKED` à la chaîne d'audit du tenant, avec les hashes et tailles attendus/observés, sans inclure le contenu du fichier. Si l'écriture d'audit échoue, le contrôle ne renvoie pas de résultat présenté comme enregistré. Le téléchargement de la source applique la même vérification de hash et de longueur et continue à refuser un contenu altéré.
+
+Ce contrôle établit uniquement que les octets conservés correspondent aux métadonnées d'import. Il ne prouve ni l'origine bancaire, ni l'exhaustivité du relevé, ni l'exactitude du solde. Il est ponctuel et par import ; il n'est pas exécuté sur chaque lecture de la position de trésorerie afin d'éviter de charger les BLOB de tous les comptes.
+
 ## Totaux et couverture
 
 Les totaux sont calculés séparément par devise du compte bancaire. Aucune conversion FX et aucun total multidevise ne sont produits.

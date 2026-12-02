@@ -5,17 +5,21 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models.accounting.account import Account
+from app.models.audit.audit_log import AuditLog
 from app.models.membership import OrganizationMembership
 from app.models.organization import Organization
 from app.models.treasury.bank_account import TreasuryBankAccount
 from app.models.treasury.bank_statement_import import BankStatementImport, BankStatementImportLine
 from app.models.treasury.bank_transaction import BankTransaction
 from app.models.user import User
+from app.schemas.treasury.bank_statement_import import BankStatementSourceIntegrityStatus
 from app.schemas.treasury.statement_balance_position import StatementBalanceStatus
+from app.services.treasury.bank_statement_import_service import BankStatementImportService
 from app.services.treasury.statement_balance_position_service import (
     TreasuryStatementBalancePositionService,
 )
@@ -39,7 +43,11 @@ async def test_statement_balance_position_query_runs_on_postgres_without_cross_c
     try:
         async with engine.connect() as connection:
             outer_transaction = await connection.begin()
-            session = AsyncSession(bind=connection, expire_on_commit=False)
+            session = AsyncSession(
+                bind=connection,
+                expire_on_commit=False,
+                join_transaction_mode="create_savepoint",
+            )
             try:
                 suffix = uuid4().hex
                 organization = Organization(
@@ -232,6 +240,39 @@ async def test_statement_balance_position_query_runs_on_postgres_without_cross_c
                 assert by_currency["USD"].known_reported_balance_total is None
                 assert by_currency["XAF"].coverage_complete is True
                 assert by_currency["USD"].coverage_complete is False
+
+                integrity_service = BankStatementImportService(session)
+                retained_check = await integrity_service.verify_source_integrity(
+                    organization.id,
+                    actor.id,
+                    statement_import.id,
+                )
+                assert retained_check["status"] is BankStatementSourceIntegrityStatus.VERIFIED
+                assert retained_check["actual_content_hash"] == content_hash
+                assert retained_check["actual_source_size_bytes"] == len(source_bytes)
+
+                legacy_check = await integrity_service.verify_source_integrity(
+                    organization.id,
+                    actor.id,
+                    legacy_import.id,
+                )
+                assert legacy_check["status"] is BankStatementSourceIntegrityStatus.SOURCE_UNAVAILABLE
+                assert legacy_check["actual_content_hash"] is None
+                assert legacy_check["actual_source_size_bytes"] is None
+
+                integrity_audits = list(
+                    (
+                        await session.scalars(
+                            select(AuditLog)
+                            .where(
+                                AuditLog.organization_id == organization.id,
+                                AuditLog.action == "BANK_STATEMENT_SOURCE_INTEGRITY_CHECKED",
+                            )
+                            .order_by(AuditLog.sequence_no)
+                        )
+                    ).all()
+                )
+                assert len(integrity_audits) == 2
             finally:
                 await session.close()
                 if outer_transaction.is_active:
