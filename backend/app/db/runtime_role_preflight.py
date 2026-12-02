@@ -94,8 +94,15 @@ LEDGER_POSTINGS_TRUNCATE_GUARD = (
     "fip_reject_ledger_postings_truncate",
 )
 
+AUDIT_LOGS_TRUNCATE_GUARD = (
+    "audit_logs",
+    "trg_audit_logs_no_truncate",
+    _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+    "fip_audit_logs_append_only",
+)
+
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
-# by migrations 20261129_0032, 20261202_0061 and 20261202_0062. Whitespace is ignored, but
+# by migrations 20260911_0009, 20261129_0032 and 20261202_0061-0063. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
 IMMUTABILITY_GUARD_FUNCTIONS = {
     "fip_guard_treasury_bank_account_config": {
@@ -156,6 +163,18 @@ IMMUTABILITY_GUARD_FUNCTIONS = {
             BEGIN
                 RAISE EXCEPTION
                     'TRUNCATE is not allowed on immutable ledger postings'
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+    },
+    "fip_audit_logs_append_only": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION 'audit_logs is append-only; % is not permitted', TG_OP
                     USING ERRCODE = '55000';
             END;
             """.split()
@@ -621,7 +640,8 @@ async def collect_runtime_database_inventory(
                'bank_statement_imports',
                'bank_transactions',
                'bank_statement_import_lines',
-               'ledger_postings'
+               'ledger_postings',
+               'audit_logs'
            )
            AND NOT trigger_row.tgisinternal
          ORDER BY relation.relname, trigger_row.tgname
@@ -647,13 +667,19 @@ async def collect_runtime_database_inventory(
         "treasury_source_guard_triggers": [
             row
             for row in treasury_source_guard_triggers
-            if row["table_name"] != "ledger_postings"
+            if row["table_name"] not in {"ledger_postings", "audit_logs"}
         ],
         "ledger_postings_truncate_guard": [
             row
             for row in treasury_source_guard_triggers
             if row["table_name"] == LEDGER_POSTINGS_TRUNCATE_GUARD[0]
             and row["trigger_name"] == LEDGER_POSTINGS_TRUNCATE_GUARD[1]
+        ],
+        "audit_logs_truncate_guard": [
+            row
+            for row in treasury_source_guard_triggers
+            if row["table_name"] == AUDIT_LOGS_TRUNCATE_GUARD[0]
+            and row["trigger_name"] == AUDIT_LOGS_TRUNCATE_GUARD[1]
         ],
     }
 
@@ -1305,6 +1331,104 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                     object_name=f"public.{ledger_function_name}",
                 )
 
+    audit_table, audit_trigger_name, audit_required_type, audit_function_name = (
+        AUDIT_LOGS_TRUNCATE_GUARD
+    )
+    audit_trigger = next(
+        (
+            row
+            for row in inventory.get("audit_logs_truncate_guard", [])
+            if row.get("table_name") == audit_table
+            and row.get("trigger_name") == audit_trigger_name
+        ),
+        None,
+    )
+    audit_object = f"public.{audit_table}.{audit_trigger_name}"
+    if audit_trigger is None:
+        add(
+            "AUDIT_LOGS_TRUNCATE_GUARD_MISSING",
+            "The required audit-log TRUNCATE guard is missing",
+            object_name=audit_object,
+        )
+    else:
+        if audit_trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "AUDIT_LOGS_TRUNCATE_GUARD_NOT_ENABLED",
+                "The audit-log TRUNCATE guard is disabled or only enabled for replica sessions",
+                object_name=audit_object,
+            )
+
+        try:
+            audit_actual_type = int(audit_trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            audit_actual_type = 0
+        if audit_actual_type != audit_required_type:
+            add(
+                "AUDIT_LOGS_TRUNCATE_GUARD_DEFINITION_MISMATCH",
+                "The audit-log guard no longer matches its BEFORE STATEMENT TRUNCATE definition",
+                object_name=audit_object,
+            )
+
+        try:
+            audit_update_columns = int(audit_trigger.get("update_column_count"))
+            audit_argument_count = int(audit_trigger.get("trigger_argument_count"))
+            audit_argument_bytes = int(audit_trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            audit_update_columns = -1
+            audit_argument_count = -1
+            audit_argument_bytes = -1
+        if (
+            audit_update_columns != 0
+            or audit_trigger.get("has_when_condition") is not False
+            or audit_argument_count != 0
+            or audit_argument_bytes != 0
+        ):
+            add(
+                "AUDIT_LOGS_TRUNCATE_GUARD_FILTER_MISMATCH",
+                "The audit-log TRUNCATE guard must have no filters, WHEN predicate or trigger arguments",
+                object_name=audit_object,
+            )
+
+        audit_function_matches = (
+            audit_trigger.get("function_schema") == "public"
+            and audit_trigger.get("function_name") == audit_function_name
+            and audit_trigger.get("return_type") == "trigger"
+            and audit_trigger.get("security_definer") is False
+        )
+        if not audit_function_matches:
+            add(
+                "AUDIT_LOGS_TRUNCATE_GUARD_FUNCTION_MISMATCH",
+                "The audit-log TRUNCATE guard no longer invokes its expected public SECURITY INVOKER function",
+                object_name=audit_object,
+            )
+        else:
+            expected_audit_function = IMMUTABILITY_GUARD_FUNCTIONS.get(
+                audit_function_name
+            )
+            try:
+                audit_function_arguments = int(
+                    audit_trigger.get("function_argument_count")
+                )
+            except (TypeError, ValueError):
+                audit_function_arguments = -1
+            audit_body_matches = (
+                expected_audit_function is not None
+                and audit_trigger.get("function_language")
+                == expected_audit_function["language"]
+                and audit_function_arguments
+                == expected_audit_function["argument_count"]
+                and _normalize_trigger_function_source(
+                    audit_trigger.get("function_source")
+                )
+                == expected_audit_function["source"]
+            )
+            if not audit_body_matches:
+                add(
+                    "AUDIT_LOGS_TRUNCATE_GUARD_FUNCTION_BODY_MISMATCH",
+                    "The audit-log TRUNCATE guard function no longer matches its reviewed PL/pgSQL body",
+                    object_name=f"public.{audit_function_name}",
+                )
+
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
     status = "FAIL" if critical_count else "PASS_WITH_WARNINGS" if warning_count else "PASS"
@@ -1339,6 +1463,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 if (table_name, trigger_name) in treasury_guard_rows
             ),
             "ledger_postings_truncate_guard": 1 if ledger_trigger is not None else 0,
+            "audit_logs_truncate_guard": 1 if audit_trigger is not None else 0,
         },
         "findings": findings,
     }
@@ -1387,7 +1512,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["runtime_reachable_triggers"]} runtime-reachable table triggers, '
             f'{summary["enabled_event_triggers"]} enabled event triggers, '
             f'{summary["treasury_source_guard_triggers"]} Treasury source integrity guards, '
-            f'{summary["ledger_postings_truncate_guard"]} ledger TRUNCATE guard'
+            f'{summary["ledger_postings_truncate_guard"]} ledger TRUNCATE guard, '
+            f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
