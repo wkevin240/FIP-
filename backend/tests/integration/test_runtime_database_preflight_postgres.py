@@ -288,3 +288,104 @@ async def test_runtime_preflight_detects_treasury_trigger_function_body_drift() 
         finally:
             await cleanup_connection.close()
             await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_filtered_treasury_source_guard_trigger() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for trigger-definition drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+    table_name = "treasury_bank_accounts"
+    trigger_name = "trg_treasury_bank_account_config"
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    trigger_replaced = False
+    try:
+        await cleanup_connection.execute(
+            f'DROP TRIGGER IF EXISTS "{trigger_name}" ON public."{table_name}"'
+        )
+        trigger_replaced = True
+        # Keep the trigger name, event bit mask, timing, level and function
+        # unchanged while adding an UPDATE OF filter and a false WHEN clause.
+        await cleanup_connection.execute(
+            """
+            CREATE TRIGGER trg_treasury_bank_account_config
+            BEFORE UPDATE OF bank_name OR DELETE ON public.treasury_bank_accounts
+            FOR EACH ROW
+            WHEN (false)
+            EXECUTE FUNCTION public.fip_guard_treasury_bank_account_config();
+            """
+        )
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH"
+                    and item.get("object")
+                    == f"public.{table_name}.{trigger_name}"
+                )
+                assert finding["severity"] == "critical"
+                observed = next(
+                    row for row in inventory["treasury_source_guard_triggers"]
+                    if row["table_name"] == table_name
+                    and row["trigger_name"] == trigger_name
+                )
+                assert observed["update_column_count"] == 1
+                assert observed["has_when_condition"] is True
+                assert observed["trigger_argument_count"] == 0
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if trigger_replaced:
+                await cleanup_connection.execute(
+                    f'DROP TRIGGER IF EXISTS "{trigger_name}" ON public."{table_name}"'
+                )
+                await cleanup_connection.execute(
+                    """
+                    CREATE TRIGGER trg_treasury_bank_account_config
+                    BEFORE UPDATE OR DELETE ON public.treasury_bank_accounts
+                    FOR EACH ROW
+                    EXECUTE FUNCTION public.fip_guard_treasury_bank_account_config();
+                    """
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
