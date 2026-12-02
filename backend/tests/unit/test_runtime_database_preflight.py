@@ -270,6 +270,44 @@ def _inventory() -> dict:
             "trigger_argument_bytes": 0,
         }
     ]
+    inventory["audit_logs_row_guard_triggers"] = [
+        {
+            "table_name": "audit_logs",
+            "trigger_name": "trg_audit_logs_no_update",
+            "function_schema": "public",
+            "function_name": "fip_audit_logs_append_only",
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": 19,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources["fip_audit_logs_append_only"],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        },
+        {
+            "table_name": "audit_logs",
+            "trigger_name": "trg_audit_logs_no_delete",
+            "function_schema": "public",
+            "function_name": "fip_audit_logs_append_only",
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": 11,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources["fip_audit_logs_append_only"],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        },
+    ]
     inventory["audit_logs_truncate_guard"] = [
         {
             "table_name": "audit_logs",
@@ -1016,6 +1054,66 @@ def test_preflight_fails_when_audit_logs_truncate_guard_definition_is_filtered()
     finding = next(
         item for item in report["findings"]
         if item["code"] == "AUDIT_LOGS_TRUNCATE_GUARD_FILTER_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+
+def test_preflight_fails_when_audit_logs_row_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["audit_logs_row_guard_triggers"] = [
+        row
+        for row in inventory["audit_logs_row_guard_triggers"]
+        if row["trigger_name"] != "trg_audit_logs_no_delete"
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "AUDIT_LOGS_ROW_GUARD_MISSING"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.audit_logs.trg_audit_logs_no_delete"
+
+
+def test_preflight_fails_when_audit_logs_row_guard_is_disabled() -> None:
+    inventory = _inventory()
+    inventory["audit_logs_row_guard_triggers"][0]["enabled_mode"] = "R"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "AUDIT_LOGS_ROW_GUARD_NOT_ENABLED"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_audit_logs_row_guard_event_definition_changes() -> None:
+    inventory = _inventory()
+    inventory["audit_logs_row_guard_triggers"][0]["trigger_type"] = 31
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "AUDIT_LOGS_ROW_GUARD_DEFINITION_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_audit_logs_row_guard_has_a_filter() -> None:
+    inventory = _inventory()
+    inventory["audit_logs_row_guard_triggers"][0]["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "AUDIT_LOGS_ROW_GUARD_FILTER_MISMATCH"
     )
     assert finding["severity"] == "critical"
 
