@@ -1038,7 +1038,7 @@ def test_preflight_fails_when_audit_logs_truncate_guard_function_body_changes() 
     assert report["status"] == "FAIL"
     finding = next(
         item for item in report["findings"]
-        if item["code"] == "AUDIT_LOGS_ROW_GUARD_FUNCTION_BODY_MISMATCH"
+        if item["code"] == "AUDIT_LOGS_TRUNCATE_GUARD_FUNCTION_BODY_MISMATCH"
     )
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.fip_audit_logs_append_only"
@@ -1116,4 +1116,20 @@ def test_preflight_fails_when_audit_logs_row_guard_has_a_filter() -> None:
         if item["code"] == "AUDIT_LOGS_ROW_GUARD_FILTER_MISMATCH"
     )
     assert finding["severity"] == "critical"
+
+def test_preflight_fails_when_audit_logs_row_guard_function_body_changes() -> None:
+    inventory = _inventory()
+    inventory["audit_logs_row_guard_triggers"][0]["function_source"] = (
+        "BEGIN RETURN NULL; END;"
+    )
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "AUDIT_LOGS_ROW_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.fip_audit_logs_append_only"
 
