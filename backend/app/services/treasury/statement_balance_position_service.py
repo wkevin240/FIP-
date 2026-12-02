@@ -47,6 +47,7 @@ class TreasuryStatementBalancePositionService:
                 if row["distinct_content_count"] is not None
                 else None
             )
+            candidate_source_available = row["candidate_source_size_bytes"] is not None
 
             if candidate_import_id is None:
                 balance_status = StatementBalanceStatus.NO_IMPORTED_STATEMENT
@@ -57,6 +58,8 @@ class TreasuryStatementBalancePositionService:
                 or row["candidate_closing_balance"] is None
             ):
                 balance_status = StatementBalanceStatus.BALANCE_NOT_PROVIDED
+            elif not candidate_source_available:
+                balance_status = StatementBalanceStatus.SOURCE_EVIDENCE_UNAVAILABLE
             else:
                 balance_status = StatementBalanceStatus.BALANCE_AVAILABLE
 
@@ -82,6 +85,7 @@ class TreasuryStatementBalancePositionService:
                     last_transaction_date=row["last_transaction_date"],
                     candidate_format_version=row["candidate_format_version"],
                     candidate_content_count=candidate_content_count,
+                    candidate_source_available=candidate_source_available,
                     source_content_hash=row["source_content_hash"],
                     reported_closing_balance=reported_balance,
                     status=balance_status,
