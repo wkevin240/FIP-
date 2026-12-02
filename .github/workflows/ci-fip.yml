@@ -771,3 +771,71 @@ jobs:
           pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
           python -m app.db.runtime_role_preflight --format json --strict
           alembic check
+
+      - name: Reject inherited audit-log TRUNCATE grants for runtime role
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          PGPASSWORD: "ci-only-database-password"
+        run: |
+          # Exercise migration 0063 from its immediate predecessor. The
+          # downgrade deliberately keeps TRUNCATE revoked from PUBLIC/runtime.
+          alembic downgrade 20261202_0062
+          psql -h localhost -U postgres -d fip_quoted_role_db \\
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          CREATE ROLE fip_audit_truncate_ci
+              NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+          CREATE ROLE fip_audit_truncate_parent_ci
+              NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+          GRANT TRUNCATE ON TABLE public.audit_logs
+              TO fip_audit_truncate_ci;
+          GRANT fip_audit_truncate_ci TO fip_audit_truncate_parent_ci;
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'GRANT fip_audit_truncate_parent_ci TO %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          SQL
+          if alembic upgrade head > /tmp/fip-inherited-audit-truncate-role.log 2>&1; then
+            cat /tmp/fip-inherited-audit-truncate-role.log
+            echo "Expected migration 0063 to reject an assumable audit-log TRUNCATE grant"
+            exit 1
+          fi
+          if ! grep -Fq "retains direct or assumable TRUNCATE privilege on public.audit_logs" /tmp/fip-inherited-audit-truncate-role.log; then
+            cat /tmp/fip-inherited-audit-truncate-role.log
+            echo "Migration failed for an unexpected reason"
+            exit 1
+          fi
+          test "$(psql -h localhost -U postgres -d fip_quoted_role_db -Atqc 'SELECT version_num FROM alembic_version')" = "20261202_0062"
+          psql -h localhost -U postgres -d fip_quoted_role_db \\
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'REVOKE fip_audit_truncate_parent_ci FROM %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          SQL
+          REVOKE fip_audit_truncate_ci FROM fip_audit_truncate_parent_ci;
+          REVOKE TRUNCATE ON TABLE public.audit_logs
+              FROM fip_audit_truncate_ci;
+          DROP ROLE fip_audit_truncate_parent_ci;
+          DROP ROLE fip_audit_truncate_ci;
+          SQL
+          alembic upgrade head
+          pytest -q backend/tests/integration/test_audit_log_postgres_integrity.py
+          pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
+          python -m app.db.runtime_role_preflight --format json --strict
+          alembic check
