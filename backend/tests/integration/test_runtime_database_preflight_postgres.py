@@ -55,6 +55,20 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     expected_role=username,
                 )
                 report = build_runtime_preflight_report(inventory)
+                print(
+                    "Observed user-defined reconciliation triggers:",
+                    sorted(
+                        (row["table_name"], row["trigger_name"])
+                        for row in inventory["trigger_routines"]
+                        if row["table_name"] in {
+                            "bank_reconciliation_events",
+                            "supplier_payment_bank_reconciliation_events",
+                            "bank_reconciliation_ledger_links",
+                            "supplier_payment_bank_reconciliation_ledger_links",
+                        }
+                        and not row["trigger_name"].startswith("RI_")
+                    ),
+                )
 
                 assert report["status"] == "PASS", {
                     "findings": report["findings"],
