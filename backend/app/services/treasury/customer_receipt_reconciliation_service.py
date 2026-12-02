@@ -210,7 +210,8 @@ class CustomerReceiptReconciliationService:
             or not preview.source_line_available
         ):
             raise self._conflict(
-                "A proposal requires one exact receipt candidate and verified original statement bytes with an imported source row"
+                "A proposal requires one exact receipt candidate and verified original statement "
+                "bytes with an imported source row"
             )
 
         candidate = candidates[0]

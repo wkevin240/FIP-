@@ -781,15 +781,21 @@ BEGIN
 
             IF NEW.evidence_json::jsonb #>> '{bank,transaction_id}' IS DISTINCT FROM v_transaction.id
                OR NEW.evidence_json::jsonb #>> '{bank,source_import_id}' IS DISTINCT FROM v_import.id
-               OR NEW.evidence_json::jsonb #>> '{bank,source_format_version}' IS DISTINCT FROM v_import.format_version
-               OR NEW.evidence_json::jsonb #>> '{bank,source_content_hash}' IS DISTINCT FROM v_import.content_hash
+               OR NEW.evidence_json::jsonb #>> '{bank,source_format_version}'
+                    IS DISTINCT FROM v_import.format_version
+               OR NEW.evidence_json::jsonb #>> '{bank,source_content_hash}'
+                    IS DISTINCT FROM v_import.content_hash
                OR NEW.evidence_json::jsonb #>> '{bank,source_available}' IS DISTINCT FROM 'true'
-               OR NEW.evidence_json::jsonb #>> '{bank,source_line_number}' IS DISTINCT FROM v_line.line_number::text
-               OR NEW.evidence_json::jsonb #>> '{bank,source_row_hash}' IS DISTINCT FROM v_line.row_hash
+               OR NEW.evidence_json::jsonb #>> '{bank,source_line_number}'
+                    IS DISTINCT FROM v_line.line_number::text
+               OR NEW.evidence_json::jsonb #>> '{bank,source_row_hash}'
+                    IS DISTINCT FROM v_line.row_hash
                OR NEW.evidence_json::jsonb #>> '{bank,source_line_status}' IS DISTINCT FROM 'IMPORTED'
                OR NEW.evidence_json::jsonb #>> '{verification,source_sha256_verified}' IS DISTINCT FROM 'true'
-               OR NEW.evidence_json::jsonb #>> '{verification,source_line_provenance_verified}' IS DISTINCT FROM 'true' THEN
-                RAISE EXCEPTION 'Customer reconciliation evidence does not match the retained source import and row'
+               OR NEW.evidence_json::jsonb #>> '{verification,source_line_provenance_verified}'
+                    IS DISTINCT FROM 'true' THEN
+                RAISE EXCEPTION
+                    'Customer reconciliation evidence does not match the retained source import and row'
                     USING ERRCODE = '23514';
             END IF;
 
