@@ -1,7 +1,7 @@
 import csv
 import hashlib
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from io import StringIO
 
@@ -14,6 +14,7 @@ from app.models.treasury.bank_statement_import import BankStatementImport, BankS
 from app.models.treasury.bank_transaction import BankTransaction
 from app.repositories.audit.audit_log_repository import AuditLogRepository
 from app.repositories.treasury.bank_statement_import_repository import BankStatementImportRepository
+from app.schemas.treasury.bank_statement_import import BankStatementSourceIntegrityStatus
 from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 
 CSV_V1_HEADERS = (
@@ -514,6 +515,87 @@ class BankStatementImportService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bank statement import not found")
         return await self._serialize_import(organization_id, statement_import)
 
+    @staticmethod
+    def _inspect_source_integrity(
+        statement_import: BankStatementImport,
+    ) -> tuple[bytes | None, str | None, int | None, BankStatementSourceIntegrityStatus]:
+        if statement_import.source_content is None:
+            return (
+                None,
+                None,
+                None,
+                BankStatementSourceIntegrityStatus.SOURCE_UNAVAILABLE,
+            )
+
+        content = bytes(statement_import.source_content)
+        actual_hash = hashlib.sha256(content).hexdigest()
+        actual_size = len(content)
+        if (
+            actual_hash != statement_import.content_hash
+            or actual_size != statement_import.source_size_bytes
+        ):
+            integrity_status = BankStatementSourceIntegrityStatus.INTEGRITY_MISMATCH
+        else:
+            integrity_status = BankStatementSourceIntegrityStatus.VERIFIED
+        return content, actual_hash, actual_size, integrity_status
+
+    async def verify_source_integrity(
+        self,
+        organization_id: str,
+        actor_id: str,
+        import_id: str,
+    ) -> dict:
+        statement_import = await self.repository.get_import_with_source(
+            organization_id,
+            import_id,
+        )
+        if statement_import is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Bank statement import not found",
+            )
+
+        content, actual_hash, actual_size, integrity_status = (
+            self._inspect_source_integrity(statement_import)
+        )
+        checked_at = datetime.now(timezone.utc)
+        result = {
+            "import_id": statement_import.id,
+            "organization_id": organization_id,
+            "source_filename": statement_import.source_filename,
+            "status": integrity_status,
+            "source_available": content is not None,
+            "expected_content_hash": statement_import.content_hash,
+            "actual_content_hash": actual_hash,
+            "expected_source_size_bytes": statement_import.source_size_bytes,
+            "actual_source_size_bytes": actual_size,
+            "checked_at": checked_at,
+        }
+
+        try:
+            await self.audit_repository.append(
+                AuditContext(
+                    organization_id=organization_id,
+                    actor_id=actor_id,
+                    action="BANK_STATEMENT_SOURCE_INTEGRITY_CHECKED",
+                ),
+                entity_type="bank_statement_import",
+                entity_id=statement_import.id,
+                payload={
+                    "status": integrity_status.value,
+                    "expected_content_hash": statement_import.content_hash,
+                    "actual_content_hash": actual_hash,
+                    "expected_source_size_bytes": statement_import.source_size_bytes,
+                    "actual_source_size_bytes": actual_size,
+                },
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        return result
+
     async def get_source(
         self,
         organization_id: str,
@@ -526,20 +608,23 @@ class BankStatementImportService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Bank statement import not found",
             )
-        if statement_import.source_content is None:
+        content, actual_hash, _, integrity_status = self._inspect_source_integrity(
+            statement_import
+        )
+        if integrity_status is BankStatementSourceIntegrityStatus.SOURCE_UNAVAILABLE:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Original source file is not available for this import",
             )
-
-        filename = statement_import.source_filename
-        content = bytes(statement_import.source_content)
-        actual_hash = hashlib.sha256(content).hexdigest()
-        if actual_hash != statement_import.content_hash:
+        if integrity_status is not BankStatementSourceIntegrityStatus.VERIFIED:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Stored bank statement source failed integrity verification",
             )
+
+        filename = statement_import.source_filename
+        assert content is not None
+        assert actual_hash is not None
 
         try:
             await self.audit_repository.append(
