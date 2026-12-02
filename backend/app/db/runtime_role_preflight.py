@@ -95,9 +95,9 @@ LEDGER_POSTINGS_TRUNCATE_GUARD = (
 )
 
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
-# by migrations 20261129_0032 and 20261202_0061. Whitespace is ignored, but
+# by migrations 20261129_0032, 20261202_0061 and 20261202_0062. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
-TREASURY_SOURCE_GUARD_FUNCTIONS = {
+IMMUTABILITY_GUARD_FUNCTIONS = {
     "fip_guard_treasury_bank_account_config": {
         "language": "plpgsql",
         "argument_count": 0,
@@ -1184,7 +1184,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             )
             continue
 
-        expected_function = TREASURY_SOURCE_GUARD_FUNCTIONS.get(expected_function_name)
+        expected_function = IMMUTABILITY_GUARD_FUNCTIONS.get(expected_function_name)
         try:
             actual_argument_count = int(trigger.get("function_argument_count"))
         except (TypeError, ValueError):
@@ -1278,7 +1278,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 object_name=ledger_object,
             )
         else:
-            expected_ledger_function = TREASURY_SOURCE_GUARD_FUNCTIONS.get(
+            expected_ledger_function = IMMUTABILITY_GUARD_FUNCTIONS.get(
                 ledger_function_name
             )
             try:
