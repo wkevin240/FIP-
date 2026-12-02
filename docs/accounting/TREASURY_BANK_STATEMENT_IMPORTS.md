@@ -93,6 +93,7 @@ Les verrous transactionnels PostgreSQL sérialisent les imports concurrents par 
 - CSV_V2 exige des soldes d'ouverture et de clôture et un solde après chaque mouvement ; PostgreSQL revérifie la continuité arithmétique au commit.
 - Les compteurs du lot sont revérifiés par des triggers différés au commit.
 - Les mouvements, lots et lignes de provenance sont immuables au niveau PostgreSQL.
+- La migration `20261202_0061` révoque le privilège `TRUNCATE` de `PUBLIC` et du rôle runtime configuré sur les profils bancaires, lots, mouvements et lignes source. Des triggers PostgreSQL `BEFORE TRUNCATE` bloquent aussi l'opération, y compris lorsqu'elle est lancée par un rôle privilégié ; les quatre tables ne peuvent donc pas être vidées en contournant les protections `UPDATE`/`DELETE`.
 - L'événement BANK_STATEMENT_IMPORTED est ajouté à la chaîne Audit dans la même transaction.
 
 ## Endpoints de lecture
