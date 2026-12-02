@@ -102,6 +102,8 @@ jobs:
           POSTGRES_USER: fip_runtime_ci
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
         run: pytest -q backend/tests/integration/test_ledger_postgres_integrity.py
       - name: Verify ledger provenance PostgreSQL invariants
         env:
@@ -700,5 +702,72 @@ jobs:
           SQL
           alembic upgrade head
           pytest -q backend/tests/integration/test_bank_statement_import_postgres_integrity.py
+          python -m app.db.runtime_role_preflight --format json --strict
+          alembic check
+
+      - name: Reject inherited ledger TRUNCATE grants for runtime role
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: 'fip runtime "quoted'' ci'
+          POSTGRES_PASSWORD: "ci-only-quoted-runtime-password"
+          POSTGRES_DB: fip_quoted_role_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          PGPASSWORD: "ci-only-database-password"
+        run: |
+          # Exercise migration 0062 from its immediate predecessor. The
+          # downgrade deliberately keeps TRUNCATE revoked from PUBLIC/runtime.
+          alembic downgrade 20261202_0061
+          psql -h localhost -U postgres -d fip_quoted_role_db \\
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          CREATE ROLE fip_ledger_truncate_ci
+              NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+          CREATE ROLE fip_ledger_truncate_parent_ci
+              NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+          GRANT TRUNCATE ON TABLE public.ledger_postings
+              TO fip_ledger_truncate_ci;
+          GRANT fip_ledger_truncate_ci TO fip_ledger_truncate_parent_ci;
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'GRANT fip_ledger_truncate_parent_ci TO %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          SQL
+          if alembic upgrade head > /tmp/fip-inherited-ledger-truncate-role.log 2>&1; then
+            cat /tmp/fip-inherited-ledger-truncate-role.log
+            echo "Expected migration 0062 to reject an assumable ledger TRUNCATE grant"
+            exit 1
+          fi
+          if ! grep -Fq "retains direct or assumable TRUNCATE privilege on public.ledger_postings" /tmp/fip-inherited-ledger-truncate-role.log; then
+            cat /tmp/fip-inherited-ledger-truncate-role.log
+            echo "Migration failed for an unexpected reason"
+            exit 1
+          fi
+          test "$(psql -h localhost -U postgres -d fip_quoted_role_db -Atqc 'SELECT version_num FROM alembic_version')" = "20261202_0061"
+          psql -h localhost -U postgres -d fip_quoted_role_db \\
+            -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
+          SELECT set_config('fip.runtime_role', :'runtime_role', false);
+          DO $fip$
+          BEGIN
+              EXECUTE format(
+                  'REVOKE fip_ledger_truncate_parent_ci FROM %I',
+                  current_setting('fip.runtime_role')::name
+              );
+          END;
+          $fip$;
+          REVOKE fip_ledger_truncate_ci FROM fip_ledger_truncate_parent_ci;
+          REVOKE TRUNCATE ON TABLE public.ledger_postings
+              FROM fip_ledger_truncate_ci;
+          DROP ROLE fip_ledger_truncate_parent_ci;
+          DROP ROLE fip_ledger_truncate_ci;
+          SQL
+          alembic upgrade head
+          pytest -q backend/tests/integration/test_ledger_postgres_integrity.py
+          pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
           python -m app.db.runtime_role_preflight --format json --strict
           alembic check
