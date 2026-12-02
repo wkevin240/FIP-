@@ -10,6 +10,7 @@ from app.db.runtime_role_preflight import (
     _normalize_trigger_when_condition,
     _extract_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
+    SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_TRIGGERS,
     _normalize_trigger_function_source,
     _render_text,
     build_runtime_preflight_report,
@@ -417,6 +418,14 @@ BEGIN
         END;
             """.split()
         ),
+        "fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation": " ".join(
+            """
+BEGIN
+            RAISE EXCEPTION 'Supplier payment bank reconciliation ledger links are append-only'
+                USING ERRCODE = '55000';
+        END;
+            """.split()
+        ),
         "fip_guard_reconciliation_period_lock": " ".join(
             """
 DECLARE
@@ -779,6 +788,28 @@ DECLARE
         for table_name, trigger_name, trigger_type, function_name
         in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
     ]
+    inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"] = [
+        {
+            "table_name": table_name,
+            "trigger_name": trigger_name,
+            "function_schema": "public",
+            "function_name": function_name,
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": trigger_type,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources[function_name],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        }
+        for table_name, trigger_name, trigger_type, function_name
+        in SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_TRIGGERS
+    ]
     inventory["reconciliation_period_lock_guard_triggers"] = [
         {
             "table_name": table_name,
@@ -840,11 +871,13 @@ def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> No
     assert report["summary"]["close_run_immutability_guard_triggers"] == 4
     assert report["summary"]["journal_reversal_event_guard_triggers"] == 2
     assert report["summary"]["supplier_payment_reconciliation_event_immutability_guard_triggers"] == 2
+    assert report["summary"]["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"] == 2
     assert report["summary"]["reconciliation_period_lock_guard_triggers"] == 4
     assert report["summary"]["reconciliation_cross_domain_guard_triggers"] == 4
     assert "4 period-close evidence immutability guards" in _render_text(report)
     assert "2 journal-reversal event guards" in _render_text(report)
     assert "2 supplier-payment reconciliation event immutability guards" in _render_text(report)
+    assert "2 supplier-payment reconciliation ledger-link immutability guards" in _render_text(report)
     assert "4 reconciliation period-lock guards" in _render_text(report)
     assert "4 reconciliation cross-domain guards" in _render_text(report)
 
@@ -1969,6 +2002,84 @@ def test_preflight_fails_when_supplier_payment_reconciliation_event_mutation_fun
     )
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.reject_supplier_payment_mutation"
+
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"] = [
+        row
+        for row in inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"]
+        if row["trigger_name"] != "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate"
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_MISSING"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == (
+        "public.supplier_payment_bank_reconciliation_ledger_links."
+        "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate"
+    )
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_guard_is_disabled() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"][0]["enabled_mode"] = "D"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_NOT_ENABLED"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_guard_definition_changes() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"][0]["trigger_type"] = 19
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_DEFINITION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_guard_has_a_filter() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"][0]["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_mutation_function_body_changes() -> None:
+    inventory = _inventory()
+    inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"][0]["function_source"] = (
+        "BEGIN RETURN NULL; END;"
+    )
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation"
 
 
 def test_preflight_fails_when_a_reconciliation_period_lock_guard_is_missing() -> None:

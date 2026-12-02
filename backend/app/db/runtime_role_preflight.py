@@ -191,6 +191,22 @@ SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS = (
 )
 
 
+SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_TRIGGERS = (
+    (
+        "supplier_payment_bank_reconciliation_ledger_links",
+        "trg_supplier_payment_bank_reconciliation_ledger_links_immutable",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation",
+    ),
+    (
+        "supplier_payment_bank_reconciliation_ledger_links",
+        "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation",
+    ),
+)
+
+
 RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS = (
     (
         "bank_reconciliation_events",
@@ -686,6 +702,18 @@ BEGIN
             """
 BEGIN
             RAISE EXCEPTION '% is append-only', TG_TABLE_NAME USING ERRCODE = '55000';
+        END;
+            """.split()
+        ),
+    },
+    "fip_reject_supplier_payment_bank_reconciliation_ledger_link_mutation": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+BEGIN
+            RAISE EXCEPTION 'Supplier payment bank reconciliation ledger links are append-only'
+                USING ERRCODE = '55000';
         END;
             """.split()
         ),
@@ -1301,6 +1329,16 @@ async def collect_runtime_database_inventory(
                 (table_name, trigger_name)
                 for table_name, trigger_name, _, _
                 in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+            }
+        ],
+        "supplier_payment_reconciliation_ledger_link_immutability_guard_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if (row["table_name"], row["trigger_name"])
+            in {
+                (table_name, trigger_name)
+                for table_name, trigger_name, _, _
+                in SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_TRIGGERS
             }
         ],
         "reconciliation_period_lock_guard_triggers": [
@@ -2549,6 +2587,105 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             reported_supplier_reconciliation_function_body_mismatches.add(expected_function_name)
 
 
+    supplier_reconciliation_ledger_link_guard_rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in inventory.get(
+            "supplier_payment_reconciliation_ledger_link_immutability_guard_triggers", []
+        )
+    }
+    reported_supplier_reconciliation_ledger_link_function_body_mismatches: set[str] = set()
+    for (
+        table_name,
+        trigger_name,
+        required_type,
+        expected_function_name,
+    ) in SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_TRIGGERS:
+        object_name = f"public.{table_name}.{trigger_name}"
+        trigger = supplier_reconciliation_ledger_link_guard_rows.get((table_name, trigger_name))
+        if trigger is None:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_MISSING",
+                "A required supplier-payment reconciliation ledger-link UPDATE/DELETE/TRUNCATE guard is missing",
+                object_name=object_name,
+            )
+            continue
+
+        if trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_NOT_ENABLED",
+                "A supplier-payment reconciliation ledger-link immutability trigger is disabled or only enabled for replica sessions",
+                object_name=object_name,
+            )
+
+        try:
+            actual_type = int(trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            actual_type = 0
+        if actual_type != required_type:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_DEFINITION_MISMATCH",
+                "A supplier-payment reconciliation ledger-link guard no longer matches its exact BEFORE row UPDATE/DELETE or statement TRUNCATE definition",
+                object_name=object_name,
+            )
+
+        try:
+            update_column_count = int(trigger.get("update_column_count"))
+            trigger_argument_count = int(trigger.get("trigger_argument_count"))
+            trigger_argument_bytes = int(trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            update_column_count = -1
+            trigger_argument_count = -1
+            trigger_argument_bytes = -1
+        if (
+            update_column_count != 0
+            or trigger.get("has_when_condition") is not False
+            or trigger_argument_count != 0
+            or trigger_argument_bytes != 0
+        ):
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FILTER_MISMATCH",
+                "Supplier-payment reconciliation event immutability guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
+                object_name=object_name,
+            )
+
+        function_target_matches = (
+            trigger.get("function_schema") == "public"
+            and trigger.get("function_name") == expected_function_name
+            and trigger.get("return_type") == "trigger"
+            and trigger.get("security_definer") is False
+        )
+        if not function_target_matches:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FUNCTION_MISMATCH",
+                "A supplier-payment reconciliation ledger-link guard no longer invokes its expected public SECURITY INVOKER function",
+                object_name=object_name,
+            )
+            continue
+
+        expected_function = IMMUTABILITY_GUARD_FUNCTIONS.get(expected_function_name)
+        try:
+            actual_argument_count = int(trigger.get("function_argument_count"))
+        except (TypeError, ValueError):
+            actual_argument_count = -1
+        body_matches = (
+            expected_function is not None
+            and trigger.get("function_language") == expected_function["language"]
+            and actual_argument_count == expected_function["argument_count"]
+            and _normalize_trigger_function_source(trigger.get("function_source"))
+            == expected_function["source"]
+        )
+        if (
+            not body_matches
+            and expected_function_name not in reported_supplier_reconciliation_ledger_link_function_body_mismatches
+        ):
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH",
+                "The supplier-payment reconciliation ledger-link immutability function no longer matches its reviewed PL/pgSQL body",
+                object_name=f"public.{expected_function_name}",
+            )
+            reported_supplier_reconciliation_ledger_link_function_body_mismatches.add(expected_function_name)
+
+
     reconciliation_period_lock_guard_rows = {
         (row["table_name"], row["trigger_name"]): row
         for row in inventory.get("reconciliation_period_lock_guard_triggers", [])
@@ -2811,6 +2948,12 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
                 if (table_name, trigger_name) in supplier_reconciliation_guard_rows
             ),
+            "supplier_payment_reconciliation_ledger_link_immutability_guard_triggers": sum(
+                1
+                for table_name, trigger_name, _, _
+                in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+                if (table_name, trigger_name) in supplier_reconciliation_guard_rows
+            ),
             "reconciliation_period_lock_guard_triggers": sum(
                 1
                 for table_name, trigger_name, _, _
@@ -2878,6 +3021,7 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["close_run_immutability_guard_triggers"]} period-close evidence immutability guards, '
             f'{summary["journal_reversal_event_guard_triggers"]} journal-reversal event guards, '
             f'{summary["supplier_payment_reconciliation_event_immutability_guard_triggers"]} supplier-payment reconciliation event immutability guards, '
+            f'{summary["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"]} supplier-payment reconciliation ledger-link immutability guards, '
             f'{summary["reconciliation_period_lock_guard_triggers"]} reconciliation period-lock guards, '
             f'{summary["reconciliation_cross_domain_guard_triggers"]} reconciliation cross-domain guards'
         ),
