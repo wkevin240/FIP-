@@ -298,9 +298,8 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
 
                 supplier_link_trigger_names = {
                     row["trigger_name"]
-                    for row in inventory["trigger_routines"]
-                    if row["table_name"] == "supplier_payment_bank_reconciliation_ledger_links"
-                    and not row["trigger_name"].startswith("RI_")
+                    for row in inventory["supplier_payment_reconciliation_ledger_link_triggers"]
+                    if not row["trigger_name"].startswith("RI_")
                 }
                 assert "trg_supplier_recon_ledger_link_cross_domain_guard" in supplier_link_trigger_names
                 assert "trg_supplier_recon_ledger_links_no_truncate" in supplier_link_trigger_names

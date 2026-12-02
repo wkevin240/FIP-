@@ -1225,6 +1225,11 @@ async def collect_runtime_database_inventory(
         "default_privileges": default_privileges,
         "default_function_privileges": default_function_privileges,
         "protected_tables": protected_tables,
+        "supplier_payment_reconciliation_ledger_link_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if row["table_name"] == "supplier_payment_bank_reconciliation_ledger_links"
+        ],
         "treasury_source_guard_triggers": [
             row
             for row in treasury_source_guard_triggers
