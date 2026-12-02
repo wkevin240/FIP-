@@ -10,7 +10,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.audit_context import AuditContext
-from app.domain.ap_aging import ApprovedExposureBucket, add_exposure, empty_bucket_totals
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.accounting.fiscal_period import FiscalPeriod
