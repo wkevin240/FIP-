@@ -551,8 +551,17 @@ The runtime preflight now inventories four existing triggers:
 | --- | --- | --- |
 | `bank_reconciliation_events` | `trg_bank_reconciliation_event_guard_ledger_link` | A customer reconciliation reversal cannot precede reversal of its latest linked journal entry. |
 | `bank_reconciliation_ledger_links` | `trg_bank_reconciliation_ledger_link_z_cross_domain_guard` | Prevents a journal entry already linked to a supplier reconciliation from also being linked to a customer reconciliation. |
-| `supplier_payment_bank_reconciliation_ledger_links` | `trg_supplier_payment_bank_reconciliation_ledger_link_z_cross_domain_guard` | Enforces the reciprocal customer/supplier ledger-link exclusivity. |
+| `supplier_payment_bank_reconciliation_ledger_links` | `trg_supplier_recon_ledger_link_cross_domain_guard` | Enforces the reciprocal customer/supplier ledger-link exclusivity. |
 | `supplier_payment_bank_reconciliation_events` | `trg_supplier_payment_reconciliation_linked_entry_reversal_guard` | A supplier reconciliation reversal cannot precede reversal of its latest linked journal entry. |
+
+Migration `20261202_0065` also corrects two identifiers originally
+declared longer than PostgreSQL's 63-byte identifier limit in migration
+`20261130_0041`. PostgreSQL had silently stored truncated names. The
+supplier ledger-link cross-domain trigger now has the explicit name
+`trg_supplier_recon_ledger_link_cross_domain_guard`; its existing TRUNCATE
+guard is named `trg_supplier_recon_ledger_links_no_truncate`. The migration
+renames the existing triggers only; it does not change their functions or
+behavior. Its downgrade restores the exact previously stored 63-byte names.
 
 The customer and supplier reversal guards intentionally allow a reversal when
 there is no ledger link for the event being reversed. When a link exists, its
