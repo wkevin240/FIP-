@@ -57,15 +57,24 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert "event_trigger_routines" in inventory
                 expected_guard_keys = {
                     (table_name, trigger_name)
-                    for table_name, trigger_name, _ in TREASURY_SOURCE_GUARD_TRIGGERS
+                    for table_name, trigger_name, _, _ in TREASURY_SOURCE_GUARD_TRIGGERS
                 }
                 observed_guard_rows = {
                     (row["table_name"], row["trigger_name"]): row
                     for row in inventory["treasury_source_guard_triggers"]
                 }
                 assert expected_guard_keys.issubset(observed_guard_rows)
+                expected_functions = {
+                    (table_name, trigger_name): function_name
+                    for table_name, trigger_name, _, function_name
+                    in TREASURY_SOURCE_GUARD_TRIGGERS
+                }
                 assert all(
                     observed_guard_rows[key]["enabled_mode"] in {"O", "A"}
+                    and observed_guard_rows[key]["function_schema"] == "public"
+                    and observed_guard_rows[key]["function_name"] == expected_functions[key]
+                    and observed_guard_rows[key]["return_type"] == "trigger"
+                    and observed_guard_rows[key]["security_definer"] is False
                     for key in expected_guard_keys
                 )
                 assert report["summary"]["treasury_source_guard_triggers"] == len(
