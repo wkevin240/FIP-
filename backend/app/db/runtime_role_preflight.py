@@ -579,7 +579,11 @@ async def collect_runtime_database_inventory(
                routine.prosecdef AS security_definer,
                routine.pronargs::int AS function_argument_count,
                routine.prosrc AS function_source,
-               routine_language.lanname AS function_language
+               routine_language.lanname AS function_language,
+               cardinality(trigger_row.tgattr)::int AS update_column_count,
+               trigger_row.tgqual IS NOT NULL AS has_when_condition,
+               trigger_row.tgnargs::int AS trigger_argument_count,
+               octet_length(trigger_row.tgargs)::int AS trigger_argument_bytes
           FROM pg_trigger AS trigger_row
           JOIN pg_class AS relation
             ON relation.oid = trigger_row.tgrelid
@@ -1104,6 +1108,30 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 (
                     "A required Treasury source trigger no longer matches its expected "
                     "BEFORE row mutation or statement TRUNCATE definition"
+                ),
+                object_name=object_name,
+            )
+
+        try:
+            update_column_count = int(trigger.get("update_column_count"))
+            trigger_argument_count = int(trigger.get("trigger_argument_count"))
+            trigger_argument_bytes = int(trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            update_column_count = -1
+            trigger_argument_count = -1
+            trigger_argument_bytes = -1
+
+        if (
+            update_column_count != 0
+            or trigger.get("has_when_condition") is not False
+            or trigger_argument_count != 0
+            or trigger_argument_bytes != 0
+        ):
+            add(
+                "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH",
+                (
+                    "A required Treasury source trigger must have no UPDATE column filter, "
+                    "no WHEN predicate and no trigger arguments"
                 ),
                 object_name=object_name,
             )
