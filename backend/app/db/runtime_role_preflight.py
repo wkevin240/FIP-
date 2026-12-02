@@ -1930,7 +1930,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["ledger_postings_row_guard_triggers"]} ledger row guards, '
             f'{summary["ledger_postings_truncate_guard"]} ledger TRUNCATE guard, '
             f'{summary["audit_logs_row_guard_triggers"]} audit-log row guards, '
-            f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard'
+            f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard, '
+            f'{summary["close_run_immutability_guard_triggers"]} period-close evidence immutability guards'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
