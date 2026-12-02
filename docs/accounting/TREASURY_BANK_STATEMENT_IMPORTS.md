@@ -499,3 +499,41 @@ temporarily disables/replaces the guard metadata to prove preflight fails
 closed. No supplier payment, bank transaction, reconciliation event or other
 business row is created by these drift tests; temporary catalog changes are
 restored during cleanup.
+
+
+## Reconciliation fiscal-period lock trigger verification
+
+Migration `20261201_0053` installs four `BEFORE INSERT FOR EACH ROW` triggers
+that serialize reconciliation evidence and ledger-link insertions with fiscal
+period closing:
+
+| Table | Trigger |
+| --- | --- |
+| `bank_reconciliation_events` | `trg_00_bank_reconciliation_event_period_lock` |
+| `supplier_payment_bank_reconciliation_events` | `trg_00_supplier_payment_reconciliation_event_period_lock` |
+| `bank_reconciliation_ledger_links` | `trg_00_bank_reconciliation_ledger_link_period_lock` |
+| `supplier_payment_bank_reconciliation_ledger_links` | `trg_00_supplier_payment_reconciliation_ledger_link_period_lock` |
+
+All four call `public.fip_guard_reconciliation_period_lock()`. The function
+resolves the bank transaction date from the event or its referenced event,
+then calls `fip_lock_open_periods_for_dates()` before the insert proceeds.
+This makes those inserts participate in the same period-lock serialization
+boundary as close-run creation. Dates with no configured fiscal period remain
+outside that period-lock operation, as documented for the existing mutation
+guard.
+
+The read-only runtime preflight now checks all four trigger definitions,
+enabled modes, absence of column/WHEN filters and trigger arguments, public
+function target, SECURITY INVOKER mode, PL/pgSQL language, zero-argument
+signature and normalized function body against migration `20261201_0053`.
+A missing, disabled or altered guard is a critical finding. The inventory
+reports the four guards in JSON and text output.
+
+This is a point-in-time verification of the period-lock triggers, not a
+general audit of reconciliation event immutability or ledger-link correctness.
+It does not replace the separate append-only and lifecycle triggers, and it
+cannot prevent a database superuser from changing objects after preflight
+completes. CI proves detection of a disabled period-lock trigger and a
+replacement function body using disposable PostgreSQL catalog changes that
+are restored during cleanup; no reconciliation or accounting business rows
+are created by those drift checks.
