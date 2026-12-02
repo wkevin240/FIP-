@@ -84,6 +84,9 @@ async def create_bank_context(
     reference: str | None = None,
     amount: Decimal = Decimal("125.00"),
     transaction_date: date = date(2026, 11, 28),
+    source_content: bytes | None = b"source",
+    source_content_hash: str | None = None,
+    include_source_line: bool = True,
 ) -> dict[str, str]:
     organization_id = f"match-org-{suffix}"
     actor_id = f"match-user-{suffix}"
@@ -195,6 +198,9 @@ async def create_bank_context(
         reference=reference,
         amount=amount,
         transaction_date=transaction_date,
+        source_content=source_content,
+        source_content_hash=source_content_hash,
+        include_source_line=include_source_line,
     )
     return context
 
@@ -207,12 +213,17 @@ async def add_bank_movement(
     reference: str | None,
     amount: Decimal,
     transaction_date: date,
+    source_content: bytes | None = b"source",
+    source_content_hash: str | None = None,
+    include_source_line: bool = True,
 ) -> str:
     import_id = f"match-import-{suffix}"
     transaction_id = f"match-transaction-{suffix}"
     external_id = f"BANK-{suffix}"
-    source_content = b"source"
-    content_hash = hashlib.sha256(source_content).hexdigest()
+    content_hash = source_content_hash or hashlib.sha256(
+        source_content if source_content is not None else b"source"
+    ).hexdigest()
+    source_size_bytes = len(source_content) if source_content is not None else None
     row_hash = hashlib.sha256(external_id.encode("utf-8")).hexdigest()
 
     await session.execute(
@@ -239,7 +250,7 @@ async def add_bank_movement(
             "idempotency_key": f"key-{suffix}",
             "content_hash": content_hash,
             "source_content": source_content,
-            "source_size_bytes": len(source_content),
+            "source_size_bytes": source_size_bytes,
         },
     )
     await session.execute(
@@ -268,27 +279,28 @@ async def add_bank_movement(
             "row_hash": row_hash,
         },
     )
-    await session.execute(
-        text(
-            """
-            INSERT INTO bank_statement_import_lines (
-                id, organization_id, statement_import_id, line_number,
-                external_id, bank_transaction_id, row_hash, status
-            ) VALUES (
-                :id, :organization_id, :import_id, 2,
-                :external_id, :transaction_id, :row_hash, 'IMPORTED'
-            )
-            """
-        ),
-        {
-            "id": f"match-line-{suffix}",
-            "organization_id": context["organization_id"],
-            "import_id": import_id,
-            "external_id": external_id,
-            "transaction_id": transaction_id,
-            "row_hash": row_hash,
-        },
-    )
+    if include_source_line:
+        await session.execute(
+            text(
+                """
+                INSERT INTO bank_statement_import_lines (
+                    id, organization_id, statement_import_id, line_number,
+                    external_id, bank_transaction_id, row_hash, status
+                ) VALUES (
+                    :id, :organization_id, :import_id, 2,
+                    :external_id, :transaction_id, :row_hash, 'IMPORTED'
+                )
+                """
+            ),
+            {
+                "id": f"match-line-{suffix}",
+                "organization_id": context["organization_id"],
+                "import_id": import_id,
+                "external_id": external_id,
+                "transaction_id": transaction_id,
+                "row_hash": row_hash,
+            },
+        )
     return transaction_id
 
 
@@ -362,6 +374,9 @@ async def test_postgres_preview_is_tenant_scoped_and_uses_exact_numeric_date():
 
         assert result.status == "CANDIDATE_FOUND"
         assert result.candidate_count == 1
+        assert result.source_sha256_verified is True
+        assert result.source_line_available is True
+        assert result.source_line_number == 2
         assert [candidate.receipt_id for candidate in result.candidates] == [receipt_a]
         assert foreign_receipt not in {candidate.receipt_id for candidate in result.candidates}
         assert result.candidates[0].amount_difference == Decimal("0.00")
@@ -600,7 +615,109 @@ async def insert_raw_reconciliation_event(
     )
 
 
+
+
 @pytest.mark.asyncio
+async def test_postgres_customer_preview_and_proposal_require_verified_source_evidence():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        cases = (
+            ("missing-bytes", {"source_content": None}, "ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE"),
+            ("hash-mismatch", {"source_content_hash": "0" * 64}, "ORIGINAL_BANK_STATEMENT_SOURCE_HASH_MISMATCH"),
+            ("missing-line", {"include_source_line": False}, "ORIGINAL_BANK_STATEMENT_SOURCE_LINE_UNAVAILABLE"),
+        )
+        for suffix, source_options, expected_blocker in cases:
+            unique_suffix = f"{suffix}-{uuid4().hex}"
+            context = await create_bank_context(
+                session,
+                unique_suffix,
+                **source_options,
+            )
+            receipt_id = await add_receipt(
+                session,
+                context,
+                suffix=unique_suffix,
+                receipt_number=f"RCPT-{uuid4().hex[:12].upper()}",
+            )
+            transaction_id = f"match-transaction-{unique_suffix}-initial"
+            preview = await CustomerReceiptBankMatchingService(session).preview(
+                context["organization_id"],
+                context["bank_account_id"],
+                transaction_id,
+            )
+
+            assert preview.status == "EVIDENCE_INCOMPLETE"
+            assert expected_blocker in preview.blockers
+            assert preview.automatic_match_created is False
+
+            with pytest.raises(HTTPException) as proposal_error:
+                await CustomerReceiptReconciliationService(session).propose(
+                    context["organization_id"],
+                    context["actor_id"],
+                    context["bank_account_id"],
+                    transaction_id,
+                    receipt_id,
+                    f"evidence-gate-{unique_suffix}",
+                )
+            assert proposal_error.value.status_code == 409
+
+            event_count = await session.scalar(
+                text(
+                    "SELECT COUNT(*) FROM bank_reconciliation_events "
+                    "WHERE organization_id = :organization_id "
+                    "AND bank_transaction_id = :transaction_id"
+                ),
+                {
+                    "organization_id": context["organization_id"],
+                    "transaction_id": transaction_id,
+                },
+            )
+            assert event_count == 0
+
+
+@pytest.mark.asyncio
+async def test_postgres_customer_reconciliation_database_guard_rejects_missing_or_corrupt_source():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        cases = (
+            ("missing-bytes", {"source_content": None}),
+            ("hash-mismatch", {"source_content_hash": "0" * 64}),
+            ("missing-line", {"include_source_line": False}),
+        )
+        for suffix, source_options in cases:
+            unique_suffix = f"raw-{suffix}-{uuid4().hex}"
+            context = await create_bank_context(
+                session,
+                unique_suffix,
+                **source_options,
+            )
+            receipt_id = await add_receipt(
+                session,
+                context,
+                suffix=unique_suffix,
+                receipt_number=f"RCPT-RAW-{uuid4().hex[:10].upper()}",
+            )
+            transaction_id = f"match-transaction-{unique_suffix}-initial"
+            with pytest.raises(DBAPIError) as rejected:
+                async with session.begin_nested():
+                    await insert_raw_reconciliation_event(
+                        session,
+                        event_id=f"raw-event-{uuid4().hex}",
+                        organization_id=context["organization_id"],
+                        transaction_id=transaction_id,
+                        receipt_id=receipt_id,
+                        actor_id=context["actor_id"],
+                        idempotency_key=f"raw-event-key-{uuid4().hex}",
+                    )
+            assert getattr(rejected.value.orig, "sqlstate", None) == "23514"
+
+
+@pytest.mark.asyncio
+async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_audited():@pytest.mark.asyncio
 async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_audited():
     async with postgres_session() as session:
         if session is None:
@@ -640,6 +757,10 @@ async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_a
         )
         assert proposal["event_type"] == "PROPOSED"
         assert proposal["evidence"]["bank"]["source_available"] is True
+        assert proposal["evidence"]["bank"]["source_line_number"] == 2
+        assert len(proposal["evidence"]["bank"]["source_row_hash"]) == 64
+        assert proposal["evidence"]["verification"]["source_sha256_verified"] is True
+        assert proposal["evidence"]["verification"]["source_line_provenance_verified"] is True
         assert repeated_proposal["id"] == proposal["id"]
 
         confirmation = await service.confirm(

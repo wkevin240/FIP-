@@ -328,7 +328,7 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert _normalize_trigger_when_condition(
                     supplier_reversal_guard["when_condition"]
                 ) == "new.event_type='REVERSED'"
-                assert report["summary"]["reconciliation_cross_domain_guard_triggers"] == 4
+                assert report["summary"]["reconciliation_cross_domain_guard_triggers"] == 5
                 assert not any(
                     routine["return_type"] in {"trigger", "event_trigger"}
                     and routine["executable_by_runtime"] is True
@@ -2011,7 +2011,10 @@ async def test_runtime_preflight_detects_reconciliation_period_lock_function_bod
 
 
 @pytest.mark.asyncio
-async def test_runtime_preflight_detects_a_disabled_reconciliation_cross_domain_guard() -> None:
+@pytest.mark.parametrize("guard_index", (0, 4))
+async def test_runtime_preflight_detects_a_disabled_reconciliation_cross_domain_guard(
+    guard_index: int,
+) -> None:
     server = os.getenv("POSTGRES_SERVER")
     cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
     cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
@@ -2024,7 +2027,7 @@ async def test_runtime_preflight_detects_a_disabled_reconciliation_cross_domain_
     password = os.getenv("POSTGRES_PASSWORD", "fip_password")
     port = int(os.getenv("POSTGRES_PORT", "5432"))
     database = os.getenv("POSTGRES_DB", "fip_db")
-    table_name, trigger_name, _, _, _ = RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS[0]
+    table_name, trigger_name, _, _, _ = RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS[guard_index]
 
     cleanup_connection = await asyncpg.connect(
         host=server,
@@ -2089,6 +2092,7 @@ async def test_runtime_preflight_detects_a_disabled_reconciliation_cross_domain_
         "fip_guard_reconciliation_reversal_link_status",
         "fip_guard_cross_domain_reconciliation_ledger_link",
         "fip_guard_supplier_reconciliation_linked_entry_reversal",
+        "fip_guard_customer_reconciliation_source_evidence",
     ),
 )
 async def test_runtime_preflight_detects_reconciliation_cross_domain_function_body_drift(

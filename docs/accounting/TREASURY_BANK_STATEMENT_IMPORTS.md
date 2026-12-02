@@ -639,3 +639,36 @@ requires SQLSTATE `55000`; it confirms that the row count is unchanged. If the
 CI table is unexpectedly non-empty, the test stops before issuing TRUNCATE. These tests create no
 payment, reconciliation, ledger-link or journal-entry business rows and do
 not modify staging or production databases.
+
+## Customer-receipt reconciliation source-evidence guard
+
+Customer receipt previews now distinguish source-byte availability, SHA-256
+verification and exact imported-row provenance. A candidate is actionable only
+when all three are valid:
+
+- the original statement bytes are retained and their byte length matches the
+  recorded source size;
+- the SHA-256 digest recalculated from those bytes matches the import's
+  recorded content hash;
+- an `IMPORTED` line in that same import points to the bank transaction with
+  the same external identifier and row hash.
+
+An otherwise exact receipt candidate is returned as `EVIDENCE_INCOMPLETE`
+when any source check fails. The proposal service rejects it before persisting
+a reconciliation event.
+
+Migration `20261202_0066` adds
+`trg_01_bank_reconciliation_source_evidence_guard` on
+`bank_reconciliation_events`. Its SECURITY INVOKER function repeats the
+byte-presence, byte-length, SHA-256 and imported-row checks inside PostgreSQL
+before accepting a `PROPOSED` event. It also compares the proposal's evidence
+snapshot with the source import and line. PostgreSQL 15's built-in
+`sha256(bytea)` is used; no extension is installed. The runtime preflight
+checks the trigger's presence, enabled mode, definition, function identity
+and function body.
+
+These checks establish integrity and traceability of the file supplied to
+FIP. They do not establish that the file was independently issued by the bank.
+The import and reconciliation workflow still requires human review and does
+not create a ledger posting automatically.
+

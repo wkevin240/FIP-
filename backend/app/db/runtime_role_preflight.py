@@ -296,6 +296,13 @@ RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS = (
         None,
     ),
     (
+        "bank_reconciliation_events",
+        "trg_01_bank_reconciliation_source_evidence_guard",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_customer_reconciliation_source_evidence",
+        None,
+    ),
+    (
         "bank_reconciliation_ledger_links",
         "trg_bank_reconciliation_ledger_link_z_cross_domain_guard",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
@@ -718,7 +725,82 @@ BEGIN
             """.split()
         ),
     },
+    "fip_guard_customer_reconciliation_source_evidence": " ".join(
+        """
+        DECLARE
+            v_transaction public.bank_transactions%ROWTYPE;
+            v_import public.bank_statement_imports%ROWTYPE;
+            v_line public.bank_statement_import_lines%ROWTYPE;
+        BEGIN
+            IF NEW.event_type <> 'PROPOSED' THEN
+                RETURN NEW;
+            END IF;
+
+            SELECT * INTO v_transaction
+              FROM public.bank_transactions
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.bank_transaction_id
+             FOR SHARE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Customer reconciliation source transaction is unavailable'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            SELECT * INTO v_import
+              FROM public.bank_statement_imports
+             WHERE organization_id = NEW.organization_id
+               AND id = v_transaction.source_import_id
+               AND treasury_bank_account_id = v_transaction.treasury_bank_account_id
+             FOR SHARE;
+            IF NOT FOUND OR v_import.source_content IS NULL
+               OR v_import.source_size_bytes IS DISTINCT FROM octet_length(v_import.source_content) THEN
+                RAISE EXCEPTION 'Customer reconciliation requires retained original bank statement bytes'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            IF pg_catalog.encode(pg_catalog.sha256(v_import.source_content), 'hex')
+               IS DISTINCT FROM v_import.content_hash THEN
+                RAISE EXCEPTION 'Customer reconciliation source bytes do not match their SHA-256 digest'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            SELECT * INTO v_line
+              FROM public.bank_statement_import_lines
+             WHERE organization_id = NEW.organization_id
+               AND statement_import_id = v_import.id
+               AND bank_transaction_id = v_transaction.id
+               AND external_id = v_transaction.external_id
+             FOR SHARE;
+            IF NOT FOUND
+               OR v_line.status IS DISTINCT FROM 'IMPORTED'
+               OR v_line.row_hash IS DISTINCT FROM v_transaction.row_hash
+               OR v_line.line_number < 2 THEN
+                RAISE EXCEPTION 'Customer reconciliation requires the exact imported source row'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            IF NEW.evidence_json::jsonb #>> '{bank,transaction_id}' IS DISTINCT FROM v_transaction.id
+               OR NEW.evidence_json::jsonb #>> '{bank,source_import_id}' IS DISTINCT FROM v_import.id
+               OR NEW.evidence_json::jsonb #>> '{bank,source_format_version}' IS DISTINCT FROM v_import.format_version
+               OR NEW.evidence_json::jsonb #>> '{bank,source_content_hash}' IS DISTINCT FROM v_import.content_hash
+               OR NEW.evidence_json::jsonb #>> '{bank,source_available}' IS DISTINCT FROM 'true'
+               OR NEW.evidence_json::jsonb #>> '{bank,source_line_number}' IS DISTINCT FROM v_line.line_number::text
+               OR NEW.evidence_json::jsonb #>> '{bank,source_row_hash}' IS DISTINCT FROM v_line.row_hash
+               OR NEW.evidence_json::jsonb #>> '{bank,source_line_status}' IS DISTINCT FROM 'IMPORTED'
+               OR NEW.evidence_json::jsonb #>> '{verification,source_sha256_verified}' IS DISTINCT FROM 'true'
+               OR NEW.evidence_json::jsonb #>> '{verification,source_line_provenance_verified}' IS DISTINCT FROM 'true' THEN
+                RAISE EXCEPTION 'Customer reconciliation evidence does not match the retained source import and row'
+                    USING ERRCODE = '23514';
+            END IF;
+
+            RETURN NEW;
+        END;
+        """.split()
+    ),
 }
+
+
+def _normalize_trigger_function_source}
 
 
 def _normalize_trigger_function_source(source: Any) -> str:
@@ -3023,7 +3105,7 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["supplier_payment_reconciliation_event_immutability_guard_triggers"]} supplier-payment reconciliation event immutability guards, '
             f'{summary["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"]} supplier-payment reconciliation ledger-link immutability guards, '
             f'{summary["reconciliation_period_lock_guard_triggers"]} reconciliation period-lock guards, '
-            f'{summary["reconciliation_cross_domain_guard_triggers"]} reconciliation cross-domain guards'
+            f'{summary["reconciliation_cross_domain_guard_triggers"]} reconciliation cross-domain and source-evidence guards'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]

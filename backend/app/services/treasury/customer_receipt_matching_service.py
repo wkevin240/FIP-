@@ -1,3 +1,4 @@
+import hashlib
 from decimal import Decimal
 
 from fastapi import HTTPException, status
@@ -62,12 +63,59 @@ class CustomerReceiptBankMatchingService:
                 detail="Bank transaction source import is unavailable",
             )
 
-        bank_amount = Decimal(transaction.amount)
-        source_available = source_import.source_size_bytes is not None
-        blockers: list[str] = []
-        if not source_available:
-            blockers.append("ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE")
+        source_content = (
+            bytes(source_import.source_content)
+            if source_import.source_content is not None
+            else None
+        )
+        source_size_matches = (
+            source_content is not None
+            and source_import.source_size_bytes == len(source_content)
+        )
+        source_available = bool(source_size_matches)
+        source_sha256_verified = bool(
+            source_available
+            and hashlib.sha256(source_content).hexdigest() == source_import.content_hash
+        )
 
+        source_line = await self.repository.get_source_line(
+            organization_id,
+            source_import.id,
+            transaction.id,
+            transaction.external_id,
+        )
+        raw_line_status = getattr(source_line, "status", None)
+        source_line_status = (
+            raw_line_status.value
+            if hasattr(raw_line_status, "value")
+            else raw_line_status
+        )
+        source_line_number = (
+            int(source_line.line_number) if source_line is not None else None
+        )
+        source_row_hash = (
+            str(source_line.row_hash) if source_line is not None else None
+        )
+        source_line_available = bool(
+            source_line is not None
+            and source_line_status == "IMPORTED"
+            and source_line_number is not None
+            and source_line_number >= 2
+            and source_line.external_id == transaction.external_id
+            and source_line.row_hash == transaction.row_hash
+        )
+
+        blockers: list[str] = []
+        if source_content is None:
+            blockers.append("ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE")
+        elif not source_size_matches:
+            blockers.append("ORIGINAL_BANK_STATEMENT_SOURCE_SIZE_MISMATCH")
+        if source_available and not source_sha256_verified:
+            blockers.append("ORIGINAL_BANK_STATEMENT_SOURCE_HASH_MISMATCH")
+        if not source_line_available:
+            blockers.append("ORIGINAL_BANK_STATEMENT_SOURCE_LINE_UNAVAILABLE")
+
+        bank_amount = Decimal(transaction.amount)
         if bank_amount <= Decimal("0.00"):
             blockers.append("BANK_MOVEMENT_IS_OUTFLOW")
             return CustomerReceiptBankMatchPreview(
@@ -78,6 +126,11 @@ class CustomerReceiptBankMatchingService:
                 source_format_version=source_import.format_version,
                 source_content_hash=source_import.content_hash,
                 source_available=source_available,
+                source_sha256_verified=source_sha256_verified,
+                source_line_number=source_line_number,
+                source_row_hash=source_row_hash,
+                source_line_status=source_line_status,
+                source_line_available=source_line_available,
                 transaction_date=transaction.transaction_date,
                 bank_amount=bank_amount,
                 currency_code=bank_account.currency_code,
@@ -174,6 +227,10 @@ class CustomerReceiptBankMatchingService:
                     blockers.append("RECEIPT_AMOUNT_DIFFERENCE")
                 if not candidate.date_match:
                     blockers.append("RECEIPT_DATE_DIFFERENCE")
+            elif not (
+                source_available and source_sha256_verified and source_line_available
+            ):
+                result_status = "EVIDENCE_INCOMPLETE"
             else:
                 result_status = "CANDIDATE_FOUND"
 
@@ -185,6 +242,11 @@ class CustomerReceiptBankMatchingService:
             source_format_version=source_import.format_version,
             source_content_hash=source_import.content_hash,
             source_available=source_available,
+            source_sha256_verified=source_sha256_verified,
+            source_line_number=source_line_number,
+            source_row_hash=source_row_hash,
+            source_line_status=source_line_status,
+            source_line_available=source_line_available,
             transaction_date=transaction.transaction_date,
             bank_amount=bank_amount,
             currency_code=bank_account.currency_code,
