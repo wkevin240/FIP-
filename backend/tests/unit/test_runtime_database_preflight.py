@@ -597,9 +597,13 @@ DECLARE
             """.split()
         ),
     }
-    # Reuse the reviewed production bodies for cross-domain guards so fixtures
-    # cannot silently drift when a new guard function is introduced.
-    function_sources.update(RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES)
+    # The new customer evidence guard is covered by the production preflight
+    # registry; keep the existing independent snapshots for the older guards.
+    function_sources["fip_guard_customer_reconciliation_source_evidence"] = (
+        RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES[
+            "fip_guard_customer_reconciliation_source_evidence"
+        ]
+    )
 
     for trigger in inventory["treasury_source_guard_triggers"]:
         trigger["function_language"] = "plpgsql"
