@@ -22,6 +22,11 @@ async def test_ledger_postings_are_database_immutable() -> None:
         database=os.getenv("POSTGRES_DB", "fip_db"),
     )
     try:
+        runtime_can_truncate = await connection.fetchval(
+            "SELECT has_table_privilege(current_user, 'public.ledger_postings', 'TRUNCATE')"
+        )
+        assert runtime_can_truncate is False
+
         triggers = await connection.fetch(
             """
             SELECT tgname, pg_get_triggerdef(oid) AS definition
@@ -131,5 +136,48 @@ async def test_ledger_postings_are_database_immutable() -> None:
                 raise _RollbackFixture
         except _RollbackFixture:
             pass
+    finally:
+        await connection.close()
+
+
+
+@pytest.mark.asyncio
+async def test_ledger_postings_reject_truncate_even_for_privileged_operator() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required to exercise the ledger TRUNCATE trigger"
+        )
+
+    connection = await asyncpg.connect(
+        host=server,
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        user=cleanup_user,
+        password=cleanup_password,
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+    try:
+        definition = await connection.fetchval(
+            """
+            SELECT pg_get_triggerdef(oid)
+              FROM pg_trigger
+             WHERE tgrelid = 'public.ledger_postings'::regclass
+               AND tgname = 'trg_ledger_postings_no_truncate'
+               AND NOT tgisinternal
+            """
+        )
+        assert definition is not None
+        assert "BEFORE TRUNCATE" in definition
+        assert "fip_reject_ledger_postings_truncate" in definition
+
+        async with connection.transaction():
+            with pytest.raises(asyncpg.PostgresError) as truncate_error:
+                async with connection.transaction():
+                    await connection.execute(
+                        "TRUNCATE TABLE public.ledger_postings"
+                    )
+            assert truncate_error.value.sqlstate == "55000"
     finally:
         await connection.close()

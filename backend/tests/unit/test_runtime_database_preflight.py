@@ -223,6 +223,15 @@ def _inventory() -> dict:
             END;
             """.split()
         ),
+        "fip_reject_ledger_postings_truncate": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION
+                    'TRUNCATE is not allowed on immutable ledger postings'
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
     }
     for trigger in inventory["treasury_source_guard_triggers"]:
         trigger["function_language"] = "plpgsql"
@@ -232,6 +241,27 @@ def _inventory() -> dict:
         trigger["has_when_condition"] = False
         trigger["trigger_argument_count"] = 0
         trigger["trigger_argument_bytes"] = 0
+
+    inventory["ledger_postings_truncate_guard"] = [
+        {
+            "table_name": "ledger_postings",
+            "trigger_name": "trg_ledger_postings_no_truncate",
+            "function_schema": "public",
+            "function_name": "fip_reject_ledger_postings_truncate",
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": 34,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources["fip_reject_ledger_postings_truncate"],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        }
+    ]
     return inventory
 
 
@@ -844,5 +874,60 @@ def test_preflight_fails_when_a_treasury_guard_has_trigger_arguments() -> None:
 
     assert report["status"] == "FAIL"
     assert "TREASURY_SOURCE_GUARD_TRIGGER_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_ledger_postings_truncate_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_truncate_guard"] = []
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "LEDGER_POSTINGS_TRUNCATE_GUARD_MISSING"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_ledger_postings_truncate_guard_is_disabled() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_truncate_guard"][0]["enabled_mode"] = "D"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "LEDGER_POSTINGS_TRUNCATE_GUARD_NOT_ENABLED" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_ledger_postings_truncate_guard_body_changes() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_truncate_guard"][0]["function_source"] = (
+        "BEGIN RETURN NULL; END;"
+    )
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "LEDGER_POSTINGS_TRUNCATE_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.fip_reject_ledger_postings_truncate"
+
+
+def test_preflight_fails_when_ledger_postings_truncate_guard_definition_is_filtered() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_truncate_guard"][0]["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "LEDGER_POSTINGS_TRUNCATE_GUARD_FILTER_MISMATCH" in {
         item["code"] for item in report["findings"]
     }

@@ -87,10 +87,17 @@ TREASURY_SOURCE_GUARD_TRIGGERS = (
     ),
 )
 
+LEDGER_POSTINGS_TRUNCATE_GUARD = (
+    "ledger_postings",
+    "trg_ledger_postings_no_truncate",
+    _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+    "fip_reject_ledger_postings_truncate",
+)
+
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
-# by migrations 20261129_0032 and 20261202_0061. Whitespace is ignored, but
+# by migrations 20261129_0032, 20261202_0061 and 20261202_0062. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
-TREASURY_SOURCE_GUARD_FUNCTIONS = {
+IMMUTABILITY_GUARD_FUNCTIONS = {
     "fip_guard_treasury_bank_account_config": {
         "language": "plpgsql",
         "argument_count": 0,
@@ -136,6 +143,19 @@ TREASURY_SOURCE_GUARD_FUNCTIONS = {
             BEGIN
                 RAISE EXCEPTION
                     'TRUNCATE is not allowed on protected Treasury source tables'
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+    },
+    "fip_reject_ledger_postings_truncate": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION
+                    'TRUNCATE is not allowed on immutable ledger postings'
                     USING ERRCODE = '55000';
             END;
             """.split()
@@ -600,7 +620,8 @@ async def collect_runtime_database_inventory(
                'treasury_bank_accounts',
                'bank_statement_imports',
                'bank_transactions',
-               'bank_statement_import_lines'
+               'bank_statement_import_lines',
+               'ledger_postings'
            )
            AND NOT trigger_row.tgisinternal
          ORDER BY relation.relname, trigger_row.tgname
@@ -623,7 +644,17 @@ async def collect_runtime_database_inventory(
         "default_privileges": default_privileges,
         "default_function_privileges": default_function_privileges,
         "protected_tables": protected_tables,
-        "treasury_source_guard_triggers": treasury_source_guard_triggers,
+        "treasury_source_guard_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if row["table_name"] != "ledger_postings"
+        ],
+        "ledger_postings_truncate_guard": [
+            row
+            for row in treasury_source_guard_triggers
+            if row["table_name"] == LEDGER_POSTINGS_TRUNCATE_GUARD[0]
+            and row["trigger_name"] == LEDGER_POSTINGS_TRUNCATE_GUARD[1]
+        ],
     }
 
 
@@ -1153,7 +1184,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             )
             continue
 
-        expected_function = TREASURY_SOURCE_GUARD_FUNCTIONS.get(expected_function_name)
+        expected_function = IMMUTABILITY_GUARD_FUNCTIONS.get(expected_function_name)
         try:
             actual_argument_count = int(trigger.get("function_argument_count"))
         except (TypeError, ValueError):
@@ -1175,6 +1206,104 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 object_name=f"public.{expected_function_name}",
             )
             reported_function_body_mismatches.add(expected_function_name)
+
+    ledger_table, ledger_trigger_name, ledger_required_type, ledger_function_name = (
+        LEDGER_POSTINGS_TRUNCATE_GUARD
+    )
+    ledger_trigger = next(
+        (
+            row
+            for row in inventory.get("ledger_postings_truncate_guard", [])
+            if row.get("table_name") == ledger_table
+            and row.get("trigger_name") == ledger_trigger_name
+        ),
+        None,
+    )
+    ledger_object = f"public.{ledger_table}.{ledger_trigger_name}"
+    if ledger_trigger is None:
+        add(
+            "LEDGER_POSTINGS_TRUNCATE_GUARD_MISSING",
+            "The required ledger-postings TRUNCATE guard is missing",
+            object_name=ledger_object,
+        )
+    else:
+        if ledger_trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "LEDGER_POSTINGS_TRUNCATE_GUARD_NOT_ENABLED",
+                "The ledger-postings TRUNCATE guard is disabled or only enabled for replica sessions",
+                object_name=ledger_object,
+            )
+
+        try:
+            ledger_actual_type = int(ledger_trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            ledger_actual_type = 0
+        if ledger_actual_type != ledger_required_type:
+            add(
+                "LEDGER_POSTINGS_TRUNCATE_GUARD_DEFINITION_MISMATCH",
+                "The ledger-postings guard no longer matches its BEFORE STATEMENT TRUNCATE definition",
+                object_name=ledger_object,
+            )
+
+        try:
+            ledger_update_columns = int(ledger_trigger.get("update_column_count"))
+            ledger_argument_count = int(ledger_trigger.get("trigger_argument_count"))
+            ledger_argument_bytes = int(ledger_trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            ledger_update_columns = -1
+            ledger_argument_count = -1
+            ledger_argument_bytes = -1
+        if (
+            ledger_update_columns != 0
+            or ledger_trigger.get("has_when_condition") is not False
+            or ledger_argument_count != 0
+            or ledger_argument_bytes != 0
+        ):
+            add(
+                "LEDGER_POSTINGS_TRUNCATE_GUARD_FILTER_MISMATCH",
+                "The ledger-postings TRUNCATE guard must have no filters, WHEN predicate or trigger arguments",
+                object_name=ledger_object,
+            )
+
+        ledger_function_matches = (
+            ledger_trigger.get("function_schema") == "public"
+            and ledger_trigger.get("function_name") == ledger_function_name
+            and ledger_trigger.get("return_type") == "trigger"
+            and ledger_trigger.get("security_definer") is False
+        )
+        if not ledger_function_matches:
+            add(
+                "LEDGER_POSTINGS_TRUNCATE_GUARD_FUNCTION_MISMATCH",
+                "The ledger-postings TRUNCATE guard no longer invokes its expected public SECURITY INVOKER function",
+                object_name=ledger_object,
+            )
+        else:
+            expected_ledger_function = IMMUTABILITY_GUARD_FUNCTIONS.get(
+                ledger_function_name
+            )
+            try:
+                ledger_function_arguments = int(
+                    ledger_trigger.get("function_argument_count")
+                )
+            except (TypeError, ValueError):
+                ledger_function_arguments = -1
+            ledger_body_matches = (
+                expected_ledger_function is not None
+                and ledger_trigger.get("function_language")
+                == expected_ledger_function["language"]
+                and ledger_function_arguments
+                == expected_ledger_function["argument_count"]
+                and _normalize_trigger_function_source(
+                    ledger_trigger.get("function_source")
+                )
+                == expected_ledger_function["source"]
+            )
+            if not ledger_body_matches:
+                add(
+                    "LEDGER_POSTINGS_TRUNCATE_GUARD_FUNCTION_BODY_MISMATCH",
+                    "The ledger-postings TRUNCATE guard function no longer matches its reviewed PL/pgSQL body",
+                    object_name=f"public.{ledger_function_name}",
+                )
 
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
@@ -1209,6 +1338,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 for table_name, trigger_name, _, _ in TREASURY_SOURCE_GUARD_TRIGGERS
                 if (table_name, trigger_name) in treasury_guard_rows
             ),
+            "ledger_postings_truncate_guard": 1 if ledger_trigger is not None else 0,
         },
         "findings": findings,
     }
@@ -1256,7 +1386,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["default_function_execute_grants"]} future function EXECUTE grants, '
             f'{summary["runtime_reachable_triggers"]} runtime-reachable table triggers, '
             f'{summary["enabled_event_triggers"]} enabled event triggers, '
-            f'{summary["treasury_source_guard_triggers"]} Treasury source integrity guards'
+            f'{summary["treasury_source_guard_triggers"]} Treasury source integrity guards, '
+            f'{summary["ledger_postings_truncate_guard"]} ledger TRUNCATE guard'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]

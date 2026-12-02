@@ -431,4 +431,32 @@ It is not a catalog-wide assertion that every append-only table in FIP has
 all of its guards enabled. It is a point-in-time preflight: a superuser can
 still alter a function or disable a trigger after the check has completed.
 
+
+
+## Ledger-posting TRUNCATE protection
+
+The append-only row triggers installed by migration `20260912_0010` reject
+UPDATE and DELETE on `ledger_postings`, but PostgreSQL `TRUNCATE` is a
+separate statement-level operation and does not fire those row triggers.
+
+Migration `20261202_0062` therefore revokes TRUNCATE from PUBLIC and the
+configured API runtime role, rejects any direct or transitive role-membership
+path that would let the runtime assume a role with TRUNCATE, and installs
+`trg_ledger_postings_no_truncate`. The trigger rejects even a privileged
+TRUNCATE attempt with SQLSTATE `55000`. Downgrade removes the trigger but
+does not restore the privilege.
+
+The read-only preflight verifies the ledger trigger's presence, enabled mode,
+BEFORE/TRUNCATE event mask, absence of filters and arguments, expected
+SECURITY INVOKER function target, PL/pgSQL language, zero-argument signature
+and reviewed function body. A missing or altered guard is a critical finding.
+The PostgreSQL contract checks the runtime's effective TRUNCATE privilege,
+exercises the trigger through the CI-only privileged connection, and
+temporarily disables the trigger to prove that preflight detects the drift.
+
+This extends the integrity check to the ledger-posting TRUNCATE path only; it
+is not a catalog-wide audit of every append-only table in FIP. The check is
+point-in-time and cannot prevent a superuser from changing database objects
+after preflight has completed.
+
 PostgreSQL reference: [pg_trigger catalog](https://www.postgresql.org/docs/15/catalog-pg-trigger.html).
