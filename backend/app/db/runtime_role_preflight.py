@@ -87,6 +87,67 @@ TREASURY_SOURCE_GUARD_TRIGGERS = (
     ),
 )
 
+# These normalized PL/pgSQL bodies are the reviewed implementations installed
+# by migrations 20261129_0032 and 20261202_0061. Whitespace is ignored, but
+# changing executable tokens or control flow is a critical preflight finding.
+TREASURY_SOURCE_GUARD_FUNCTIONS = {
+    "fip_guard_treasury_bank_account_config": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+            BEGIN
+                IF TG_OP = 'DELETE' THEN
+                    RAISE EXCEPTION 'Treasury bank account profiles cannot be deleted'
+                        USING ERRCODE = '55000';
+                END IF;
+
+                IF NEW.organization_id IS DISTINCT FROM OLD.organization_id
+                   OR NEW.ledger_account_id IS DISTINCT FROM OLD.ledger_account_id
+                   OR NEW.bank_name IS DISTINCT FROM OLD.bank_name
+                   OR NEW.account_name IS DISTINCT FROM OLD.account_name
+                   OR NEW.currency_code IS DISTINCT FROM OLD.currency_code
+                   OR NEW.created_by IS DISTINCT FROM OLD.created_by THEN
+                    RAISE EXCEPTION 'Treasury bank account identity and currency are immutable'
+                        USING ERRCODE = '55000';
+                END IF;
+                RETURN NEW;
+            END;
+            """.split()
+        ),
+    },
+    "fip_reject_bank_source_mutation": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION '% is append-only; create a new source record instead', TG_TABLE_NAME
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+    },
+    "fip_reject_treasury_source_truncate": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION
+                    'TRUNCATE is not allowed on protected Treasury source tables'
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+    },
+}
+
+
+def _normalize_trigger_function_source(source: Any) -> str:
+    """Normalize whitespace only; executable source tokens remain significant."""
+    return " ".join(str(source or "").split())
+
 
 async def _fetch_rows(
     connection: AsyncConnection | AsyncSession,
@@ -483,7 +544,10 @@ async def collect_runtime_database_inventory(
                routine_namespace.nspname AS function_schema,
                routine.proname AS function_name,
                routine.prorettype::regtype::text AS return_type,
-               routine.prosecdef AS security_definer
+               routine.prosecdef AS security_definer,
+               routine.pronargs::int AS function_argument_count,
+               routine.prosrc AS function_source,
+               routine_language.lanname AS function_language
           FROM pg_trigger AS trigger_row
           JOIN pg_class AS relation
             ON relation.oid = trigger_row.tgrelid
@@ -493,6 +557,8 @@ async def collect_runtime_database_inventory(
             ON routine.oid = trigger_row.tgfoid
           JOIN pg_namespace AS routine_namespace
             ON routine_namespace.oid = routine.pronamespace
+          JOIN pg_language AS routine_language
+            ON routine_language.oid = routine.prolang
          WHERE namespace.nspname = 'public'
            AND relation.relname IN (
                'treasury_bank_accounts',
@@ -972,6 +1038,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
         (row["table_name"], row["trigger_name"]): row
         for row in inventory.get("treasury_source_guard_triggers", [])
     }
+    reported_function_body_mismatches: set[str] = set()
     for (
         table_name,
         trigger_name,
@@ -1009,12 +1076,13 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 object_name=object_name,
             )
 
-        if (
-            trigger.get("function_schema") != "public"
-            or trigger.get("function_name") != expected_function_name
-            or trigger.get("return_type") != "trigger"
-            or trigger.get("security_definer") is not False
-        ):
+        function_target_matches = (
+            trigger.get("function_schema") == "public"
+            and trigger.get("function_name") == expected_function_name
+            and trigger.get("return_type") == "trigger"
+            and trigger.get("security_definer") is False
+        )
+        if not function_target_matches:
             add(
                 "TREASURY_SOURCE_GUARD_FUNCTION_MISMATCH",
                 (
@@ -1023,6 +1091,30 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 ),
                 object_name=object_name,
             )
+            continue
+
+        expected_function = TREASURY_SOURCE_GUARD_FUNCTIONS.get(expected_function_name)
+        try:
+            actual_argument_count = int(trigger.get("function_argument_count"))
+        except (TypeError, ValueError):
+            actual_argument_count = -1
+        body_matches = (
+            expected_function is not None
+            and trigger.get("function_language") == expected_function["language"]
+            and actual_argument_count == expected_function["argument_count"]
+            and _normalize_trigger_function_source(trigger.get("function_source"))
+            == expected_function["source"]
+        )
+        if not body_matches and expected_function_name not in reported_function_body_mismatches:
+            add(
+                "TREASURY_SOURCE_GUARD_FUNCTION_BODY_MISMATCH",
+                (
+                    "A required Treasury trigger function no longer matches its reviewed "
+                    "language, zero-argument signature and PL/pgSQL body"
+                ),
+                object_name=f"public.{expected_function_name}",
+            )
+            reported_function_body_mismatches.add(expected_function_name)
 
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
