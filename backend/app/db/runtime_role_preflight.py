@@ -288,7 +288,7 @@ RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS = (
     ),
     (
         "supplier_payment_bank_reconciliation_ledger_links",
-        "trg_supplier_payment_bank_reconciliation_ledger_link_z_cross_domain_guard",
+        "trg_supplier_recon_ledger_link_cross_domain_guard",
         _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
         "fip_guard_cross_domain_reconciliation_ledger_link",
         None,
