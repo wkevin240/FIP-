@@ -60,7 +60,7 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                     "findings": report["findings"],
                     "observed_reconciliation_event_triggers": [
                         (row["table_name"], row["trigger_name"], row["function_name"])
-                        for row in inventory["treasury_source_guard_triggers"]
+                        for row in inventory["trigger_routines"]
                         if row["table_name"] in {
                             "bank_reconciliation_events",
                             "supplier_payment_bank_reconciliation_events",
