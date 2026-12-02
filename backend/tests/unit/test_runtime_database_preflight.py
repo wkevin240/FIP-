@@ -72,6 +72,10 @@ def _inventory() -> dict:
             {
                 "table_name": "treasury_bank_accounts",
                 "trigger_name": "trg_treasury_bank_account_config",
+                "function_schema": "public",
+                "function_name": "fip_guard_treasury_bank_account_config",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 27,
                 "is_internal": False,
@@ -79,6 +83,10 @@ def _inventory() -> dict:
             {
                 "table_name": "bank_statement_imports",
                 "trigger_name": "trg_bank_imports_immutable",
+                "function_schema": "public",
+                "function_name": "fip_reject_bank_source_mutation",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 27,
                 "is_internal": False,
@@ -86,6 +94,10 @@ def _inventory() -> dict:
             {
                 "table_name": "bank_transactions",
                 "trigger_name": "trg_bank_transactions_immutable",
+                "function_schema": "public",
+                "function_name": "fip_reject_bank_source_mutation",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 27,
                 "is_internal": False,
@@ -93,6 +105,10 @@ def _inventory() -> dict:
             {
                 "table_name": "bank_statement_import_lines",
                 "trigger_name": "trg_bank_import_lines_immutable",
+                "function_schema": "public",
+                "function_name": "fip_reject_bank_source_mutation",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 27,
                 "is_internal": False,
@@ -100,6 +116,10 @@ def _inventory() -> dict:
             {
                 "table_name": "treasury_bank_accounts",
                 "trigger_name": "trg_treasury_bank_accounts_no_truncate",
+                "function_schema": "public",
+                "function_name": "fip_reject_treasury_source_truncate",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 34,
                 "is_internal": False,
@@ -107,6 +127,10 @@ def _inventory() -> dict:
             {
                 "table_name": "bank_statement_imports",
                 "trigger_name": "trg_bank_statement_imports_no_truncate",
+                "function_schema": "public",
+                "function_name": "fip_reject_treasury_source_truncate",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 34,
                 "is_internal": False,
@@ -114,6 +138,10 @@ def _inventory() -> dict:
             {
                 "table_name": "bank_transactions",
                 "trigger_name": "trg_bank_transactions_no_truncate",
+                "function_schema": "public",
+                "function_name": "fip_reject_treasury_source_truncate",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 34,
                 "is_internal": False,
@@ -121,6 +149,10 @@ def _inventory() -> dict:
             {
                 "table_name": "bank_statement_import_lines",
                 "trigger_name": "trg_bank_statement_import_lines_no_truncate",
+                "function_schema": "public",
+                "function_name": "fip_reject_treasury_source_truncate",
+                "return_type": "trigger",
+                "security_definer": False,
                 "enabled_mode": "O",
                 "trigger_type": 34,
                 "is_internal": False,
@@ -619,3 +651,33 @@ def test_preflight_fails_when_a_treasury_source_guard_event_definition_changes()
     assert finding["object"] == (
         "public.bank_statement_imports.trg_bank_imports_immutable"
     )
+
+
+
+def test_preflight_fails_when_a_treasury_guard_function_target_changes() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row for row in inventory["treasury_source_guard_triggers"]
+        if row["trigger_name"] == "trg_bank_statement_imports_no_truncate"
+    )
+    trigger["function_name"] = "replacement_noop_trigger"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "TREASURY_SOURCE_GUARD_FUNCTION_MISMATCH"
+    )
+    assert finding["object"] == (
+        "public.bank_statement_imports.trg_bank_statement_imports_no_truncate"
+    )
+
+    trigger["function_name"] = "fip_reject_treasury_source_truncate"
+    trigger["security_definer"] = True
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "TREASURY_SOURCE_GUARD_FUNCTION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
