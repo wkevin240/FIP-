@@ -23,7 +23,7 @@ Those row-level triggers do not fire for `TRUNCATE`. Migration `20261202_0062` c
 
 The downgrade removes the statement trigger and its function but deliberately does not restore `TRUNCATE` to `PUBLIC` or the runtime role. The API does not require that privilege.
 
-The read-only PostgreSQL runtime preflight also verifies the required ledger `TRUNCATE` trigger's existence, enabled mode, event definition, absence of filters/arguments, SECURITY INVOKER target, language, signature and reviewed function body. This is a point-in-time check; a superuser can still alter database objects after preflight completes.
+The read-only PostgreSQL runtime preflight verifies all three ledger immutability triggers: the row-level BEFORE UPDATE and BEFORE DELETE guards, and the statement-level BEFORE TRUNCATE guard. For each trigger it checks presence, enabled mode, exact event/row-level definition, absence of column/WHEN filters and arguments, the expected public SECURITY INVOKER function target, PL/pgSQL language, zero-argument signature and reviewed function body. This is a point-in-time check; a superuser can still alter database objects after preflight completes.
 
 This is a persistence invariant, not a regulatory classification. No OHADA or tax rule is encoded by these migrations.
 
