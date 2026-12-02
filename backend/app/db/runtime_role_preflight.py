@@ -2545,7 +2545,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
         ):
             add(
                 "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_FILTER_MISMATCH",
-                "Supplier-payment reconciliation ledger-link immutability guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
+                "Supplier-payment reconciliation event immutability guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
                 object_name=object_name,
             )
 
@@ -2644,7 +2644,7 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
         ):
             add(
                 "SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_FILTER_MISMATCH",
-                "Supplier-payment reconciliation event immutability guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
+                "Supplier-payment reconciliation ledger-link immutability guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
                 object_name=object_name,
             )
 
@@ -2945,14 +2945,14 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             "supplier_payment_reconciliation_event_immutability_guard_triggers": sum(
                 1
                 for table_name, trigger_name, _, _
-                in SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_TRIGGERS
-                if (table_name, trigger_name) in supplier_reconciliation_ledger_link_guard_rows
+                in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+                if (table_name, trigger_name) in supplier_reconciliation_guard_rows
             ),
             "supplier_payment_reconciliation_ledger_link_immutability_guard_triggers": sum(
                 1
                 for table_name, trigger_name, _, _
-                in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
-                if (table_name, trigger_name) in supplier_reconciliation_guard_rows
+                in SUPPLIER_PAYMENT_RECONCILIATION_LEDGER_LINK_IMMUTABILITY_GUARD_TRIGGERS
+                if (table_name, trigger_name) in supplier_reconciliation_ledger_link_guard_rows
             ),
             "reconciliation_period_lock_guard_triggers": sum(
                 1
