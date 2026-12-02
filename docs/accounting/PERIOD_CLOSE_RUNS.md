@@ -263,3 +263,30 @@ concurrency/integrity control, not an OHADA or tax rule. The database owner
 and the trusted application database role remain privileged infrastructure
 boundaries; this guard specifically prevents a stale approved run from being
 closed through a direct event insert.
+
+
+
+## Runtime preflight: immutable close-run evidence
+
+The read-only PostgreSQL runtime preflight now verifies the four database
+triggers that prevent historical close-run evidence from being rewritten or
+removed:
+
+- `trg_fiscal_period_close_runs_immutable` — BEFORE row UPDATE/DELETE;
+- `trg_fiscal_period_close_runs_no_truncate` — BEFORE statement TRUNCATE;
+- `trg_fiscal_period_close_run_events_immutable` — BEFORE row UPDATE/DELETE;
+- `trg_fiscal_period_close_run_events_no_truncate` — BEFORE statement TRUNCATE.
+
+For each required trigger, preflight checks that it exists, is enabled for
+ordinary sessions or always enabled, has the exact timing/event/row-level
+definition, and has no UPDATE-column restriction, WHEN predicate or trigger
+arguments. It verifies that the trigger invokes the expected public
+SECURITY INVOKER PL/pgSQL function with a zero-argument signature and the
+reviewed function body. Missing or altered guards are reported as critical
+findings. The check is read-only and does not repair catalog drift.
+
+This is an additional deployment-time integrity check; it does not replace
+the existing table ACL checks, the database event-sequencing constraints, or
+the close service's snapshot freshness validation. It is point-in-time and
+cannot prevent a database superuser from changing an object after preflight
+has completed. No accounting or statutory rule is inferred by this check.
