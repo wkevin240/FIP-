@@ -5,6 +5,7 @@ from copy import deepcopy
 from app.db.runtime_role_preflight import (
     CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS,
     _normalize_trigger_function_source,
+    _render_text,
     build_runtime_preflight_report,
 )
 
@@ -419,6 +420,7 @@ def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> No
     assert report["findings"] == []
     assert report["summary"]["ledger_postings_row_guard_triggers"] == 2
     assert report["summary"]["close_run_immutability_guard_triggers"] == 4
+    assert "4 period-close evidence immutability guards" in _render_text(report)
 
 
 def test_preflight_fails_for_owner_membership_or_create_in_any_non_system_schema() -> None:
