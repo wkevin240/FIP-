@@ -828,6 +828,31 @@ async def test_postgres_customer_reconciliation_guard_rejects_forged_source_and_
             assert getattr(rejected.value.orig, "sqlstate", None) == "23514"
             assert "evidence snapshot does not match" in str(rejected.value.orig).lower()
 
+        forged_basis = json.loads(json.dumps(valid_evidence))
+        forged_basis["match_basis"] = "REFERENCE_AMOUNT_DATE"
+        with pytest.raises(DBAPIError) as basis_rejected:
+            async with session.begin_nested():
+                await insert_raw_reconciliation_event(
+                    session,
+                    event_id=f"forged-basis-event-{uuid4().hex}",
+                    organization_id=context["organization_id"],
+                    transaction_id=transaction_id,
+                    receipt_id=receipt_id,
+                    actor_id=context["actor_id"],
+                    idempotency_key=f"forged-basis-key-{uuid4().hex}",
+                    matching_basis="REFERENCE_AMOUNT_DATE",
+                    evidence_json=json.dumps(
+                        forged_basis,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                )
+        assert getattr(basis_rejected.value.orig, "sqlstate", None) == "23514"
+        assert "matching basis does not match the source reference" in str(
+            basis_rejected.value.orig
+        ).lower()
+
         # A self-consistent snapshot is still rejected if the actual receipt
         # does not match the imported bank movement.
         mismatch_suffix = f"receipt-mismatch-{uuid4().hex}"
@@ -904,6 +929,40 @@ async def test_postgres_customer_reconciliation_guard_rejects_forged_source_and_
         assert getattr(mismatch_rejected.value.orig, "sqlstate", None) == "23514"
         assert "does not exactly match the bank movement" in str(mismatch_rejected.value.orig).lower()
 
+
+        # The positive reference-match path must remain valid at the database boundary.
+        reference_suffix = f"reference-match-{uuid4().hex}"
+        reference_receipt_number = f"RCPT-REFERENCE-{uuid4().hex[:10].upper()}"
+        reference_context = await create_bank_context(
+            session,
+            reference_suffix,
+            reference=reference_receipt_number,
+        )
+        reference_receipt_id = await add_receipt(
+            session,
+            reference_context,
+            suffix=reference_suffix,
+            receipt_number=reference_receipt_number,
+        )
+        reference_transaction_id = f"match-transaction-{reference_suffix}-initial"
+        reference_preview = await CustomerReceiptBankMatchingService(session).preview(
+            reference_context["organization_id"],
+            reference_context["bank_account_id"],
+            reference_transaction_id,
+        )
+        assert reference_preview.status == "CANDIDATE_FOUND"
+        assert reference_preview.candidate_count == 1
+        assert reference_preview.candidates[0].match_basis == "REFERENCE_AMOUNT_DATE"
+        reference_proposal = await CustomerReceiptReconciliationService(session).propose(
+            reference_context["organization_id"],
+            reference_context["actor_id"],
+            reference_context["bank_account_id"],
+            reference_transaction_id,
+            reference_receipt_id,
+            f"reference-match-proposal-{reference_suffix}",
+        )
+        assert reference_proposal["event_type"] == "PROPOSED"
+        assert reference_proposal["evidence"]["match_basis"] == "REFERENCE_AMOUNT_DATE"
 
 @pytest.mark.asyncio
 async def test_postgres_reconciliation_lifecycle_is_append_only_idempotent_and_audited():
