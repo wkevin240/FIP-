@@ -304,6 +304,8 @@ jobs:
           POSTGRES_USER: fip_runtime_ci
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
+          POSTGRES_CLEANUP_USER: postgres
+          POSTGRES_CLEANUP_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
         run: pytest -q backend/tests/integration/test_runtime_database_preflight_postgres.py
       - name: Run PostgreSQL runtime preflight CLI
         env:
