@@ -66,8 +66,12 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert expected_guard_keys.issubset(observed_guard_rows)
                 expected_functions = {
                     (table_name, trigger_name): function_name
-                    for table_name, trigger_name, _, function_name
-                    in TREASURY_SOURCE_GUARD_TRIGGERS
+                    for (
+                        table_name,
+                        trigger_name,
+                        _,
+                        function_name,
+                    ) in TREASURY_SOURCE_GUARD_TRIGGERS
                 }
                 assert all(
                     observed_guard_rows[key]["enabled_mode"] in {"O", "A"}
