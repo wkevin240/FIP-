@@ -624,9 +624,21 @@ async def test_postgres_customer_preview_and_proposal_require_verified_source_ev
             pytest.skip("PostgreSQL integration environment is not configured")
 
         cases = (
-            ("missing-bytes", {"source_content": None}, "ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE"),
-            ("hash-mismatch", {"source_content_hash": "0" * 64}, "ORIGINAL_BANK_STATEMENT_SOURCE_HASH_MISMATCH"),
-            ("missing-line", {"include_source_line": False}, "ORIGINAL_BANK_STATEMENT_SOURCE_LINE_UNAVAILABLE"),
+            (
+                "missing-bytes",
+                {"source_content": None},
+                "ORIGINAL_BANK_STATEMENT_SOURCE_UNAVAILABLE",
+            ),
+            (
+                "hash-mismatch",
+                {"source_content_hash": "0" * 64},
+                "ORIGINAL_BANK_STATEMENT_SOURCE_HASH_MISMATCH",
+            ),
+            (
+                "missing-line",
+                {"include_source_line": False},
+                "ORIGINAL_BANK_STATEMENT_SOURCE_LINE_UNAVAILABLE",
+            ),
         )
         for suffix, source_options, expected_blocker in cases:
             unique_suffix = f"{suffix}-{uuid4().hex}"
@@ -678,7 +690,7 @@ async def test_postgres_customer_preview_and_proposal_require_verified_source_ev
 
 
 @pytest.mark.asyncio
-async def test_postgres_customer_reconciliation_database_guard_rejects_missing_or_corrupt_source():
+async def test_postgres_customer_reconciliation_guard_rejects_incomplete_source():
     async with postgres_session() as session:
         if session is None:
             pytest.skip("PostgreSQL integration environment is not configured")

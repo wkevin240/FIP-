@@ -82,7 +82,13 @@ def make_service(
         get_bank_account=AsyncMock(return_value=account or bank_account()),
         get_bank_transaction=AsyncMock(return_value=transaction or bank_transaction()),
         get_source_import=AsyncMock(return_value=import_record or source_import()),
-        get_source_line=AsyncMock(return_value=source_line if source_line is not None else source_line_record()),
+        get_source_line=AsyncMock(
+            return_value=(
+                source_line
+                if source_line is not None
+                else source_line_record()
+            )
+        ),
         list_candidate_receipts=AsyncMock(return_value=candidates or []),
         count_competing_bank_transactions=AsyncMock(return_value=competing_count),
     )
@@ -97,6 +103,9 @@ async def test_exact_amount_date_and_currency_returns_candidate_without_mutation
 
     assert result.status == "CANDIDATE_FOUND"
     assert result.candidate_count == 1
+    assert result.source_sha256_verified is True
+    assert result.source_line_available is True
+    assert result.source_line_number == 2
     assert result.candidates[0].match_basis == "AMOUNT_DATE"
     assert result.candidates[0].amount_difference == Decimal("0.00")
     assert result.candidates[0].date_difference_days == 0
