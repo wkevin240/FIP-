@@ -59,7 +59,7 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert report["status"] == "PASS", {
                     "findings": report["findings"],
                     "observed_reconciliation_event_triggers": [
-                        (row["table_name"], row["trigger_name"], row["function_name"])
+                        (row["table_name"], row["trigger_name"])
                         for row in inventory["trigger_routines"]
                         if row["table_name"] in {
                             "bank_reconciliation_events",
