@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.db.runtime_role_preflight import (
     AUDIT_LOGS_ROW_GUARD_TRIGGERS,
     AUDIT_LOGS_TRUNCATE_GUARD,
+    LEDGER_POSTINGS_ROW_GUARD_TRIGGERS,
     LEDGER_POSTINGS_TRUNCATE_GUARD,
     TREASURY_SOURCE_GUARD_TRIGGERS,
     build_runtime_preflight_report,
@@ -125,6 +126,30 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert ledger_guard["return_type"] == "trigger"
                 assert ledger_guard["security_definer"] is False
                 assert report["summary"]["ledger_postings_truncate_guard"] == 1
+                ledger_row_keys = {
+                    (table_name, trigger_name)
+                    for table_name, trigger_name, _, _ in LEDGER_POSTINGS_ROW_GUARD_TRIGGERS
+                }
+                expected_ledger_row_types = {
+                    (table_name, trigger_name): required_type
+                    for table_name, trigger_name, required_type, _
+                    in LEDGER_POSTINGS_ROW_GUARD_TRIGGERS
+                }
+                observed_ledger_rows = {
+                    (row["table_name"], row["trigger_name"]): row
+                    for row in inventory["ledger_postings_row_guard_triggers"]
+                }
+                assert ledger_row_keys.issubset(observed_ledger_rows)
+                assert all(
+                    observed_ledger_rows[key]["enabled_mode"] in {"O", "A"}
+                    and observed_ledger_rows[key]["trigger_type"] == expected_ledger_row_types[key]
+                    and observed_ledger_rows[key]["function_schema"] == "public"
+                    and observed_ledger_rows[key]["function_name"] == "fip_ledger_postings_append_only"
+                    and observed_ledger_rows[key]["return_type"] == "trigger"
+                    and observed_ledger_rows[key]["security_definer"] is False
+                    for key in ledger_row_keys
+                )
+                assert report["summary"]["ledger_postings_row_guard_triggers"] == 2
                 audit_table, audit_trigger_name, _, _ = AUDIT_LOGS_TRUNCATE_GUARD
                 audit_guard_rows = inventory["audit_logs_truncate_guard"]
                 assert len(audit_guard_rows) == 1
@@ -444,6 +469,168 @@ async def test_runtime_preflight_detects_filtered_treasury_source_guard_trigger(
             await cleanup_connection.close()
             await engine.dispose()
 
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_a_disabled_ledger_postings_row_guard() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for ledger row-trigger drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+    table_name, trigger_name, _, _ = LEDGER_POSTINGS_ROW_GUARD_TRIGGERS[0]
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    disabled = False
+    try:
+        await cleanup_connection.execute(
+            f'ALTER TABLE public."{table_name}" DISABLE TRIGGER "{trigger_name}"'
+        )
+        disabled = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "LEDGER_POSTINGS_ROW_GUARD_NOT_ENABLED"
+                    and item.get("object") == f"public.{table_name}.{trigger_name}"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if disabled:
+                await cleanup_connection.execute(
+                    f'ALTER TABLE public."{table_name}" ENABLE TRIGGER "{trigger_name}"'
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_preflight_detects_ledger_postings_row_guard_function_body_drift() -> None:
+    server = os.getenv("POSTGRES_SERVER")
+    cleanup_user = os.getenv("POSTGRES_CLEANUP_USER")
+    cleanup_password = os.getenv("POSTGRES_CLEANUP_PASSWORD")
+    if not server or not cleanup_user or not cleanup_password:
+        pytest.skip(
+            "Privileged PostgreSQL credentials are required for ledger row-function drift verification"
+        )
+
+    username = os.getenv("POSTGRES_USER", "fip_user")
+    password = os.getenv("POSTGRES_PASSWORD", "fip_password")
+    port = int(os.getenv("POSTGRES_PORT", "5432"))
+    database = os.getenv("POSTGRES_DB", "fip_db")
+
+    cleanup_connection = await asyncpg.connect(
+        host=server,
+        port=port,
+        user=cleanup_user,
+        password=cleanup_password,
+        database=database,
+    )
+    engine = create_async_engine(
+        URL.create(
+            "postgresql+asyncpg",
+            username=username,
+            password=password,
+            host=server,
+            port=port,
+            database=database,
+        ),
+        pool_pre_ping=True,
+    )
+    function_replaced = False
+    try:
+        await cleanup_connection.execute(
+            """
+            CREATE OR REPLACE FUNCTION public.fip_ledger_postings_append_only()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $fip$
+            BEGIN
+                RETURN NULL;
+            END;
+            $fip$;
+            """
+        )
+        function_replaced = True
+
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                inventory = await collect_runtime_database_inventory(
+                    connection,
+                    expected_role=username,
+                )
+                report = build_runtime_preflight_report(inventory)
+
+                assert report["status"] == "FAIL"
+                finding = next(
+                    item for item in report["findings"]
+                    if item["code"] == "LEDGER_POSTINGS_ROW_GUARD_FUNCTION_BODY_MISMATCH"
+                    and item.get("object") == "public.fip_ledger_postings_append_only"
+                )
+                assert finding["severity"] == "critical"
+                assert await connection.scalar(text("SHOW transaction_read_only")) == "on"
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+    finally:
+        try:
+            if function_replaced:
+                await cleanup_connection.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION public.fip_ledger_postings_append_only()
+                    RETURNS trigger
+                    LANGUAGE plpgsql
+                    AS $fip$
+                    BEGIN
+                        RAISE EXCEPTION 'ledger_postings is immutable; % is not permitted', TG_OP
+                            USING ERRCODE = '55000';
+                    END;
+                    $fip$;
+                    """
+                )
+        finally:
+            await cleanup_connection.close()
+            await engine.dispose()
 
 
 @pytest.mark.asyncio

@@ -87,6 +87,21 @@ TREASURY_SOURCE_GUARD_TRIGGERS = (
     ),
 )
 
+LEDGER_POSTINGS_ROW_GUARD_TRIGGERS = (
+    (
+        "ledger_postings",
+        "trg_ledger_postings_no_update",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE,
+        "fip_ledger_postings_append_only",
+    ),
+    (
+        "ledger_postings",
+        "trg_ledger_postings_no_delete",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_DELETE,
+        "fip_ledger_postings_append_only",
+    ),
+)
+
 LEDGER_POSTINGS_TRUNCATE_GUARD = (
     "ledger_postings",
     "trg_ledger_postings_no_truncate",
@@ -165,6 +180,18 @@ IMMUTABILITY_GUARD_FUNCTIONS = {
             BEGIN
                 RAISE EXCEPTION
                     'TRUNCATE is not allowed on protected Treasury source tables'
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
+    },
+    "fip_ledger_postings_append_only": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION 'ledger_postings is immutable; % is not permitted', TG_OP
                     USING ERRCODE = '55000';
             END;
             """.split()
@@ -683,6 +710,15 @@ async def collect_runtime_database_inventory(
             row
             for row in treasury_source_guard_triggers
             if row["table_name"] not in {"ledger_postings", "audit_logs"}
+        ],
+        "ledger_postings_row_guard_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if (row["table_name"], row["trigger_name"])
+            in {
+                (table_name, trigger_name)
+                for table_name, trigger_name, _, _ in LEDGER_POSTINGS_ROW_GUARD_TRIGGERS
+            }
         ],
         "ledger_postings_truncate_guard": [
             row
@@ -1350,6 +1386,101 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             )
             reported_function_body_mismatches.add(expected_function_name)
 
+    ledger_row_guard_rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in inventory.get("ledger_postings_row_guard_triggers", [])
+    }
+    for (
+        table_name,
+        trigger_name,
+        required_type,
+        expected_function_name,
+    ) in LEDGER_POSTINGS_ROW_GUARD_TRIGGERS:
+        object_name = f"public.{table_name}.{trigger_name}"
+        trigger = ledger_row_guard_rows.get((table_name, trigger_name))
+        if trigger is None:
+            add(
+                "LEDGER_POSTINGS_ROW_GUARD_MISSING",
+                "A required ledger-postings UPDATE/DELETE immutability trigger is missing",
+                object_name=object_name,
+            )
+            continue
+
+        if trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "LEDGER_POSTINGS_ROW_GUARD_NOT_ENABLED",
+                "A required ledger-postings row trigger is disabled or only enabled for replica sessions",
+                object_name=object_name,
+            )
+
+        try:
+            actual_type = int(trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            actual_type = 0
+        if actual_type != required_type:
+            add(
+                "LEDGER_POSTINGS_ROW_GUARD_DEFINITION_MISMATCH",
+                "A ledger-postings row trigger no longer matches its exact BEFORE UPDATE/DELETE definition",
+                object_name=object_name,
+            )
+
+        try:
+            update_column_count = int(trigger.get("update_column_count"))
+            trigger_argument_count = int(trigger.get("trigger_argument_count"))
+            trigger_argument_bytes = int(trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            update_column_count = -1
+            trigger_argument_count = -1
+            trigger_argument_bytes = -1
+        if (
+            update_column_count != 0
+            or trigger.get("has_when_condition") is not False
+            or trigger_argument_count != 0
+            or trigger_argument_bytes != 0
+        ):
+            add(
+                "LEDGER_POSTINGS_ROW_GUARD_FILTER_MISMATCH",
+                "Ledger-postings row guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
+                object_name=object_name,
+            )
+
+        function_target_matches = (
+            trigger.get("function_schema") == "public"
+            and trigger.get("function_name") == expected_function_name
+            and trigger.get("return_type") == "trigger"
+            and trigger.get("security_definer") is False
+        )
+        if not function_target_matches:
+            add(
+                "LEDGER_POSTINGS_ROW_GUARD_FUNCTION_MISMATCH",
+                "A ledger-postings row trigger no longer invokes its expected public SECURITY INVOKER function",
+                object_name=object_name,
+            )
+            continue
+
+        expected_function = IMMUTABILITY_GUARD_FUNCTIONS.get(expected_function_name)
+        try:
+            actual_argument_count = int(trigger.get("function_argument_count"))
+        except (TypeError, ValueError):
+            actual_argument_count = -1
+        body_matches = (
+            expected_function is not None
+            and trigger.get("function_language") == expected_function["language"]
+            and actual_argument_count == expected_function["argument_count"]
+            and _normalize_trigger_function_source(trigger.get("function_source"))
+            == expected_function["source"]
+        )
+        if (
+            not body_matches
+            and expected_function_name not in reported_function_body_mismatches
+        ):
+            add(
+                "LEDGER_POSTINGS_ROW_GUARD_FUNCTION_BODY_MISMATCH",
+                "The ledger-postings UPDATE/DELETE guard function no longer matches its reviewed PL/pgSQL body",
+                object_name=f"public.{expected_function_name}",
+            )
+            reported_function_body_mismatches.add(expected_function_name)
+
     ledger_table, ledger_trigger_name, ledger_required_type, ledger_function_name = (
         LEDGER_POSTINGS_TRUNCATE_GUARD
     )
@@ -1582,6 +1713,11 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 for table_name, trigger_name, _, _ in TREASURY_SOURCE_GUARD_TRIGGERS
                 if (table_name, trigger_name) in treasury_guard_rows
             ),
+            "ledger_postings_row_guard_triggers": sum(
+                1
+                for table_name, trigger_name, _, _ in LEDGER_POSTINGS_ROW_GUARD_TRIGGERS
+                if (table_name, trigger_name) in ledger_row_guard_rows
+            ),
             "ledger_postings_truncate_guard": 1 if ledger_trigger is not None else 0,
             "audit_logs_row_guard_triggers": sum(
                 1
@@ -1637,6 +1773,7 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["runtime_reachable_triggers"]} runtime-reachable table triggers, '
             f'{summary["enabled_event_triggers"]} enabled event triggers, '
             f'{summary["treasury_source_guard_triggers"]} Treasury source integrity guards, '
+            f'{summary["ledger_postings_row_guard_triggers"]} ledger row guards, '
             f'{summary["ledger_postings_truncate_guard"]} ledger TRUNCATE guard, '
             f'{summary["audit_logs_row_guard_triggers"]} audit-log row guards, '
             f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard'
