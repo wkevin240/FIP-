@@ -740,7 +740,7 @@ BEGIN
               FROM public.bank_transactions
              WHERE organization_id = NEW.organization_id
                AND id = NEW.bank_transaction_id
-             FOR SHARE;
+             FOR UPDATE;
             IF NOT FOUND THEN
                 RAISE EXCEPTION 'Customer reconciliation source transaction is unavailable'
                     USING ERRCODE = '23514';
