@@ -158,10 +158,10 @@ async def test_statement_balance_position_query_runs_on_postgres_without_cross_c
                 await session.flush()
 
                 legacy_source_bytes = (
-                    b"record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\\n"
-                    b"OPENING_BALANCE,,,,989.00,,,\\n"
-                    b"TRANSACTION,USD-LEGACY-001,2026-11-30,,10.00,999.00,Statement movement,\\n"
-                    b"CLOSING_BALANCE,,,,999.00,,,\\n"
+                    b"record_type,external_id,transaction_date,value_date,amount,running_balance,description,reference\n"
+                    b"OPENING_BALANCE,,,,989.00,,,\n"
+                    b"TRANSACTION,USD-LEGACY-001,2026-11-30,,10.00,999.00,Statement movement,\n"
+                    b"CLOSING_BALANCE,,,,999.00,,,\n"
                 )
                 legacy_import = BankStatementImport(
                     organization_id=organization.id,
