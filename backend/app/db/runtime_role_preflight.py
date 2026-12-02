@@ -752,12 +752,12 @@ def _normalize_trigger_when_condition(source: Any) -> str | None:
 def _extract_trigger_when_condition(trigger_definition: Any) -> str | None:
     """Extract a trigger WHEN expression from PostgreSQL's deparsed definition."""
     raw = str(trigger_definition or "")
-    match = re.search(
-        r"\\bWHEN\\s*\\((.*)\\)\\s*EXECUTE\\s+FUNCTION\\b",
-        raw,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    return match.group(1).strip() if match else None
+    upper = raw.upper()
+    when_index = upper.find(" WHEN ")
+    execute_index = upper.rfind(" EXECUTE FUNCTION ")
+    if when_index < 0 or execute_index <= when_index:
+        return None
+    return raw[when_index + len(" WHEN "):execute_index].strip()
 
 
 async def _fetch_rows(
