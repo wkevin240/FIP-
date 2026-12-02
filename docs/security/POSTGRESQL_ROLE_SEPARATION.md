@@ -385,3 +385,34 @@ proves the migration path against the simulated legacy ACL state; it does not
 prove that an external staging or production database has matching ownership,
 membership or grant history. Run the preflight and review the migration
 failure conditions against each existing database before deployment.
+
+
+## Treasury source-trigger drift detection
+
+The read-only runtime preflight now checks the PostgreSQL catalog state of the
+eight integrity triggers protecting the four immutable Treasury source tables:
+
+- row-level BEFORE UPDATE/DELETE guards on bank-account configuration, imports,
+  transactions and import lines;
+- statement-level BEFORE TRUNCATE guards on all four tables.
+
+For each required trigger, the preflight verifies that it exists, is enabled
+for ordinary application sessions (tgenabled = O) or always enabled
+(tgenabled = A), and still carries the expected event/row-level bits from
+pg_trigger.tgtype. A missing trigger, a disabled trigger (D), a replica-only
+trigger (R) or a changed event definition is a critical finding. The preflight
+remains read-only: it reports drift and never attempts to recreate or enable
+a trigger.
+
+The PostgreSQL integration contract temporarily disables one TRUNCATE guard
+with the CI-only privileged cleanup identity, runs the preflight through the
+configured runtime login, verifies a critical finding, and re-enables the
+trigger in a finally cleanup path. This changes only CI catalog metadata;
+the test creates no accounting, payment or bank-statement business rows.
+
+This check is deliberately scoped to the four Treasury source tables above.
+It is not a catalog-wide assertion that every append-only table in FIP has
+all of its guards enabled, and it cannot protect against a superuser disabling
+a trigger after the preflight has completed.
+
+PostgreSQL reference: [pg_trigger catalog](https://www.postgresql.org/docs/15/catalog-pg-trigger.html).
