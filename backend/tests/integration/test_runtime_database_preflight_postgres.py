@@ -56,7 +56,19 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 )
                 report = build_runtime_preflight_report(inventory)
 
-                assert report["status"] == "PASS", report["findings"]
+                assert report["status"] == "PASS", {
+                    "findings": report["findings"],
+                    "observed_reconciliation_event_triggers": [
+                        (row["table_name"], row["trigger_name"], row["function_name"])
+                        for row in inventory["treasury_source_guard_triggers"]
+                        if row["table_name"] in {
+                            "bank_reconciliation_events",
+                            "supplier_payment_bank_reconciliation_events",
+                            "bank_reconciliation_ledger_links",
+                            "supplier_payment_bank_reconciliation_ledger_links",
+                        }
+                    ],
+                }
                 assert report["summary"]["critical"] == 0
                 assert report["summary"]["warnings"] == 0
                 assert report["summary"]["default_function_execute_grants"] == 0
