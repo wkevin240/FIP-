@@ -164,6 +164,31 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 assert audit_guard["return_type"] == "trigger"
                 assert audit_guard["security_definer"] is False
                 assert report["summary"]["audit_logs_truncate_guard"] == 1
+                close_run_guard_keys = {
+                    (table_name, trigger_name)
+                    for table_name, trigger_name, _, _ in CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS
+                }
+                observed_close_run_guards = {
+                    (row["table_name"], row["trigger_name"]): row
+                    for row in inventory["close_run_immutability_guard_triggers"]
+                }
+                assert close_run_guard_keys.issubset(observed_close_run_guards)
+                expected_close_run_types = {
+                    (table_name, trigger_name): required_type
+                    for table_name, trigger_name, required_type, _
+                    in CLOSE_RUN_IMMUTABILITY_GUARD_TRIGGERS
+                }
+                assert all(
+                    observed_close_run_guards[key]["enabled_mode"] in {"O", "A"}
+                    and observed_close_run_guards[key]["trigger_type"] == expected_close_run_types[key]
+                    and observed_close_run_guards[key]["function_schema"] == "public"
+                    and observed_close_run_guards[key]["function_name"]
+                    == "fip_reject_fiscal_period_close_run_mutation"
+                    and observed_close_run_guards[key]["return_type"] == "trigger"
+                    and observed_close_run_guards[key]["security_definer"] is False
+                    for key in close_run_guard_keys
+                )
+                assert report["summary"]["close_run_immutability_guard_triggers"] == 4
                 assert not any(
                     routine["return_type"] in {"trigger", "event_trigger"}
                     and routine["executable_by_runtime"] is True
