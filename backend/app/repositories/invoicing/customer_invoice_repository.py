@@ -8,6 +8,7 @@ from sqlalchemy import case, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
