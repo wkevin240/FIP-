@@ -94,6 +94,7 @@ Les verrous transactionnels PostgreSQL sérialisent les imports concurrents par 
 - Les compteurs du lot sont revérifiés par des triggers différés au commit.
 - Les mouvements, lots et lignes de provenance sont immuables au niveau PostgreSQL.
 - La migration `20261202_0061` révoque le privilège `TRUNCATE` de `PUBLIC` et du rôle runtime configuré sur les profils bancaires, lots, mouvements et lignes source. Des triggers PostgreSQL `BEFORE TRUNCATE` bloquent aussi l'opération, y compris lorsqu'elle est lancée par un rôle privilégié ; les quatre tables ne peuvent donc pas être vidées en contournant les protections `UPDATE`/`DELETE`.
+- Avant d'installer les triggers, la migration vérifie aussi les privilèges effectifs et les rôles que le runtime peut assumer (appartenances directes ou transitives). Si un rôle hérité ou assumable conserve `TRUNCATE` sur une table protégée, la migration échoue avec SQLSTATE `42501` ; un DBA doit corriger l'appartenance ou l'ACL puis relancer. Une révocation directe sur le runtime ne suffit pas à neutraliser un `SET ROLE`.
 - L'événement BANK_STATEMENT_IMPORTED est ajouté à la chaîne Audit dans la même transaction.
 
 ## Endpoints de lecture
