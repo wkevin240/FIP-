@@ -390,7 +390,8 @@ failure conditions against each existing database before deployment.
 ## Treasury source-trigger drift detection
 
 The read-only runtime preflight now checks the PostgreSQL catalog state of the
-eight integrity triggers protecting the four immutable Treasury source tables:
+eight integrity triggers protecting the four Treasury source tables and the
+immutable identity fields of bank-account profiles:
 
 - row-level BEFORE UPDATE/DELETE guards on bank-account configuration, imports,
   transactions and import lines;
