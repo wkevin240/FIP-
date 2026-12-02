@@ -37,12 +37,15 @@ restore `TRUNCATE` to `PUBLIC` or the runtime role.
 
 ## Runtime preflight and verification boundary
 
-The read-only PostgreSQL runtime preflight verifies the audit-log TRUNCATE
-guard's presence, enabled mode, event definition, absence of filters and
-arguments, SECURITY INVOKER function target, PL/pgSQL language, zero-argument
-signature and reviewed function body. Missing or altered guards are critical
-findings. The preflight is point-in-time: a superuser can still alter database
-objects after the check completes.
+The read-only PostgreSQL runtime preflight verifies all three audit-log
+immutability triggers: the row-level BEFORE UPDATE and BEFORE DELETE guards,
+and the statement-level BEFORE TRUNCATE guard. For each it checks presence,
+enabled mode, exact event/row-level definition, absence of filters and
+arguments, and the expected SECURITY INVOKER function target. It also checks
+the shared function's PL/pgSQL language, zero-argument signature and reviewed
+body. Missing or altered guards are critical findings. The preflight is
+point-in-time: a superuser can still alter database objects after the check
+completes.
 
 The PostgreSQL integration contract checks that the runtime lacks effective
 TRUNCATE privilege and attempts TRUNCATE through the CI-only privileged
