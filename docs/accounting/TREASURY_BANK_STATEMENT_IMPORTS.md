@@ -609,7 +609,7 @@ Migration `20261130_0041` installs two append-only protections on
 | Trigger | PostgreSQL boundary |
 | --- | --- |
 | `trg_supplier_payment_bank_reconciliation_ledger_links_immutable` | BEFORE ROW UPDATE OR DELETE |
-| `trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate` | BEFORE STATEMENT TRUNCATE |
+| `trg_supplier_recon_ledger_links_no_truncate` | BEFORE STATEMENT TRUNCATE |
 
 Both invoke the same public trigger function, whose catalog identifier is
 `fip_reject_supplier_payment_bank_reconciliation_ledger_link_mut`. The source

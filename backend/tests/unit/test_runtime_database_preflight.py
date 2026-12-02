@@ -2010,7 +2010,7 @@ def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_guard_
     inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"] = [
         row
         for row in inventory["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"]
-        if row["trigger_name"] != "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate"
+        if row["trigger_name"] != "trg_supplier_recon_ledger_links_no_truncate"
     ]
 
     report = build_runtime_preflight_report(inventory)
@@ -2023,7 +2023,7 @@ def test_preflight_fails_when_supplier_payment_reconciliation_ledger_link_guard_
     assert finding["severity"] == "critical"
     assert finding["object"] == (
         "public.supplier_payment_bank_reconciliation_ledger_links."
-        "trg_supplier_payment_bank_reconciliation_ledger_links_no_truncate"
+        "trg_supplier_recon_ledger_links_no_truncate"
     )
 
 
