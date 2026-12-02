@@ -660,13 +660,23 @@ a reconciliation event.
 
 Migration `20261202_0066` adds
 `trg_01_bank_reconciliation_source_evidence_guard` on
-`bank_reconciliation_events`. Its SECURITY INVOKER function repeats the
-byte-presence, byte-length, SHA-256 and imported-row checks inside PostgreSQL
-before accepting a `PROPOSED` event. It also compares the proposal's evidence
-snapshot with the source import and line. PostgreSQL 15's built-in
+`bank_reconciliation_events`. Its SECURITY INVOKER function locks and checks
+the bank transaction, bank account, retained import, exact imported line and
+customer receipt before accepting a `PROPOSED` event. It recalculates the
+source SHA-256, requires the imported line's `row_hash` to match the movement,
+and independently enforces positive amount plus exact receipt amount, operation
+date and bank-account currency. It verifies whether the recorded matching basis
+actually agrees with the receipt number and the bank reference/external ID.
+
+The persisted JSON snapshot is compared field-by-field with those locked source
+rows: transaction/import identifiers, source format and hashes, line number and
+status, bank date/amount/currency/reference, receipt identifier/number/customer,
+receipt date/amount/currency, verification flags and matching basis. This
+prevents a direct SQL caller from storing a plausible but forged evidence
+snapshot even when the original file itself is valid. PostgreSQL 15's built-in
 `sha256(bytea)` is used; no extension is installed. The runtime preflight
 checks the trigger's presence, enabled mode, definition, function identity
-and function body.
+and reviewed function body.
 
 These checks establish integrity and traceability of the file supplied to
 FIP. They do not establish that the file was independently issued by the bank.
