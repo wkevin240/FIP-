@@ -719,7 +719,7 @@ jobs:
           # Exercise migration 0062 from its immediate predecessor. The
           # downgrade deliberately keeps TRUNCATE revoked from PUBLIC/runtime.
           alembic downgrade 20261202_0061
-          psql -h localhost -U postgres -d fip_quoted_role_db \\
+          psql -h localhost -U postgres -d fip_quoted_role_db \
             -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
           SELECT set_config('fip.runtime_role', :'runtime_role', false);
           CREATE ROLE fip_ledger_truncate_ci
@@ -749,7 +749,7 @@ jobs:
             exit 1
           fi
           test "$(psql -h localhost -U postgres -d fip_quoted_role_db -Atqc 'SELECT version_num FROM alembic_version')" = "20261202_0061"
-          psql -h localhost -U postgres -d fip_quoted_role_db \\
+          psql -h localhost -U postgres -d fip_quoted_role_db \
             -v ON_ERROR_STOP=1 -v runtime_role="$POSTGRES_USER" <<'SQL'
           SELECT set_config('fip.runtime_role', :'runtime_role', false);
           DO $fip$
