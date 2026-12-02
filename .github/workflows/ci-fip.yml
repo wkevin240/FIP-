@@ -643,12 +643,15 @@ jobs:
           SELECT set_config('fip.runtime_role', :'runtime_role', false);
           CREATE ROLE fip_treasury_truncate_ci
               NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+          CREATE ROLE fip_treasury_truncate_parent_ci
+              NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
           GRANT TRUNCATE ON TABLE public.treasury_bank_accounts
               TO fip_treasury_truncate_ci;
+          GRANT fip_treasury_truncate_ci TO fip_treasury_truncate_parent_ci;
           DO $fip$
           BEGIN
               EXECUTE format(
-                  'GRANT fip_treasury_truncate_ci TO %I',
+                  'GRANT fip_treasury_truncate_parent_ci TO %I',
                   current_setting('fip.runtime_role')::name
               );
           END;
@@ -671,13 +674,15 @@ jobs:
           DO $fip$
           BEGIN
               EXECUTE format(
-                  'REVOKE fip_treasury_truncate_ci FROM %I',
+                  'REVOKE fip_treasury_truncate_parent_ci FROM %I',
                   current_setting('fip.runtime_role')::name
               );
           END;
           $fip$;
+          REVOKE fip_treasury_truncate_ci FROM fip_treasury_truncate_parent_ci;
           REVOKE TRUNCATE ON TABLE public.treasury_bank_accounts
               FROM fip_treasury_truncate_ci;
+          DROP ROLE fip_treasury_truncate_parent_ci;
           DROP ROLE fip_treasury_truncate_ci;
           SQL
           alembic upgrade head
