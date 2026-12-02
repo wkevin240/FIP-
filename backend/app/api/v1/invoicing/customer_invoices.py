@@ -8,6 +8,7 @@ from app.core.validation import validate_pagination
 from app.db.session import get_db
 from app.models.customer_invoice import CustomerInvoiceStatus
 from app.schemas.accounting.journal_entry import JournalEntryResponse
+from app.schemas.invoicing.customer_invoice_aging import CustomerReceivableAgingResponse
 from app.schemas.invoicing.customer_invoice import (
     CustomerInvoiceAccountingEntryCreate,
     CustomerInvoiceAccountingEntryVoidDecision,
@@ -25,6 +26,18 @@ router = APIRouter()
 
 def get_customer_invoice_service(db: AsyncSession = Depends(get_db)) -> CustomerInvoiceService:
     return CustomerInvoiceService(db)
+
+
+@router.get("/aging", response_model=CustomerReceivableAgingResponse)
+async def read_customer_receivable_aging(
+    as_of_date: date,
+    tenant: CurrentTenant = Depends(require_permission("customer_invoice:read")),
+    service: CustomerInvoiceService = Depends(get_customer_invoice_service),
+):
+    return {
+        "as_of_date": as_of_date,
+        "rows": await service.approved_exposure_aging(tenant.organization_id, as_of_date),
+    }
 
 
 @router.post("/", response_model=CustomerInvoiceResponse, status_code=status.HTTP_201_CREATED)
