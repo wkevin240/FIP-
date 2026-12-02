@@ -174,8 +174,23 @@ JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS = (
     ),
 )
 
+SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS = (
+    (
+        "supplier_payment_bank_reconciliation_events",
+        "trg_supplier_payment_bank_reconciliation_events_append_only",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_UPDATE | _TRIGGER_DELETE,
+        "reject_supplier_payment_mutation",
+    ),
+    (
+        "supplier_payment_bank_reconciliation_events",
+        "trg_supplier_payment_bank_reconciliation_events_no_truncate",
+        _TRIGGER_BEFORE | _TRIGGER_TRUNCATE,
+        "reject_supplier_payment_mutation",
+    ),
+)
+
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
-# by migrations 20260911_0009, 20261129_0032, 20261201_0048-0049 and 20261202_0061-0063. Whitespace is ignored, but
+# by migrations 20260911_0009, 20261129_0032, 20261201_0048-0049 and 20261202_0061-0064. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
 IMMUTABILITY_GUARD_FUNCTIONS = {
     "fip_guard_treasury_bank_account_config": {
@@ -426,6 +441,17 @@ DECLARE
 BEGIN
             RAISE EXCEPTION 'Journal reversal events are append-only; TRUNCATE is not permitted'
                 USING ERRCODE = '55000';
+        END;
+            """.split()
+        ),
+    },
+    "reject_supplier_payment_mutation": {
+        "language": "plpgsql",
+        "argument_count": 0,
+        "source": " ".join(
+            """
+BEGIN
+            RAISE EXCEPTION '% is append-only', TG_TABLE_NAME USING ERRCODE = '55000';
         END;
             """.split()
         ),
@@ -894,7 +920,8 @@ async def collect_runtime_database_inventory(
                'audit_logs',
                'fiscal_period_close_runs',
                'fiscal_period_close_run_events',
-               'journal_entry_reversal_events'
+               'journal_entry_reversal_events',
+               'supplier_payment_bank_reconciliation_events'
            )
            AND NOT trigger_row.tgisinternal
          ORDER BY relation.relname, trigger_row.tgname
@@ -926,6 +953,7 @@ async def collect_runtime_database_inventory(
                 "fiscal_period_close_runs",
                 "fiscal_period_close_run_events",
                 "journal_entry_reversal_events",
+                "supplier_payment_bank_reconciliation_events",
             }
         ],
         "ledger_postings_row_guard_triggers": [
@@ -974,6 +1002,16 @@ async def collect_runtime_database_inventory(
             in {
                 (table_name, trigger_name)
                 for table_name, trigger_name, _, _ in JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS
+            }
+        ],
+        "supplier_payment_reconciliation_event_immutability_guard_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if (row["table_name"], row["trigger_name"])
+            in {
+                (table_name, trigger_name)
+                for table_name, trigger_name, _, _
+                in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
             }
         ],
     }
@@ -2104,6 +2142,104 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             )
             reported_journal_reversal_function_body_mismatches.add(expected_function_name)
 
+    supplier_reconciliation_guard_rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in inventory.get(
+            "supplier_payment_reconciliation_event_immutability_guard_triggers", []
+        )
+    }
+    reported_supplier_reconciliation_function_body_mismatches: set[str] = set()
+    for (
+        table_name,
+        trigger_name,
+        required_type,
+        expected_function_name,
+    ) in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS:
+        object_name = f"public.{table_name}.{trigger_name}"
+        trigger = supplier_reconciliation_guard_rows.get((table_name, trigger_name))
+        if trigger is None:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_MISSING",
+                "A required supplier-payment reconciliation event UPDATE/DELETE/TRUNCATE guard is missing",
+                object_name=object_name,
+            )
+            continue
+
+        if trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_NOT_ENABLED",
+                "A supplier-payment reconciliation event immutability trigger is disabled or only enabled for replica sessions",
+                object_name=object_name,
+            )
+
+        try:
+            actual_type = int(trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            actual_type = 0
+        if actual_type != required_type:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_DEFINITION_MISMATCH",
+                "A supplier-payment reconciliation event guard no longer matches its exact BEFORE row UPDATE/DELETE or statement TRUNCATE definition",
+                object_name=object_name,
+            )
+
+        try:
+            update_column_count = int(trigger.get("update_column_count"))
+            trigger_argument_count = int(trigger.get("trigger_argument_count"))
+            trigger_argument_bytes = int(trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            update_column_count = -1
+            trigger_argument_count = -1
+            trigger_argument_bytes = -1
+        if (
+            update_column_count != 0
+            or trigger.get("has_when_condition") is not False
+            or trigger_argument_count != 0
+            or trigger_argument_bytes != 0
+        ):
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_FILTER_MISMATCH",
+                "Supplier-payment reconciliation event immutability guards must have no UPDATE-column filter, WHEN predicate or trigger arguments",
+                object_name=object_name,
+            )
+
+        function_target_matches = (
+            trigger.get("function_schema") == "public"
+            and trigger.get("function_name") == expected_function_name
+            and trigger.get("return_type") == "trigger"
+            and trigger.get("security_definer") is False
+        )
+        if not function_target_matches:
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_FUNCTION_MISMATCH",
+                "A supplier-payment reconciliation event guard no longer invokes its expected public SECURITY INVOKER function",
+                object_name=object_name,
+            )
+            continue
+
+        expected_function = IMMUTABILITY_GUARD_FUNCTIONS.get(expected_function_name)
+        try:
+            actual_argument_count = int(trigger.get("function_argument_count"))
+        except (TypeError, ValueError):
+            actual_argument_count = -1
+        body_matches = (
+            expected_function is not None
+            and trigger.get("function_language") == expected_function["language"]
+            and actual_argument_count == expected_function["argument_count"]
+            and _normalize_trigger_function_source(trigger.get("function_source"))
+            == expected_function["source"]
+        )
+        if (
+            not body_matches
+            and expected_function_name not in reported_supplier_reconciliation_function_body_mismatches
+        ):
+            add(
+                "SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_FUNCTION_BODY_MISMATCH",
+                "The supplier-payment reconciliation event immutability function no longer matches its reviewed PL/pgSQL body",
+                object_name=f"public.{expected_function_name}",
+            )
+            reported_supplier_reconciliation_function_body_mismatches.add(expected_function_name)
+
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
     status = "FAIL" if critical_count else "PASS_WITH_WARNINGS" if warning_count else "PASS"
@@ -2159,6 +2295,12 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 for table_name, trigger_name, _, _ in JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS
                 if (table_name, trigger_name) in journal_reversal_guard_rows
             ),
+            "supplier_payment_reconciliation_event_immutability_guard_triggers": sum(
+                1
+                for table_name, trigger_name, _, _
+                in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+                if (table_name, trigger_name) in supplier_reconciliation_guard_rows
+            ),
         },
         "findings": findings,
     }
@@ -2212,7 +2354,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["audit_logs_row_guard_triggers"]} audit-log row guards, '
             f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard, '
             f'{summary["close_run_immutability_guard_triggers"]} period-close evidence immutability guards, '
-            f'{summary["journal_reversal_event_guard_triggers"]} journal-reversal event guards'
+            f'{summary["journal_reversal_event_guard_triggers"]} journal-reversal event guards, '
+            f'{summary["supplier_payment_reconciliation_event_immutability_guard_triggers"]} supplier-payment reconciliation event immutability guards'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
