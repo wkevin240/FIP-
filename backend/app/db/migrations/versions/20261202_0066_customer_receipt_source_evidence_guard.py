@@ -13,8 +13,6 @@ from typing import Sequence, Union
 
 from alembic import op
 
-from app.db.migration_runtime_role import configured_runtime_role_sql
-
 
 revision: str = "20261202_0066"
 down_revision: Union[str, None] = "20261202_0065"
@@ -183,13 +181,10 @@ def upgrade() -> None:
         """
     )
 
-    _, runtime_role_identifier, _ = configured_runtime_role_sql()
+    # Trigger entry points are invoked by PostgreSQL; the runtime login does
+    # not need direct EXECUTE on this migration-owned trigger function.
     op.execute(
         "REVOKE ALL ON FUNCTION public.fip_guard_customer_reconciliation_source_evidence() FROM PUBLIC"
-    )
-    op.execute(
-        "GRANT EXECUTE ON FUNCTION public.fip_guard_customer_reconciliation_source_evidence() "
-        f"TO {runtime_role_identifier}"
     )
 
 
