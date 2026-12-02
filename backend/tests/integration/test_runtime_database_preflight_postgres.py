@@ -14,6 +14,7 @@ from app.db.runtime_role_preflight import (
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
     RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS,
+    _normalize_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
     AUDIT_LOGS_ROW_GUARD_TRIGGERS,
     AUDIT_LOGS_TRUNCATE_GUARD,
@@ -326,7 +327,7 @@ async def test_runtime_preflight_audits_catalogs_in_a_read_only_transaction() ->
                 ]
                 assert _normalize_trigger_when_condition(
                     supplier_reversal_guard["when_condition"]
-                ) == "event_type='reversed'"
+                ) == "new.event_type='REVERSED'"
                 assert report["summary"]["reconciliation_cross_domain_guard_triggers"] == 4
                 assert not any(
                     routine["return_type"] in {"trigger", "event_trigger"}
