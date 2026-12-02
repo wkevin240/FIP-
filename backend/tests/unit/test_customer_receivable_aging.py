@@ -79,3 +79,46 @@ async def test_receivables_aging_excludes_fully_allocated_invoices():
     ])
 
     assert await service.approved_exposure_aging("org-1", date(2026, 12, 1)) == []
+
+@pytest.mark.asyncio
+async def test_receivables_aging_respects_every_due_date_bucket_boundary():
+    as_of = date(2026, 12, 1)
+    due_dates = [
+        (date(2026, 12, 1), "current_amount"),
+        (date(2026, 11, 30), "overdue_1_30_amount"),
+        (date(2026, 11, 1), "overdue_1_30_amount"),
+        (date(2026, 10, 31), "overdue_31_60_amount"),
+        (date(2026, 10, 2), "overdue_31_60_amount"),
+        (date(2026, 10, 1), "overdue_61_90_amount"),
+        (date(2026, 9, 2), "overdue_61_90_amount"),
+        (date(2026, 9, 1), "overdue_90_plus_amount"),
+    ]
+    service = CustomerInvoiceService.__new__(CustomerInvoiceService)
+    service.repository = _Repository([
+        (
+            _invoice(
+                f"invoice-{index}",
+                "customer-1",
+                "Customer One",
+                "XAF",
+                due_date,
+                "1.00",
+            ),
+            Decimal("0.00"),
+        )
+        for index, (due_date, _bucket) in enumerate(due_dates)
+    ])
+
+    rows = await service.approved_exposure_aging("org-1", as_of)
+
+    assert len(rows) == 1
+    row = rows[0]
+    expected = {
+        "current_amount": Decimal("1.00"),
+        "overdue_1_30_amount": Decimal("2.00"),
+        "overdue_31_60_amount": Decimal("2.00"),
+        "overdue_61_90_amount": Decimal("2.00"),
+        "overdue_90_plus_amount": Decimal("1.00"),
+        "total_amount": Decimal("8.00"),
+    }
+    assert {key: row[key] for key in expected} == expected
