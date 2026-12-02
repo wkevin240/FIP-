@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
 
 from pydantic import BaseModel, ConfigDict
 
@@ -59,3 +60,25 @@ class BankStatementImportResponse(BaseModel):
     lines: list[BankStatementImportLineResponse]
 
     model_config = ConfigDict(from_attributes=True)
+
+
+
+class BankStatementSourceIntegrityStatus(str, Enum):
+    VERIFIED = "VERIFIED"
+    SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
+    INTEGRITY_MISMATCH = "INTEGRITY_MISMATCH"
+
+
+class BankStatementSourceIntegrityResponse(BaseModel):
+    import_id: str
+    organization_id: str
+    source_filename: str
+    status: BankStatementSourceIntegrityStatus
+    source_available: bool
+    expected_content_hash: str
+    actual_content_hash: str | None
+    expected_source_size_bytes: int | None
+    actual_source_size_bytes: int | None
+    checked_at: datetime
+
+    model_config = ConfigDict(extra="forbid")
