@@ -223,6 +223,14 @@ def _inventory() -> dict:
             END;
             """.split()
         ),
+        "fip_ledger_postings_append_only": " ".join(
+            """
+            BEGIN
+                RAISE EXCEPTION 'ledger_postings is immutable; % is not permitted', TG_OP
+                    USING ERRCODE = '55000';
+            END;
+            """.split()
+        ),
         "fip_reject_ledger_postings_truncate": " ".join(
             """
             BEGIN
@@ -250,6 +258,44 @@ def _inventory() -> dict:
         trigger["trigger_argument_count"] = 0
         trigger["trigger_argument_bytes"] = 0
 
+    inventory["ledger_postings_row_guard_triggers"] = [
+        {
+            "table_name": "ledger_postings",
+            "trigger_name": "trg_ledger_postings_no_update",
+            "function_schema": "public",
+            "function_name": "fip_ledger_postings_append_only",
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": 19,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources["fip_ledger_postings_append_only"],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        },
+        {
+            "table_name": "ledger_postings",
+            "trigger_name": "trg_ledger_postings_no_delete",
+            "function_schema": "public",
+            "function_name": "fip_ledger_postings_append_only",
+            "return_type": "trigger",
+            "security_definer": False,
+            "enabled_mode": "O",
+            "trigger_type": 11,
+            "is_internal": False,
+            "function_language": "plpgsql",
+            "function_argument_count": 0,
+            "function_source": function_sources["fip_ledger_postings_append_only"],
+            "update_column_count": 0,
+            "has_when_condition": False,
+            "trigger_argument_count": 0,
+            "trigger_argument_bytes": 0,
+        },
+    ]
     inventory["ledger_postings_truncate_guard"] = [
         {
             "table_name": "ledger_postings",
@@ -339,6 +385,7 @@ def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> No
     assert report["summary"]["warnings"] == 0
     assert report["database"]["current_role"] == "fip_user"
     assert report["findings"] == []
+    assert report["summary"]["ledger_postings_row_guard_triggers"] == 2
 
 
 def test_preflight_fails_for_owner_membership_or_create_in_any_non_system_schema() -> None:
@@ -997,6 +1044,78 @@ def test_preflight_fails_when_ledger_postings_truncate_guard_definition_is_filte
     assert "LEDGER_POSTINGS_TRUNCATE_GUARD_FILTER_MISMATCH" in {
         item["code"] for item in report["findings"]
     }
+
+def test_preflight_fails_when_a_ledger_postings_row_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_row_guard_triggers"] = [
+        row
+        for row in inventory["ledger_postings_row_guard_triggers"]
+        if row["trigger_name"] != "trg_ledger_postings_no_update"
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "LEDGER_POSTINGS_ROW_GUARD_MISSING"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.ledger_postings.trg_ledger_postings_no_update"
+
+
+def test_preflight_fails_when_a_ledger_postings_row_guard_is_disabled() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_row_guard_triggers"][0]["enabled_mode"] = "D"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "LEDGER_POSTINGS_ROW_GUARD_NOT_ENABLED" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_ledger_postings_row_guard_definition_changes() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_row_guard_triggers"][0]["trigger_type"] = 3
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "LEDGER_POSTINGS_ROW_GUARD_DEFINITION_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_ledger_postings_row_guard_is_filtered() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_row_guard_triggers"][0]["has_when_condition"] = True
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    assert "LEDGER_POSTINGS_ROW_GUARD_FILTER_MISMATCH" in {
+        item["code"] for item in report["findings"]
+    }
+
+
+def test_preflight_fails_when_a_ledger_postings_row_guard_function_body_changes() -> None:
+    inventory = _inventory()
+    inventory["ledger_postings_row_guard_triggers"][0]["function_source"] = (
+        "BEGIN RETURN NULL; END;"
+    )
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "LEDGER_POSTINGS_ROW_GUARD_FUNCTION_BODY_MISMATCH"
+    )
+    assert finding["severity"] == "critical"
+    assert finding["object"] == "public.fip_ledger_postings_append_only"
+
 
 def test_preflight_fails_when_audit_logs_truncate_guard_is_missing() -> None:
     inventory = _inventory()
