@@ -189,6 +189,86 @@ SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS = (
     ),
 )
 
+
+RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS = (
+    (
+        "bank_reconciliation_events",
+        "trg_00_bank_reconciliation_event_period_lock",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_reconciliation_period_lock",
+    ),
+    (
+        "supplier_payment_bank_reconciliation_events",
+        "trg_00_supplier_payment_reconciliation_event_period_lock",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_reconciliation_period_lock",
+    ),
+    (
+        "bank_reconciliation_ledger_links",
+        "trg_00_bank_reconciliation_ledger_link_period_lock",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_reconciliation_period_lock",
+    ),
+    (
+        "supplier_payment_bank_reconciliation_ledger_links",
+        "trg_00_supplier_payment_reconciliation_ledger_link_period_lock",
+        _TRIGGER_ROW | _TRIGGER_BEFORE | _TRIGGER_INSERT,
+        "fip_guard_reconciliation_period_lock",
+    ),
+)
+
+RECONCILIATION_PERIOD_LOCK_FUNCTION_SOURCE = " ".join(
+    """
+    DECLARE
+        v_bank_transaction_id text;
+        v_transaction_date date;
+    BEGIN
+        IF TG_TABLE_NAME IN (
+            'bank_reconciliation_events',
+            'supplier_payment_bank_reconciliation_events'
+        ) THEN
+            v_bank_transaction_id := NEW.bank_transaction_id;
+        ELSIF TG_TABLE_NAME = 'bank_reconciliation_ledger_links' THEN
+            SELECT bank_transaction_id
+              INTO v_bank_transaction_id
+              FROM bank_reconciliation_events
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.reconciliation_event_id;
+        ELSIF TG_TABLE_NAME = 'supplier_payment_bank_reconciliation_ledger_links' THEN
+            SELECT bank_transaction_id
+              INTO v_bank_transaction_id
+              FROM supplier_payment_bank_reconciliation_events
+             WHERE organization_id = NEW.organization_id
+               AND id = NEW.reconciliation_event_id;
+        ELSE
+            RAISE EXCEPTION 'Unsupported reconciliation period-lock trigger table'
+                USING ERRCODE = '55000';
+        END IF;
+
+        IF v_bank_transaction_id IS NULL THEN
+            RAISE EXCEPTION 'Reconciliation source event for period lock was not found'
+                USING ERRCODE = '23503';
+        END IF;
+
+        SELECT transaction_date
+          INTO v_transaction_date
+          FROM bank_transactions
+         WHERE organization_id = NEW.organization_id
+           AND id = v_bank_transaction_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Bank transaction for reconciliation period lock was not found'
+                USING ERRCODE = '23503';
+        END IF;
+
+        PERFORM fip_lock_open_periods_for_dates(
+            NEW.organization_id,
+            ARRAY[v_transaction_date]
+        );
+        RETURN NEW;
+    END;
+    """.split()
+)
+
 # These normalized PL/pgSQL bodies are the reviewed implementations installed
 # by migrations 20260911_0009, 20261129_0032, 20261201_0048-0049 and 20261202_0061-0064. Whitespace is ignored, but
 # changing executable tokens or control flow is a critical preflight finding.
@@ -921,7 +1001,10 @@ async def collect_runtime_database_inventory(
                'fiscal_period_close_runs',
                'fiscal_period_close_run_events',
                'journal_entry_reversal_events',
-               'supplier_payment_bank_reconciliation_events'
+               'supplier_payment_bank_reconciliation_events',
+               'bank_reconciliation_events',
+               'bank_reconciliation_ledger_links',
+               'supplier_payment_bank_reconciliation_ledger_links'
            )
            AND NOT trigger_row.tgisinternal
          ORDER BY relation.relname, trigger_row.tgname
@@ -954,6 +1037,9 @@ async def collect_runtime_database_inventory(
                 "fiscal_period_close_run_events",
                 "journal_entry_reversal_events",
                 "supplier_payment_bank_reconciliation_events",
+                "bank_reconciliation_events",
+                "bank_reconciliation_ledger_links",
+                "supplier_payment_bank_reconciliation_ledger_links",
             }
         ],
         "ledger_postings_row_guard_triggers": [
@@ -1012,6 +1098,16 @@ async def collect_runtime_database_inventory(
                 (table_name, trigger_name)
                 for table_name, trigger_name, _, _
                 in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
+            }
+        ],
+        "reconciliation_period_lock_guard_triggers": [
+            row
+            for row in treasury_source_guard_triggers
+            if (row["table_name"], row["trigger_name"])
+            in {
+                (table_name, trigger_name)
+                for table_name, trigger_name, _, _
+                in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS
             }
         ],
     }
@@ -2240,6 +2336,98 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
             )
             reported_supplier_reconciliation_function_body_mismatches.add(expected_function_name)
 
+
+    reconciliation_period_lock_guard_rows = {
+        (row["table_name"], row["trigger_name"]): row
+        for row in inventory.get("reconciliation_period_lock_guard_triggers", [])
+    }
+    reported_reconciliation_period_lock_function_body_mismatch = False
+    for (
+        table_name,
+        trigger_name,
+        required_type,
+        expected_function_name,
+    ) in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS:
+        object_name = f"public.{table_name}.{trigger_name}"
+        trigger = reconciliation_period_lock_guard_rows.get((table_name, trigger_name))
+        if trigger is None:
+            add(
+                "RECONCILIATION_PERIOD_LOCK_GUARD_MISSING",
+                "A required reconciliation INSERT period-lock trigger is missing",
+                object_name=object_name,
+            )
+            continue
+
+        if trigger.get("enabled_mode") not in {"O", "A"}:
+            add(
+                "RECONCILIATION_PERIOD_LOCK_GUARD_NOT_ENABLED",
+                "A reconciliation period-lock trigger is disabled or only enabled for replica sessions",
+                object_name=object_name,
+            )
+
+        try:
+            actual_type = int(trigger.get("trigger_type"))
+        except (TypeError, ValueError):
+            actual_type = 0
+        if actual_type != required_type:
+            add(
+                "RECONCILIATION_PERIOD_LOCK_GUARD_DEFINITION_MISMATCH",
+                "A reconciliation period-lock trigger no longer matches its exact BEFORE ROW INSERT definition",
+                object_name=object_name,
+            )
+
+        try:
+            update_column_count = int(trigger.get("update_column_count"))
+            trigger_argument_count = int(trigger.get("trigger_argument_count"))
+            trigger_argument_bytes = int(trigger.get("trigger_argument_bytes"))
+        except (TypeError, ValueError):
+            update_column_count = -1
+            trigger_argument_count = -1
+            trigger_argument_bytes = -1
+        if (
+            update_column_count != 0
+            or trigger.get("has_when_condition") is not False
+            or trigger_argument_count != 0
+            or trigger_argument_bytes != 0
+        ):
+            add(
+                "RECONCILIATION_PERIOD_LOCK_GUARD_FILTER_MISMATCH",
+                "Reconciliation period-lock triggers must have no column filter, WHEN predicate or trigger arguments",
+                object_name=object_name,
+            )
+
+        function_target_matches = (
+            trigger.get("function_schema") == "public"
+            and trigger.get("function_name") == expected_function_name
+            and trigger.get("return_type") == "trigger"
+            and trigger.get("security_definer") is False
+        )
+        if not function_target_matches:
+            add(
+                "RECONCILIATION_PERIOD_LOCK_GUARD_FUNCTION_MISMATCH",
+                "A reconciliation period-lock trigger no longer invokes its expected public SECURITY INVOKER function",
+                object_name=object_name,
+            )
+            continue
+
+        try:
+            actual_argument_count = int(trigger.get("function_argument_count"))
+        except (TypeError, ValueError):
+            actual_argument_count = -1
+        body_matches = (
+            trigger.get("function_language") == "plpgsql"
+            and actual_argument_count == 0
+            and _normalize_trigger_function_source(trigger.get("function_source"))
+            == RECONCILIATION_PERIOD_LOCK_FUNCTION_SOURCE
+        )
+        if not body_matches and not reported_reconciliation_period_lock_function_body_mismatch:
+            add(
+                "RECONCILIATION_PERIOD_LOCK_GUARD_FUNCTION_BODY_MISMATCH",
+                "The reconciliation period-lock function no longer matches the reviewed migration 20261201_0053 body",
+                object_name=f"public.{expected_function_name}",
+            )
+            reported_reconciliation_period_lock_function_body_mismatch = True
+
     critical_count = sum(item["severity"] == "critical" for item in findings)
     warning_count = sum(item["severity"] == "warning" for item in findings)
     status = "FAIL" if critical_count else "PASS_WITH_WARNINGS" if warning_count else "PASS"
@@ -2301,6 +2489,12 @@ def build_runtime_preflight_report(inventory: dict[str, Any]) -> dict[str, Any]:
                 in SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS
                 if (table_name, trigger_name) in supplier_reconciliation_guard_rows
             ),
+            "reconciliation_period_lock_guard_triggers": sum(
+                1
+                for table_name, trigger_name, _, _
+                in RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS
+                if (table_name, trigger_name) in reconciliation_period_lock_guard_rows
+            ),
         },
         "findings": findings,
     }
@@ -2355,7 +2549,8 @@ def _render_text(report: dict[str, Any]) -> str:
             f'{summary["audit_logs_truncate_guard"]} audit-log TRUNCATE guard, '
             f'{summary["close_run_immutability_guard_triggers"]} period-close evidence immutability guards, '
             f'{summary["journal_reversal_event_guard_triggers"]} journal-reversal event guards, '
-            f'{summary["supplier_payment_reconciliation_event_immutability_guard_triggers"]} supplier-payment reconciliation event immutability guards'
+            f'{summary["supplier_payment_reconciliation_event_immutability_guard_triggers"]} supplier-payment reconciliation event immutability guards, '
+            f'{summary["reconciliation_period_lock_guard_triggers"]} reconciliation period-lock guards'
         ),
         f'Findings: {summary["critical"]} critical, {summary["warnings"]} warnings',
     ]
