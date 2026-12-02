@@ -52,7 +52,7 @@ async def test_audit_log_schema_is_tenant_scoped_and_append_ordered() -> None:
 
         triggers = await connection.fetch(
             """
-            SELECT tgname, tgenabled, pg_get_triggerdef(oid) AS definition
+            SELECT tgname, tgenabled::text AS enabled_mode, pg_get_triggerdef(oid) AS definition
             FROM pg_trigger
             WHERE tgrelid = 'audit_logs'::regclass
               AND NOT tgisinternal
@@ -60,7 +60,7 @@ async def test_audit_log_schema_is_tenant_scoped_and_append_ordered() -> None:
             """
         )
         trigger_definitions = {row["tgname"]: row["definition"] for row in triggers}
-        trigger_enabled_modes = {row["tgname"]: row["tgenabled"] for row in triggers}
+        trigger_enabled_modes = {row["tgname"]: row["enabled_mode"] for row in triggers}
         assert "trg_audit_logs_no_update" in trigger_definitions
         assert "trg_audit_logs_no_delete" in trigger_definitions
         assert "BEFORE UPDATE" in trigger_definitions["trg_audit_logs_no_update"]
@@ -77,7 +77,7 @@ async def test_audit_log_schema_is_tenant_scoped_and_append_ordered() -> None:
                 "trg_audit_logs_no_delete",
                 "trg_audit_logs_no_truncate",
             )
-        )
+        ), trigger_enabled_modes
     finally:
         await connection.close()
 
