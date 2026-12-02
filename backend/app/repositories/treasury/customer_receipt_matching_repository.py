@@ -3,10 +3,14 @@ from decimal import Decimal
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import undefer
 
 from app.models.customer_receipt import CustomerReceipt
 from app.models.treasury.bank_account import TreasuryBankAccount
-from app.models.treasury.bank_statement_import import BankStatementImport
+from app.models.treasury.bank_statement_import import (
+    BankStatementImport,
+    BankStatementImportLine,
+)
 from app.models.treasury.bank_transaction import BankTransaction
 
 
@@ -48,9 +52,27 @@ class CustomerReceiptBankMatchingRepository:
         import_id: str,
     ) -> BankStatementImport | None:
         return await self.session.scalar(
-            select(BankStatementImport).where(
+            select(BankStatementImport)
+            .options(undefer(BankStatementImport.source_content))
+            .where(
                 BankStatementImport.organization_id == organization_id,
                 BankStatementImport.id == import_id,
+            )
+        )
+
+    async def get_source_line(
+        self,
+        organization_id: str,
+        import_id: str,
+        transaction_id: str,
+        external_id: str,
+    ) -> BankStatementImportLine | None:
+        return await self.session.scalar(
+            select(BankStatementImportLine).where(
+                BankStatementImportLine.organization_id == organization_id,
+                BankStatementImportLine.statement_import_id == import_id,
+                BankStatementImportLine.bank_transaction_id == transaction_id,
+                BankStatementImportLine.external_id == external_id,
             )
         )
 

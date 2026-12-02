@@ -201,8 +201,18 @@ class CustomerReceiptReconciliationService:
             transaction_id,
         )
         candidates = [candidate for candidate in preview.candidates if candidate.receipt_id == receipt_id]
-        if preview.status != "CANDIDATE_FOUND" or preview.candidate_count != 1 or len(candidates) != 1:
-            raise self._conflict("Only one unambiguous exact customer receipt candidate can be proposed")
+        if (
+            preview.status != "CANDIDATE_FOUND"
+            or preview.candidate_count != 1
+            or len(candidates) != 1
+            or not preview.source_available
+            or not preview.source_sha256_verified
+            or not preview.source_line_available
+        ):
+            raise self._conflict(
+                "A proposal requires one exact receipt candidate and verified original statement "
+                "bytes with an imported source row"
+            )
 
         candidate = candidates[0]
         if not (
@@ -220,6 +230,9 @@ class CustomerReceiptReconciliationService:
                 "source_format_version": preview.source_format_version,
                 "source_content_hash": preview.source_content_hash,
                 "source_available": preview.source_available,
+                "source_line_number": preview.source_line_number,
+                "source_row_hash": preview.source_row_hash,
+                "source_line_status": preview.source_line_status,
                 "transaction_date": preview.transaction_date.isoformat(),
                 "amount": str(preview.bank_amount),
                 "currency_code": preview.currency_code,
@@ -233,6 +246,10 @@ class CustomerReceiptReconciliationService:
                 "receipt_date": candidate.receipt_date.isoformat(),
                 "amount": str(candidate.amount),
                 "currency_code": candidate.currency_code,
+            },
+            "verification": {
+                "source_sha256_verified": preview.source_sha256_verified,
+                "source_line_provenance_verified": preview.source_line_available,
             },
             "matching_policy": preview.matching_policy,
             "match_basis": candidate.match_basis,

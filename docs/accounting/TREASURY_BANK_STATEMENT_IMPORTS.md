@@ -131,9 +131,9 @@ La recherche est volontairement conservatrice et explicable :
 - aucune tolérance de date, conversion de devise, égalité partielle ou rapprochement approximatif n'est supposé ;
 - les candidats multiples, les mouvements concurrents de même montant/date et les listes tronquées sont signalés comme ambigus.
 
-Les statuts `NOT_APPLICABLE`, `NO_CANDIDATE`, `CANDIDATE_FOUND`, `AMBIGUOUS` et `REFERENCE_CONFLICT` décrivent uniquement le résultat de la recherche. Même un candidat unique n'est pas une confirmation bancaire. L'endpoint ne crée aucune association, n'alloue aucun reçu, ne modifie aucun mouvement, ne poste aucune écriture et ne produit aucun événement d'audit de mutation. Une décision humaine et un workflow persistant de rapprochement restent nécessaires.
+Les statuts `NOT_APPLICABLE`, `NO_CANDIDATE`, `CANDIDATE_FOUND`, `EVIDENCE_INCOMPLETE`, `AMBIGUOUS` et `REFERENCE_CONFLICT` décrivent uniquement le résultat de la recherche. Même un candidat unique n'est pas une confirmation bancaire. L'endpoint ne crée aucune association, n'alloue aucun reçu, ne modifie aucun mouvement, ne poste aucune écriture et ne produit aucun événement d'audit de mutation. Une décision humaine et un workflow persistant de rapprochement restent nécessaires.
 
-La réponse expose également le lot source, son format et son hash SHA-256. `source_available` indique si les octets originaux sont conservés ; un hash ou un CSV fourni par un opérateur ne constitue pas, à lui seul, une confirmation indépendante de la banque.
+La réponse expose également le lot source, son format, son hash SHA-256 et la ligne importée exacte. `source_available` indique que les octets originaux sont conservés avec une taille cohérente ; `source_sha256_verified` confirme que le hash recalculé correspond au contenu ; `source_line_available` confirme qu'une ligne `IMPORTED` du même lot référence le mouvement avec le même identifiant externe et le même `row_hash`. Un candidat exact dont une de ces preuves manque ou diverge reçoit `EVIDENCE_INCOMPLETE` et ne peut pas être proposé. Le fichier fourni par l'opérateur ne constitue toujours pas, à lui seul, une confirmation indépendante de la banque.
 
 ## Contrat PostgreSQL de la prévisualisation
 
@@ -159,9 +159,9 @@ Le workflow persistant utilise les routes suivantes :
 - POST `.../customer-reconciliation/confirmations/{confirmation_event_id}/reversal`
 - GET `.../customer-reconciliation/events`
 
-Chaque écriture exige une clé `idempotency_key` propre à l'acteur et au mouvement. Une proposition n'est acceptée que si la prévisualisation retourne un candidat unique, non ambigu, avec égalité exacte du montant, de la date d'opération et de la devise. Les références seules ne suffisent jamais à proposer une confirmation.
+Chaque écriture exige une clé `idempotency_key` propre à l'acteur et au mouvement. Une proposition n'est acceptée que si la prévisualisation retourne un candidat unique, non ambigu, avec égalité exacte du montant, de la date d'opération et de la devise, et si les octets du relevé passent le contrôle SHA-256 avec une ligne `IMPORTED` dont le `row_hash` correspond au mouvement. Les références seules ne suffisent jamais à proposer une confirmation.
 
-Le registre `bank_reconciliation_events` conserve les événements `PROPOSED`, `CONFIRMED`, `REJECTED` et `REVERSED`, avec une séquence tenant/mouvement, le lien vers l'événement précédent, l'acteur, l'heure UTC, la raison éventuelle et un instantané JSON de la preuve utilisée lors de la proposition. Les octets source restent ceux du lot d'import ; `source_available` est conservé dans l'instantané et un fichier fourni par un opérateur ne devient pas une confirmation indépendante de la banque.
+Le registre `bank_reconciliation_events` conserve les événements `PROPOSED`, `CONFIRMED`, `REJECTED` et `REVERSED`, avec une séquence tenant/mouvement, le lien vers l'événement précédent, l'acteur, l'heure UTC, la raison éventuelle et un instantané JSON de la preuve utilisée lors de la proposition. Cet instantané conserve le hash du lot, le numéro de ligne, le `row_hash` et les résultats des vérifications SHA-256/provenance. Les octets source restent ceux du lot d'import ; ils ne deviennent pas une confirmation indépendante de la banque.
 
 La base PostgreSQL verrouille le mouvement et le reçu, impose la séquence et les transitions autorisées, exige un acteur membre actif du tenant, interdit l'auto-confirmation et l'auto-rejet par le proposant, interdit l'auto-annulation par le confirmateur, et empêche qu'un reçu soit simultanément confirmé contre deux mouvements différents. Les événements ne peuvent être ni modifiés, ni supprimés, ni tronqués. Les événements Audit correspondants sont ajoutés dans la même transaction.
 
@@ -583,8 +583,9 @@ arguments, the expected public SECURITY INVOKER PL/pgSQL function, its
 zero-argument signature and the normalized function body installed by the
 corresponding migration. Missing, disabled, retargeted, filtered or
 body-drifted guards produce critical findings. The JSON and text summaries
-report the four cross-domain guards separately from append-only and
-period-lock controls.
+report five reconciliation-integrity guards: the four cross-domain/lifecycle
+guards plus the customer source-evidence guard, separately from append-only
+and period-lock controls.
 
 This is a point-in-time catalog verification. It does not prove that a
 reconciliation is economically correct, that a bank statement is authentic,
@@ -639,3 +640,47 @@ requires SQLSTATE `55000`; it confirms that the row count is unchanged. If the
 CI table is unexpectedly non-empty, the test stops before issuing TRUNCATE. These tests create no
 payment, reconciliation, ledger-link or journal-entry business rows and do
 not modify staging or production databases.
+
+## Customer-receipt reconciliation source-evidence guard
+
+Customer receipt previews now distinguish source-byte availability, SHA-256
+verification and exact imported-row provenance. A candidate is actionable only
+when all three are valid:
+
+- the original statement bytes are retained and their byte length matches the
+  recorded source size;
+- the SHA-256 digest recalculated from those bytes matches the import's
+  recorded content hash;
+- an `IMPORTED` line in that same import points to the bank transaction with
+  the same external identifier and row hash.
+
+An otherwise exact receipt candidate is returned as `EVIDENCE_INCOMPLETE`
+when any source check fails. The proposal service rejects it before persisting
+a reconciliation event.
+
+Migration `20261202_0066` adds
+`trg_01_bank_reconciliation_source_evidence_guard` on
+`bank_reconciliation_events`. Its SECURITY INVOKER function locks and checks
+the bank transaction, customer receipt and bank account in the same lock order
+as the existing event-state trigger, then the retained import and exact imported
+line, before accepting a `PROPOSED` event. It recalculates the
+source SHA-256, requires the imported line's `row_hash` to match the movement,
+and independently enforces positive amount plus exact receipt amount, operation
+date and bank-account currency. It verifies whether the recorded matching basis
+actually agrees with the receipt number and the bank reference/external ID.
+
+The persisted JSON snapshot is compared field-by-field with those locked source
+rows: transaction/import identifiers, source format and hashes, line number and
+status, bank date/amount/currency/reference, receipt identifier/number/customer,
+receipt date/amount/currency, verification flags and matching basis. This
+prevents a direct SQL caller from storing a plausible but forged evidence
+snapshot even when the original file itself is valid. PostgreSQL 15's built-in
+`sha256(bytea)` is used; no extension is installed. The runtime preflight
+checks the trigger's presence, enabled mode, definition, function identity
+and reviewed function body.
+
+These checks establish integrity and traceability of the file supplied to
+FIP. They do not establish that the file was independently issued by the bank.
+The import and reconciliation workflow still requires human review and does
+not create a ledger posting automatically.
+

@@ -29,6 +29,11 @@ class CustomerReceiptBankMatchPreview(BaseModel):
     source_format_version: str
     source_content_hash: str
     source_available: bool
+    source_sha256_verified: bool
+    source_line_number: int | None
+    source_row_hash: str | None
+    source_line_status: Literal["IMPORTED", "DUPLICATE"] | None
+    source_line_available: bool
     transaction_date: date
     bank_amount: Decimal
     currency_code: str
@@ -38,6 +43,7 @@ class CustomerReceiptBankMatchPreview(BaseModel):
         "NOT_APPLICABLE",
         "NO_CANDIDATE",
         "CANDIDATE_FOUND",
+        "EVIDENCE_INCOMPLETE",
         "AMBIGUOUS",
         "REFERENCE_CONFLICT",
     ]

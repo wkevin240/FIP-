@@ -1,3 +1,4 @@
+import hashlib
 from datetime import date
 from decimal import Decimal
 
@@ -11,7 +12,10 @@ from app.models.customer import Customer
 from app.models.customer_receipt import CustomerReceipt
 from app.models.organization import Organization
 from app.models.treasury.bank_account import TreasuryBankAccount
-from app.models.treasury.bank_statement_import import BankStatementImport
+from app.models.treasury.bank_statement_import import (
+    BankStatementImport,
+    BankStatementImportLine,
+)
 from app.models.treasury.bank_transaction import BankTransaction
 from app.models.user import User
 from app.services.treasury.customer_receipt_matching_service import (
@@ -68,7 +72,7 @@ async def create_context(session: AsyncSession, suffix: str):
         treasury_bank_account_id=bank_account.id,
         imported_by_user_id=actor.id,
         idempotency_key=f"matching-import-{suffix}",
-        content_hash="a" * 64,
+        content_hash=hashlib.sha256(b"source").hexdigest(),
         source_filename="statement.csv",
         source_content=b"source",
         source_size_bytes=6,
@@ -94,6 +98,19 @@ async def create_context(session: AsyncSession, suffix: str):
         row_hash="b" * 64,
     )
     session.add(transaction)
+    await session.flush()
+    session.add(
+        BankStatementImportLine(
+            id=f"line-{suffix}",
+            organization_id=organization.id,
+            statement_import_id=statement_import.id,
+            line_number=2,
+            external_id=transaction.external_id,
+            bank_transaction_id=transaction.id,
+            row_hash=transaction.row_hash,
+            status="IMPORTED",
+        )
+    )
     await session.flush()
 
     return organization, actor, customer, bank_account, statement_import, transaction
@@ -155,6 +172,9 @@ async def test_repository_uses_tenant_currency_amount_date_and_exact_reference(
     assert by_id[reference_conflict.id].match_basis == "REFERENCE_ONLY"
     assert by_id[reference_conflict.id].currency_match is False
     assert result.source_available is True
+    assert result.source_sha256_verified is True
+    assert result.source_line_available is True
+    assert result.source_line_number == 2
     assert result.automatic_match_created is False
 
     receipt_count = await db_session.scalar(

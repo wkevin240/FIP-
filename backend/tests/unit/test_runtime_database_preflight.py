@@ -7,6 +7,7 @@ from app.db.runtime_role_preflight import (
     JOURNAL_REVERSAL_EVENT_GUARD_TRIGGERS,
     RECONCILIATION_PERIOD_LOCK_GUARD_TRIGGERS,
     RECONCILIATION_CROSS_DOMAIN_GUARD_TRIGGERS,
+    RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES,
     _normalize_trigger_when_condition,
     _extract_trigger_when_condition,
     SUPPLIER_PAYMENT_RECONCILIATION_EVENT_IMMUTABILITY_GUARD_TRIGGERS,
@@ -596,6 +597,14 @@ DECLARE
             """.split()
         ),
     }
+    # The new customer evidence guard is covered by the production preflight
+    # registry; keep the existing independent snapshots for the older guards.
+    function_sources["fip_guard_customer_reconciliation_source_evidence"] = (
+        RECONCILIATION_CROSS_DOMAIN_FUNCTION_SOURCES[
+            "fip_guard_customer_reconciliation_source_evidence"
+        ]
+    )
+
     for trigger in inventory["treasury_source_guard_triggers"]:
         trigger["function_language"] = "plpgsql"
         trigger["function_argument_count"] = 0
@@ -873,13 +882,13 @@ def test_clean_runtime_inventory_passes_without_mutating_or_provisioning() -> No
     assert report["summary"]["supplier_payment_reconciliation_event_immutability_guard_triggers"] == 2
     assert report["summary"]["supplier_payment_reconciliation_ledger_link_immutability_guard_triggers"] == 2
     assert report["summary"]["reconciliation_period_lock_guard_triggers"] == 4
-    assert report["summary"]["reconciliation_cross_domain_guard_triggers"] == 4
+    assert report["summary"]["reconciliation_cross_domain_guard_triggers"] == 5
     assert "4 period-close evidence immutability guards" in _render_text(report)
     assert "2 journal-reversal event guards" in _render_text(report)
     assert "2 supplier-payment reconciliation event immutability guards" in _render_text(report)
     assert "2 supplier-payment reconciliation ledger-link immutability guards" in _render_text(report)
     assert "4 reconciliation period-lock guards" in _render_text(report)
-    assert "4 reconciliation cross-domain guards" in _render_text(report)
+    assert "5 reconciliation cross-domain and source-evidence guards" in _render_text(report)
 
 
 def test_preflight_fails_for_owner_membership_or_create_in_any_non_system_schema() -> None:
@@ -2311,6 +2320,67 @@ def test_preflight_fails_when_a_reconciliation_cross_domain_function_body_change
     )
     assert finding["severity"] == "critical"
     assert finding["object"] == "public.fip_guard_reconciliation_reversal_link_status"
+
+
+
+
+def test_preflight_fails_when_customer_reconciliation_source_evidence_guard_is_missing() -> None:
+    inventory = _inventory()
+    inventory["reconciliation_cross_domain_guard_triggers"] = [
+        row
+        for row in inventory["reconciliation_cross_domain_guard_triggers"]
+        if row["trigger_name"] != "trg_01_bank_reconciliation_source_evidence_guard"
+    ]
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "RECONCILIATION_CROSS_DOMAIN_GUARD_MISSING"
+        and item["object"] == "public.bank_reconciliation_events.trg_01_bank_reconciliation_source_evidence_guard"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_customer_reconciliation_source_evidence_guard_is_disabled() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row
+        for row in inventory["reconciliation_cross_domain_guard_triggers"]
+        if row["trigger_name"] == "trg_01_bank_reconciliation_source_evidence_guard"
+    )
+    trigger["enabled_mode"] = "D"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "RECONCILIATION_CROSS_DOMAIN_GUARD_NOT_ENABLED"
+        and item["object"] == "public.bank_reconciliation_events.trg_01_bank_reconciliation_source_evidence_guard"
+    )
+    assert finding["severity"] == "critical"
+
+
+def test_preflight_fails_when_customer_reconciliation_source_evidence_function_body_changes() -> None:
+    inventory = _inventory()
+    trigger = next(
+        row
+        for row in inventory["reconciliation_cross_domain_guard_triggers"]
+        if row["trigger_name"] == "trg_01_bank_reconciliation_source_evidence_guard"
+    )
+    trigger["function_source"] = "BEGIN RETURN NEW; END;"
+
+    report = build_runtime_preflight_report(inventory)
+
+    assert report["status"] == "FAIL"
+    finding = next(
+        item for item in report["findings"]
+        if item["code"] == "RECONCILIATION_CROSS_DOMAIN_GUARD_FUNCTION_BODY_MISMATCH"
+        and item["object"] == "public.fip_guard_customer_reconciliation_source_evidence"
+    )
+    assert finding["severity"] == "critical"
 
 
 def test_reconciliation_cross_domain_trigger_names_fit_postgresql_identifier_limit() -> None:
