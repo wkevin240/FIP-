@@ -475,13 +475,16 @@ would let the runtime assume a role with TRUNCATE, and installs
 SQLSTATE `55000`. Downgrade removes the trigger but does not restore the
 privilege.
 
-The read-only preflight verifies the trigger's presence, enabled mode,
-BEFORE/TRUNCATE event mask, absence of filters and arguments, expected
-SECURITY INVOKER function target, PL/pgSQL language, zero-argument signature
-and reviewed function body. PostgreSQL integration tests verify the runtime
-has no effective TRUNCATE privilege, exercise the trigger with the CI-only
-privileged connection, and temporarily disable/replace the guard to prove
-preflight detects drift.
+The read-only preflight verifies all three audit-log immutability
+triggers: the row-level BEFORE UPDATE and BEFORE DELETE guards and the
+statement-level BEFORE TRUNCATE guard. It checks each trigger's presence,
+enabled mode, exact event/row-level definition, absence of filters and
+arguments, expected SECURITY INVOKER function target, and the shared
+function's PL/pgSQL language, zero-argument signature and reviewed body.
+PostgreSQL integration tests verify the runtime has no effective TRUNCATE
+privilege, exercise the statement trigger with the CI-only privileged
+connection, and temporarily disable a row trigger or replace the shared
+function body to prove preflight detects drift.
 
 This is a targeted audit-log persistence control, not a catalog-wide
 append-only certification. It is point-in-time and cannot prevent a
