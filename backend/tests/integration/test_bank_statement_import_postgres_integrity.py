@@ -605,7 +605,7 @@ async def test_treasury_source_tables_reject_truncate_and_runtime_lacks_truncate
                 with pytest.raises(asyncpg.ObjectNotInPrerequisiteStateError):
                     async with connection.transaction():
                         await connection.execute(
-                            f"TRUNCATE TABLE public.{table_name}"
+                            f"TRUNCATE TABLE public.{table_name} CASCADE"
                         )
 
             assert await connection.fetchval(
