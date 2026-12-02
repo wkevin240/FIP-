@@ -139,6 +139,8 @@ async def test_ledger_postings_are_database_immutable() -> None:
     finally:
         await connection.close()
 
+
+
 @pytest.mark.asyncio
 async def test_ledger_postings_reject_truncate_even_for_privileged_operator() -> None:
     server = os.getenv("POSTGRES_SERVER")
