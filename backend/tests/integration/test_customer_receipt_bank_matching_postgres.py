@@ -6,6 +6,7 @@ the real SQLAlchemy repository/service against PostgreSQL, not SQLite substitute
 
 import asyncio
 import hashlib
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
@@ -727,6 +728,181 @@ async def test_postgres_customer_reconciliation_guard_rejects_incomplete_source(
                         idempotency_key=f"raw-event-key-{uuid4().hex}",
                     )
             assert getattr(rejected.value.orig, "sqlstate", None) == "23514"
+
+
+@pytest.mark.asyncio
+async def test_postgres_customer_reconciliation_guard_rejects_forged_source_and_receipt_snapshots():
+    async with postgres_session() as session:
+        if session is None:
+            pytest.skip("PostgreSQL integration environment is not configured")
+
+        suffix = f"snapshot-{uuid4().hex}"
+        context = await create_bank_context(session, suffix)
+        receipt_id = await add_receipt(
+            session,
+            context,
+            suffix=suffix,
+            receipt_number=f"RCPT-SNAPSHOT-{uuid4().hex[:10].upper()}",
+        )
+        transaction_id = f"match-transaction-{suffix}-initial"
+        preview = await CustomerReceiptBankMatchingService(session).preview(
+            context["organization_id"],
+            context["bank_account_id"],
+            transaction_id,
+        )
+        assert preview.status == "CANDIDATE_FOUND"
+        assert preview.candidate_count == 1
+        candidate = preview.candidates[0]
+        assert candidate.match_basis == "AMOUNT_DATE"
+
+        valid_evidence = {
+            "bank": {
+                "transaction_id": preview.bank_transaction_id,
+                "source_import_id": preview.source_import_id,
+                "source_format_version": preview.source_format_version,
+                "source_content_hash": preview.source_content_hash,
+                "source_available": preview.source_available,
+                "source_line_number": preview.source_line_number,
+                "source_row_hash": preview.source_row_hash,
+                "source_line_status": preview.source_line_status,
+                "transaction_date": preview.transaction_date.isoformat(),
+                "amount": str(preview.bank_amount),
+                "currency_code": preview.currency_code,
+                "external_id": preview.external_id,
+                "reference": preview.reference,
+            },
+            "receipt": {
+                "receipt_id": candidate.receipt_id,
+                "receipt_number": candidate.receipt_number,
+                "customer_id": candidate.customer_id,
+                "receipt_date": candidate.receipt_date.isoformat(),
+                "amount": str(candidate.amount),
+                "currency_code": candidate.currency_code,
+            },
+            "verification": {
+                "source_sha256_verified": preview.source_sha256_verified,
+                "source_line_provenance_verified": preview.source_line_available,
+            },
+            "matching_policy": preview.matching_policy,
+            "match_basis": candidate.match_basis,
+        }
+
+        mutations = (
+            ("bank-amount", "bank", "amount", "999.00"),
+            ("bank-date", "bank", "transaction_date", "2026-11-29"),
+            ("bank-currency", "bank", "currency_code", "USD"),
+            ("bank-reference", "bank", "reference", "FORGED-REFERENCE"),
+            ("receipt-id", "receipt", "receipt_id", "other-receipt"),
+            ("receipt-number", "receipt", "receipt_number", "RCPT-FORGED"),
+            ("receipt-customer", "receipt", "customer_id", "other-customer"),
+            ("receipt-date", "receipt", "receipt_date", "2026-11-29"),
+            ("receipt-amount", "receipt", "amount", "999.00"),
+            ("receipt-currency", "receipt", "currency_code", "USD"),
+            ("match-basis", None, "match_basis", "REFERENCE_AMOUNT_DATE"),
+        )
+        for case_name, section, field, value in mutations:
+            evidence = json.loads(json.dumps(valid_evidence))
+            if section is None:
+                evidence[field] = value
+            else:
+                evidence[section][field] = value
+
+            with pytest.raises(DBAPIError) as rejected:
+                async with session.begin_nested():
+                    await insert_raw_reconciliation_event(
+                        session,
+                        event_id=f"snapshot-event-{uuid4().hex}",
+                        organization_id=context["organization_id"],
+                        transaction_id=transaction_id,
+                        receipt_id=receipt_id,
+                        actor_id=context["actor_id"],
+                        idempotency_key=f"snapshot-key-{case_name}-{uuid4().hex}",
+                        matching_basis=candidate.match_basis,
+                        evidence_json=json.dumps(
+                            evidence,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    )
+            assert getattr(rejected.value.orig, "sqlstate", None) == "23514"
+            assert "evidence snapshot does not match" in str(rejected.value.orig).lower()
+
+        # A self-consistent snapshot is still rejected if the actual receipt
+        # does not match the imported bank movement.
+        mismatch_suffix = f"receipt-mismatch-{uuid4().hex}"
+        mismatch_receipt_number = f"RCPT-MISMATCH-{uuid4().hex[:10].upper()}"
+        mismatch_context = await create_bank_context(
+            session,
+            mismatch_suffix,
+            reference=mismatch_receipt_number,
+        )
+        mismatch_receipt_id = await add_receipt(
+            session,
+            mismatch_context,
+            suffix=mismatch_suffix,
+            receipt_number=mismatch_receipt_number,
+            amount=Decimal("126.00"),
+        )
+        mismatch_transaction_id = f"match-transaction-{mismatch_suffix}-initial"
+        mismatch_preview = await CustomerReceiptBankMatchingService(session).preview(
+            mismatch_context["organization_id"],
+            mismatch_context["bank_account_id"],
+            mismatch_transaction_id,
+        )
+        assert mismatch_preview.status == "REFERENCE_CONFLICT"
+        mismatch_candidate = mismatch_preview.candidates[0]
+        mismatch_evidence = {
+            "bank": {
+                "transaction_id": mismatch_preview.bank_transaction_id,
+                "source_import_id": mismatch_preview.source_import_id,
+                "source_format_version": mismatch_preview.source_format_version,
+                "source_content_hash": mismatch_preview.source_content_hash,
+                "source_available": mismatch_preview.source_available,
+                "source_line_number": mismatch_preview.source_line_number,
+                "source_row_hash": mismatch_preview.source_row_hash,
+                "source_line_status": mismatch_preview.source_line_status,
+                "transaction_date": mismatch_preview.transaction_date.isoformat(),
+                "amount": str(mismatch_preview.bank_amount),
+                "currency_code": mismatch_preview.currency_code,
+                "external_id": mismatch_preview.external_id,
+                "reference": mismatch_preview.reference,
+            },
+            "receipt": {
+                "receipt_id": mismatch_candidate.receipt_id,
+                "receipt_number": mismatch_candidate.receipt_number,
+                "customer_id": mismatch_candidate.customer_id,
+                "receipt_date": mismatch_candidate.receipt_date.isoformat(),
+                "amount": str(mismatch_candidate.amount),
+                "currency_code": mismatch_candidate.currency_code,
+            },
+            "verification": {
+                "source_sha256_verified": mismatch_preview.source_sha256_verified,
+                "source_line_provenance_verified": mismatch_preview.source_line_available,
+            },
+            "matching_policy": mismatch_preview.matching_policy,
+            "match_basis": mismatch_candidate.match_basis,
+        }
+        with pytest.raises(DBAPIError) as mismatch_rejected:
+            async with session.begin_nested():
+                await insert_raw_reconciliation_event(
+                    session,
+                    event_id=f"receipt-mismatch-event-{uuid4().hex}",
+                    organization_id=mismatch_context["organization_id"],
+                    transaction_id=mismatch_transaction_id,
+                    receipt_id=mismatch_receipt_id,
+                    actor_id=mismatch_context["actor_id"],
+                    idempotency_key=f"receipt-mismatch-key-{uuid4().hex}",
+                    matching_basis=mismatch_candidate.match_basis,
+                    evidence_json=json.dumps(
+                        mismatch_evidence,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                )
+        assert getattr(mismatch_rejected.value.orig, "sqlstate", None) == "23514"
+        assert "does not exactly match the bank movement" in str(mismatch_rejected.value.orig).lower()
 
 
 @pytest.mark.asyncio
