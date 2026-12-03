@@ -18,6 +18,7 @@ Capture the exact SQL and bound parameters emitted by the repository method `agg
 
 The statement being measured must be the production query shape, including:
 - the allocation aggregate grouped by organization and invoice;
+- the allocation aggregate restricted to approved invoices before grouping, so draft/rejected invoice allocations do not enter the report's working set;
 - the reversal anti-match;
 - tenant-scoped joins to payment, invoice, and supplier;
 - supplier/currency grouping;
