@@ -238,6 +238,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 settled_payload = {
                     **payload,
                     "invoice_number": "API-INV-SETTLED-001",
+                    "invoice_date": "2026-08-01",
                     "due_date": "2026-08-20",
                     "subtotal": "500.00",
                     "tax_amount": "0.00",
