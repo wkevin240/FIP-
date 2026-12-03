@@ -28,7 +28,7 @@ The service converts aggregate values to `Decimal` and derives each returned tot
 
 ## Integrity behavior
 
-An invoice whose active allocations exceed its approved total is not silently clamped to zero. The aggregate reports the count of over-allocated invoices and the service rejects the report with HTTP 409.
+An invoice whose active allocations exceed its approved total is not silently clamped to zero. The aggregate reports the count of over-allocated invoices and the service rejects the report with HTTP 409. Allocation-integrity failures are retained in the aggregate even when their net outstanding amount is exactly zero; a zero-balance filter must never hide a cross-supplier or cross-currency allocation.
 
 Fully allocated invoices contribute no exposure row. Draft and cancelled invoices are excluded because the query selects only approved invoices.
 
