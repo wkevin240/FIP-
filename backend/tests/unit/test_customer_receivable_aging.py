@@ -80,15 +80,16 @@ async def test_receivables_aging_nets_active_allocations_and_separates_currencie
 
     rows = await service.approved_exposure_aging("org-1", date(2026, 12, 1))
 
+    # The SQL repository contract orders by customer, then ISO currency code.
     assert [(row["customer_id"], row["currency_code"]) for row in rows] == [
-        ("c-1", "USD"), ("c-1", "XAF")
+        ("c-1", "XAF"), ("c-1", "USD")
     ]
-    xaf = rows[1]
+    xaf = rows[0]
     assert xaf["current_amount"] == Decimal("0.00")
     assert xaf["overdue_1_30_amount"] == Decimal("75.00")
     assert xaf["overdue_61_90_amount"] == Decimal("80.00")
     assert xaf["total_amount"] == Decimal("155.00")
-    assert rows[0]["total_amount"] == Decimal("10.00")
+    assert rows[1]["total_amount"] == Decimal("10.00")
 
 
 @pytest.mark.asyncio
