@@ -305,8 +305,16 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         )
                         await session.flush()
 
-                # The rejected write must not poison the session or alter the
-                # valid 880.00 XAF exposure computed above.
+                # Confirm the failed allocation was not persisted, then prove
+                # the session and the previously valid exposure remain usable.
+                rejected_allocation = await session.scalar(
+                    select(SupplierPaymentAllocation.id).where(
+                        SupplierPaymentAllocation.organization_id == organization_id,
+                        SupplierPaymentAllocation.id == "supplier-invoice-api-mismatched-allocation",
+                    )
+                )
+                assert rejected_allocation is None
+
                 after_rejected_write = await client.get(
                     "/api/v1/supplier-invoices/aging",
                     params={"as_of_date": "2026-10-20"},
