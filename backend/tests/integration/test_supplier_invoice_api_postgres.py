@@ -1,4 +1,5 @@
 import os
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import httpx
@@ -170,7 +171,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                             organization_id=organization_id,
                             supplier_id=supplier_id,
                             payment_reference="AGING-ACTIVE-001",
-                            payment_date=__import__("datetime").date(2026, 10, 18),
+                            payment_date=date(2026, 10, 18),
                             currency_code="XAF",
                             amount=Decimal("300.00"),
                             payment_method="BANK_TRANSFER",
@@ -192,7 +193,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                             organization_id=organization_id,
                             supplier_id=supplier_id,
                             payment_reference="AGING-REVERSED-001",
-                            payment_date=__import__("datetime").date(2026, 10, 19),
+                            payment_date=date(2026, 10, 19),
                             currency_code="XAF",
                             amount=Decimal("100.00"),
                             payment_method="BANK_TRANSFER",
@@ -216,7 +217,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                             idempotency_key="aging-reversal-key",
                             reason="Integration contract reversal",
                             reversed_by=approver_id,
-                            reversed_at=__import__("datetime").datetime(2026, 10, 20, tzinfo=__import__("datetime").timezone.utc),
+                            reversed_at=datetime(2026, 10, 20, tzinfo=timezone.utc),
                         ),
                     ]
                 )
