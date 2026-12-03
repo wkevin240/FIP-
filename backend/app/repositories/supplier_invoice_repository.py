@@ -143,9 +143,8 @@ class SupplierInvoiceRepository:
                         case(
                             (allocated > SupplierInvoice.total_amount, 1),
                             else_=0,
-                        )
+                        ) + func.coalesce(allocation_rows.c.invalid_allocation_count, 0)
                     ).label("overallocated_invoice_count"),
-                    func.coalesce(func.sum(allocation_rows.c.invalid_allocation_count), 0).label("invalid_allocation_count"),
                 )
                 .join(
                     Supplier,
