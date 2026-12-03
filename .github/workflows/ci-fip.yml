@@ -2,7 +2,7 @@ name: FIP CI
 
 on:
   push:
-    branches: [main, "feat/**", "fix/**"]
+    branches: [main, "feat/**", "fix/**", "perf/**"]
   pull_request:
 
 env:

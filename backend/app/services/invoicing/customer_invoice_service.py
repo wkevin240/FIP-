@@ -10,7 +10,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.audit_context import AuditContext
-from app.domain.ap_aging import ApprovedExposureBucket, add_exposure, empty_bucket_totals
 from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.accounting.fiscal_period import FiscalPeriod
@@ -147,54 +146,34 @@ class CustomerInvoiceService:
         return [self._balance_payload(invoice, allocated) for invoice, allocated in rows]
 
     async def approved_exposure_aging(self, organization_id: str, as_of_date: date) -> list[dict]:
-        invoices = await self.repository.list_issued_for_exposure(organization_id)
-        grouped: dict[tuple[str, str], dict] = {}
-
-        for invoice, allocated_amount in invoices:
-            outstanding = (
-                Decimal(invoice.total_amount) - Decimal(allocated_amount)
-            ).quantize(Decimal("0.01"))
-            if outstanding < 0:
+        aggregates = await self.repository.aggregate_issued_exposure_aging(organization_id, as_of_date)
+        result = []
+        for row in aggregates:
+            if row["overallocated_invoice_count"]:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Customer invoice allocations exceed its issued amount",
                 )
-            if outstanding == 0:
-                continue
-            key = (invoice.customer_id, invoice.currency_code)
-            row = grouped.setdefault(
-                key,
-                {
-                    "customer_id": invoice.customer_id,
-                    "customer_name": invoice.customer.legal_name,
-                    "currency_code": invoice.currency_code,
-                    "buckets": empty_bucket_totals(),
-                },
-            )
-            add_exposure(
-                row["buckets"],
-                due_date=invoice.due_date,
-                as_of_date=as_of_date,
-                amount=outstanding,
-            )
-
-        result = []
-        for row in grouped.values():
-            buckets = row["buckets"]
+            amounts = {
+                key: Decimal(row[key] or 0).quantize(Decimal("0.01"))
+                for key in (
+                    "current_amount",
+                    "overdue_1_30_amount",
+                    "overdue_31_60_amount",
+                    "overdue_61_90_amount",
+                    "overdue_90_plus_amount",
+                )
+            }
             result.append(
                 {
                     "customer_id": row["customer_id"],
                     "customer_name": row["customer_name"],
                     "currency_code": row["currency_code"],
-                    "current_amount": buckets[ApprovedExposureBucket.CURRENT],
-                    "overdue_1_30_amount": buckets[ApprovedExposureBucket.OVERDUE_1_30],
-                    "overdue_31_60_amount": buckets[ApprovedExposureBucket.OVERDUE_31_60],
-                    "overdue_61_90_amount": buckets[ApprovedExposureBucket.OVERDUE_61_90],
-                    "overdue_90_plus_amount": buckets[ApprovedExposureBucket.OVERDUE_90_PLUS],
-                    "total_amount": sum(buckets.values(), Decimal("0.00")),
+                    **amounts,
+                    "total_amount": sum(amounts.values(), Decimal("0.00")),
                 }
             )
-        return sorted(result, key=lambda row: (row["customer_id"], row["currency_code"]))
+        return result
 
     async def create(self, organization_id: str, actor_id: str, data: CustomerInvoiceCreate) -> CustomerInvoice:
         await lock_open_fiscal_periods_for_dates(self.session, organization_id, [data.invoice_date])

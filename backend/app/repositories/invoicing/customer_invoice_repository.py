@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import List, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.customer import Customer
 from app.models.customer_invoice import CustomerInvoice, CustomerInvoiceStatus
 from app.models.customer_receipt_allocation import CustomerReceiptAllocation
 from app.models.customer_receipt_allocation_reversal import CustomerReceiptAllocationReversal
@@ -165,6 +166,95 @@ class CustomerInvoiceRepository:
             )
         ).all()
         return [(row[0], Decimal(row[1] or 0)) for row in rows]
+
+    async def aggregate_issued_exposure_aging(
+        self, organization_id: str, as_of_date: date
+    ) -> List[dict]:
+        """Aggregate issued invoice exposure in PostgreSQL, bounded by customer/currency."""
+        reversal_exists = (
+            select(CustomerReceiptAllocationReversal.id)
+            .where(
+                CustomerReceiptAllocationReversal.organization_id == CustomerReceiptAllocation.organization_id,
+                CustomerReceiptAllocationReversal.allocation_id == CustomerReceiptAllocation.id,
+            )
+            .exists()
+        )
+        active_allocations = (
+            select(
+                CustomerReceiptAllocation.organization_id.label("organization_id"),
+                CustomerReceiptAllocation.invoice_id.label("invoice_id"),
+                func.sum(CustomerReceiptAllocation.amount).label("allocated_amount"),
+            )
+            .where(
+                CustomerReceiptAllocation.organization_id == organization_id,
+                ~reversal_exists,
+            )
+            .group_by(
+                CustomerReceiptAllocation.organization_id,
+                CustomerReceiptAllocation.invoice_id,
+            )
+            .subquery()
+        )
+        allocated = func.coalesce(active_allocations.c.allocated_amount, literal(0))
+        outstanding = CustomerInvoice.total_amount - allocated
+        overdue_days_30 = as_of_date - timedelta(days=30)
+        overdue_days_60 = as_of_date - timedelta(days=60)
+        overdue_days_90 = as_of_date - timedelta(days=90)
+
+        def bucket(condition):
+            return func.coalesce(
+                func.sum(case((condition, outstanding), else_=literal(0))),
+                literal(0),
+            )
+
+        rows = (
+            await self.session.execute(
+                select(
+                    CustomerInvoice.customer_id.label("customer_id"),
+                    Customer.legal_name.label("customer_name"),
+                    CustomerInvoice.currency_code.label("currency_code"),
+                    bucket(CustomerInvoice.due_date >= as_of_date).label("current_amount"),
+                    bucket(
+                        (CustomerInvoice.due_date < as_of_date)
+                        & (CustomerInvoice.due_date >= overdue_days_30)
+                    ).label("overdue_1_30_amount"),
+                    bucket(
+                        (CustomerInvoice.due_date < overdue_days_30)
+                        & (CustomerInvoice.due_date >= overdue_days_60)
+                    ).label("overdue_31_60_amount"),
+                    bucket(
+                        (CustomerInvoice.due_date < overdue_days_60)
+                        & (CustomerInvoice.due_date >= overdue_days_90)
+                    ).label("overdue_61_90_amount"),
+                    bucket(CustomerInvoice.due_date < overdue_days_90).label("overdue_90_plus_amount"),
+                    func.sum(case((allocated > CustomerInvoice.total_amount, 1), else_=0)).label(
+                        "overallocated_invoice_count"
+                    ),
+                )
+                .join(
+                    Customer,
+                    (Customer.organization_id == CustomerInvoice.organization_id)
+                    & (Customer.id == CustomerInvoice.customer_id),
+                )
+                .outerjoin(
+                    active_allocations,
+                    (active_allocations.c.organization_id == CustomerInvoice.organization_id)
+                    & (active_allocations.c.invoice_id == CustomerInvoice.id),
+                )
+                .where(
+                    CustomerInvoice.organization_id == organization_id,
+                    CustomerInvoice.status == CustomerInvoiceStatus.ISSUED,
+                    outstanding != 0,
+                )
+                .group_by(
+                    CustomerInvoice.customer_id,
+                    Customer.legal_name,
+                    CustomerInvoice.currency_code,
+                )
+                .order_by(CustomerInvoice.customer_id, CustomerInvoice.currency_code)
+            )
+        ).mappings().all()
+        return [dict(row) for row in rows]
 
     def add(self, invoice: CustomerInvoice) -> None:
         self.session.add(invoice)

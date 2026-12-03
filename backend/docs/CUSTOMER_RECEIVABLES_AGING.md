@@ -16,3 +16,9 @@ This is an operational receivables exposure view, not a general-ledger balance, 
 ## Evidence and limitations
 
 The output is derived from issued invoice records and receipt-allocation records stored by FIP. It does not establish that an invoice is legally recoverable or that a receipt has cleared the bank. Those conclusions require their respective source and reconciliation workflows.
+
+## Query and scaling behavior
+
+The aging endpoint now delegates the aggregation to PostgreSQL. Active receipt allocations are grouped by tenant and invoice after excluding allocations with a persisted reversal; the report then groups issued invoice exposure by customer and currency and computes the five due-date buckets in the database. The API receives one aggregate row per customer/currency rather than hydrating every invoice and customer into application memory. The query also returns an over-allocation count per group; any non-zero count causes HTTP 409 and the report is not returned as if the exposure were valid.
+
+The query is tenant-filtered at both the invoice and allocation levels. It does not perform currency conversion, collection-probability estimation, or general-ledger reconciliation. Query-plan and large-volume performance should still be measured against representative production-like volume before setting operational scale targets.
