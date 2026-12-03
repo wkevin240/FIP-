@@ -319,76 +319,6 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                     }
                 ]
 
-                # Verify the SQL aggregate's exact bucket cutoffs against PostgreSQL.
-                # Each approved invoice carries one unit so bucket conservation is explicit.
-                boundary_due_dates = [
-                    ("CURRENT", "2026-10-20"),
-                    ("OVERDUE-01", "2026-10-19"),
-                    ("OVERDUE-30", "2026-09-20"),
-                    ("OVERDUE-31", "2026-09-19"),
-                    ("OVERDUE-60", "2026-08-21"),
-                    ("OVERDUE-61", "2026-08-20"),
-                    ("OVERDUE-90", "2026-07-22"),
-                    ("OVERDUE-91", "2026-07-21"),
-                ]
-                for suffix, due_date in boundary_due_dates:
-                    boundary_payload = {
-                        **payload,
-                        "supplier_id": "supplier-invoice-api-other-supplier",
-                        "invoice_number": f"API-AGING-{suffix}",
-                        "invoice_date": "2026-07-01",
-                        "due_date": due_date,
-                        "currency_code": "XAF",
-                        "subtotal": "1.00",
-                        "tax_amount": "0.00",
-                        "total_amount": "1.00",
-                    }
-                    boundary_created = await client.post(
-                        "/api/v1/supplier-invoices/",
-                        json=boundary_payload,
-                        headers={"Authorization": f"Bearer {creator_token}"},
-                    )
-                    assert boundary_created.status_code == 201, boundary_created.text
-                    boundary_id = boundary_created.json()["id"]
-                    boundary_approved = await client.post(
-                        f"/api/v1/supplier-invoices/{boundary_id}/approve",
-                        headers={"Authorization": f"Bearer {approver_token}"},
-                    )
-                    assert boundary_approved.status_code == 200, boundary_approved.text
-
-                boundary_aging = await client.get(
-                    "/api/v1/supplier-invoices/aging",
-                    params={"as_of_date": "2026-10-20"},
-                    headers={"Authorization": f"Bearer {approver_token}"},
-                )
-                assert boundary_aging.status_code == 200, boundary_aging.text
-                boundary_rows = boundary_aging.json()["rows"]
-                boundary_row = next(
-                    row for row in boundary_rows
-                    if row["supplier_id"] == "supplier-invoice-api-other-supplier"
-                )
-                assert boundary_row == {
-                    "supplier_id": "supplier-invoice-api-other-supplier",
-                    "supplier_name": "Other API Contract Supplier",
-                    "currency_code": "XAF",
-                    "current_amount": "1.00",
-                    "overdue_1_30_amount": "2.00",
-                    "overdue_31_60_amount": "2.00",
-                    "overdue_61_90_amount": "2.00",
-                    "overdue_90_plus_amount": "1.00",
-                    "total_amount": "8.00",
-                }
-                assert sum(
-                    Decimal(boundary_row[key])
-                    for key in (
-                        "current_amount",
-                        "overdue_1_30_amount",
-                        "overdue_31_60_amount",
-                        "overdue_61_90_amount",
-                        "overdue_90_plus_amount",
-                    )
-                ) == Decimal("8.00")
-
                 # A cross-supplier allocation that exactly settles the invoice must
                 # still be surfaced as an integrity error, not hidden by the zero
                 # outstanding-balance filter in the aggregate query.
@@ -493,6 +423,77 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 )
                 assert after_rejected_currency_write.status_code == 200, after_rejected_currency_write.text
                 assert after_rejected_currency_write.json()["rows"] == rows
+
+                # Verify the SQL aggregate's exact bucket cutoffs against PostgreSQL.
+                # Each approved invoice carries one unit so bucket conservation is explicit.
+                boundary_due_dates = [
+                    ("CURRENT", "2026-10-20"),
+                    ("OVERDUE-01", "2026-10-19"),
+                    ("OVERDUE-30", "2026-09-20"),
+                    ("OVERDUE-31", "2026-09-19"),
+                    ("OVERDUE-60", "2026-08-21"),
+                    ("OVERDUE-61", "2026-08-20"),
+                    ("OVERDUE-90", "2026-07-22"),
+                    ("OVERDUE-91", "2026-07-21"),
+                ]
+                for suffix, due_date in boundary_due_dates:
+                    boundary_payload = {
+                        **payload,
+                        "supplier_id": "supplier-invoice-api-other-supplier",
+                        "invoice_number": f"API-AGING-{suffix}",
+                        "invoice_date": "2026-07-01",
+                        "due_date": due_date,
+                        "currency_code": "XAF",
+                        "subtotal": "1.00",
+                        "tax_amount": "0.00",
+                        "total_amount": "1.00",
+                    }
+                    boundary_created = await client.post(
+                        "/api/v1/supplier-invoices/",
+                        json=boundary_payload,
+                        headers={"Authorization": f"Bearer {creator_token}"},
+                    )
+                    assert boundary_created.status_code == 201, boundary_created.text
+                    boundary_id = boundary_created.json()["id"]
+                    boundary_approved = await client.post(
+                        f"/api/v1/supplier-invoices/{boundary_id}/approve",
+                        headers={"Authorization": f"Bearer {approver_token}"},
+                    )
+                    assert boundary_approved.status_code == 200, boundary_approved.text
+
+                boundary_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert boundary_aging.status_code == 200, boundary_aging.text
+                boundary_rows = boundary_aging.json()["rows"]
+                boundary_row = next(
+                    row for row in boundary_rows
+                    if row["supplier_id"] == "supplier-invoice-api-other-supplier"
+                )
+                assert boundary_row == {
+                    "supplier_id": "supplier-invoice-api-other-supplier",
+                    "supplier_name": "Other API Contract Supplier",
+                    "currency_code": "XAF",
+                    "current_amount": "1.00",
+                    "overdue_1_30_amount": "2.00",
+                    "overdue_31_60_amount": "2.00",
+                    "overdue_61_90_amount": "2.00",
+                    "overdue_90_plus_amount": "1.00",
+                    "total_amount": "8.00",
+                }
+                assert sum(
+                    Decimal(boundary_row[key])
+                    for key in (
+                        "current_amount",
+                        "overdue_1_30_amount",
+                        "overdue_31_60_amount",
+                        "overdue_61_90_amount",
+                        "overdue_90_plus_amount",
+                    )
+                ) == Decimal("8.00")
+
 
             audit_rows = list(
                 await session.scalars(
