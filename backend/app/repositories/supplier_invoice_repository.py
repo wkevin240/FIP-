@@ -73,18 +73,36 @@ class SupplierInvoiceRepository:
         return list(result.all())
 
     async def aggregate_approved_exposure_aging(self, organization_id: str, as_of_date: date) -> list[dict]:
-        """Aggregate net approved supplier exposure in PostgreSQL, bounded by supplier/currency."""
-        active_allocations = (
+        """Aggregate net approved exposure and surface corrupt cross-supplier/currency allocations."""
+        allocation_rows = (
             select(
                 SupplierPaymentAllocation.organization_id.label("organization_id"),
                 SupplierPaymentAllocation.invoice_id.label("invoice_id"),
                 func.sum(SupplierPaymentAllocation.amount).label("allocated_amount"),
+                func.sum(
+                    case(
+                        (
+                            (SupplierPayment.supplier_id != SupplierInvoice.supplier_id)
+                            | (SupplierPayment.currency_code != SupplierInvoice.currency_code)
+                            | (SupplierPaymentAllocation.supplier_id != SupplierInvoice.supplier_id),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("invalid_allocation_count"),
             )
             .join(
                 SupplierPayment,
                 and_(
                     SupplierPayment.organization_id == SupplierPaymentAllocation.organization_id,
                     SupplierPayment.id == SupplierPaymentAllocation.payment_id,
+                ),
+            )
+            .join(
+                SupplierInvoice,
+                and_(
+                    SupplierInvoice.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierInvoice.id == SupplierPaymentAllocation.invoice_id,
                 ),
             )
             .outerjoin(
@@ -101,7 +119,7 @@ class SupplierInvoiceRepository:
             .group_by(SupplierPaymentAllocation.organization_id, SupplierPaymentAllocation.invoice_id)
             .subquery()
         )
-        allocated = func.coalesce(active_allocations.c.allocated_amount, literal(0))
+        allocated = func.coalesce(allocation_rows.c.allocated_amount, literal(0))
         outstanding = SupplierInvoice.total_amount - allocated
         day_30 = as_of_date - timedelta(days=30)
         day_60 = as_of_date - timedelta(days=60)
@@ -121,7 +139,13 @@ class SupplierInvoiceRepository:
                     bucket((SupplierInvoice.due_date < day_30) & (SupplierInvoice.due_date >= day_60)).label("overdue_31_60_amount"),
                     bucket((SupplierInvoice.due_date < day_60) & (SupplierInvoice.due_date >= day_90)).label("overdue_61_90_amount"),
                     bucket(SupplierInvoice.due_date < day_90).label("overdue_90_plus_amount"),
-                    func.sum(case((allocated > SupplierInvoice.total_amount, 1), else_=0)).label("overallocated_invoice_count"),
+                    func.sum(
+                        case(
+                            (allocated > SupplierInvoice.total_amount, 1),
+                            else_=0,
+                        )
+                    ).label("overallocated_invoice_count"),
+                    func.coalesce(func.sum(allocation_rows.c.invalid_allocation_count), 0).label("invalid_allocation_count"),
                 )
                 .join(
                     Supplier,
@@ -129,9 +153,9 @@ class SupplierInvoiceRepository:
                     & (Supplier.id == SupplierInvoice.supplier_id),
                 )
                 .outerjoin(
-                    active_allocations,
-                    (active_allocations.c.organization_id == SupplierInvoice.organization_id)
-                    & (active_allocations.c.invoice_id == SupplierInvoice.id),
+                    allocation_rows,
+                    (allocation_rows.c.organization_id == SupplierInvoice.organization_id)
+                    & (allocation_rows.c.invoice_id == SupplierInvoice.id),
                 )
                 .where(
                     SupplierInvoice.organization_id == organization_id,
