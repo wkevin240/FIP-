@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from sqlalchemy import and_, case, func, literal, select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -159,7 +159,11 @@ class SupplierInvoiceRepository:
                 .where(
                     SupplierInvoice.organization_id == organization_id,
                     SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
-                    outstanding != 0,
+                    or_(
+                        outstanding != 0,
+                        func.coalesce(allocation_rows.c.invalid_allocation_count, literal(0)) > 0,
+                        allocated > SupplierInvoice.total_amount,
+                    ),
                 )
                 .group_by(SupplierInvoice.supplier_id, Supplier.legal_name, SupplierInvoice.currency_code)
                 .order_by(SupplierInvoice.supplier_id, SupplierInvoice.currency_code)
