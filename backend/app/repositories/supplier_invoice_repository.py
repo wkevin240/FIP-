@@ -73,7 +73,7 @@ class SupplierInvoiceRepository:
         return list(result.all())
 
     async def aggregate_approved_exposure_aging(self, organization_id: str, as_of_date: date) -> list[dict]:
-        """Aggregate net approved exposure and surface corrupt cross-supplier/currency allocations."""
+        """Aggregate net approved exposure and count each affected invoice once."""
         allocation_rows = (
             select(
                 SupplierPaymentAllocation.organization_id.label("organization_id"),
@@ -120,6 +120,7 @@ class SupplierInvoiceRepository:
             .subquery()
         )
         allocated = func.coalesce(allocation_rows.c.allocated_amount, literal(0))
+        invalid_allocations = func.coalesce(allocation_rows.c.invalid_allocation_count, literal(0))
         outstanding = SupplierInvoice.total_amount - allocated
         day_30 = as_of_date - timedelta(days=30)
         day_60 = as_of_date - timedelta(days=60)
@@ -141,9 +142,9 @@ class SupplierInvoiceRepository:
                     bucket(SupplierInvoice.due_date < day_90).label("overdue_90_plus_amount"),
                     func.sum(
                         case(
-                            (allocated > SupplierInvoice.total_amount, 1),
+                            ((allocated > SupplierInvoice.total_amount) | (invalid_allocations > 0), 1),
                             else_=0,
-                        ) + func.coalesce(allocation_rows.c.invalid_allocation_count, 0)
+                        )
                     ).label("overallocated_invoice_count"),
                 )
                 .join(
@@ -161,7 +162,7 @@ class SupplierInvoiceRepository:
                     SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
                     or_(
                         outstanding != 0,
-                        func.coalesce(allocation_rows.c.invalid_allocation_count, literal(0)) > 0,
+                        invalid_allocations > 0,
                         allocated > SupplierInvoice.total_amount,
                     ),
                 )
