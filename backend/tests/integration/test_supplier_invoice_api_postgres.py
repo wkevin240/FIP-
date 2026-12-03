@@ -5,6 +5,7 @@ from decimal import Decimal
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.api.dependencies import get_db
@@ -285,25 +286,34 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                     )
                 )
                 await session.flush()
-                session.add(
-                    SupplierPaymentAllocation(
-                        id="supplier-invoice-api-mismatched-allocation",
-                        organization_id=organization_id,
-                        payment_id="supplier-invoice-api-mismatched-payment",
-                        invoice_id=invoice_id,
-                        supplier_id=supplier_id,
-                        amount=Decimal("880.00"),
-                        idempotency_key="aging-mismatched-allocation-key",
-                        created_by=creator_id,
-                    )
-                )
-                await session.flush()
-                corrupted_aging = await client.get(
+                # PostgreSQL must reject the cross-supplier allocation at write time.
+                # Isolate the expected integrity violation in a savepoint so the
+                # surrounding API contract transaction remains usable.
+                with pytest.raises(IntegrityError):
+                    async with session.begin_nested():
+                        session.add(
+                            SupplierPaymentAllocation(
+                                id="supplier-invoice-api-mismatched-allocation",
+                                organization_id=organization_id,
+                                payment_id="supplier-invoice-api-mismatched-payment",
+                                invoice_id=invoice_id,
+                                supplier_id=supplier_id,
+                                amount=Decimal("880.00"),
+                                idempotency_key="aging-mismatched-allocation-key",
+                                created_by=creator_id,
+                            )
+                        )
+                        await session.flush()
+
+                # The rejected write must not poison the session or alter the
+                # valid 880.00 XAF exposure computed above.
+                after_rejected_write = await client.get(
                     "/api/v1/supplier-invoices/aging",
                     params={"as_of_date": "2026-10-20"},
                     headers={"Authorization": f"Bearer {approver_token}"},
                 )
-                assert corrupted_aging.status_code == 409, corrupted_aging.text
+                assert after_rejected_write.status_code == 200, after_rejected_write.text
+                assert after_rejected_write.json()["rows"] == rows
 
             audit_rows = list(
                 await session.scalars(
