@@ -114,6 +114,7 @@ class SupplierInvoiceRepository:
             )
             .where(
                 SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
                 SupplierPaymentReversal.id.is_(None),
             )
             .group_by(SupplierPaymentAllocation.organization_id, SupplierPaymentAllocation.invoice_id)
