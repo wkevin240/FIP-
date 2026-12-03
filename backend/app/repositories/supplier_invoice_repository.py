@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+from datetime import date, timedelta
+
+from sqlalchemy import and_, case, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.supplier import Supplier
 from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
+from app.models.supplier_payment import SupplierPayment, SupplierPaymentAllocation, SupplierPaymentReversal
 
 
 class SupplierInvoiceRepository:
@@ -67,6 +71,78 @@ class SupplierInvoiceRepository:
             .order_by(SupplierInvoice.supplier_id, SupplierInvoice.currency_code, SupplierInvoice.due_date, SupplierInvoice.id)
         )
         return list(result.all())
+
+    async def aggregate_approved_exposure_aging(self, organization_id: str, as_of_date: date) -> list[dict]:
+        """Aggregate net approved supplier exposure in PostgreSQL, bounded by supplier/currency."""
+        active_allocations = (
+            select(
+                SupplierPaymentAllocation.organization_id.label("organization_id"),
+                SupplierPaymentAllocation.invoice_id.label("invoice_id"),
+                func.sum(SupplierPaymentAllocation.amount).label("allocated_amount"),
+            )
+            .join(
+                SupplierPayment,
+                and_(
+                    SupplierPayment.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierPayment.id == SupplierPaymentAllocation.payment_id,
+                ),
+            )
+            .outerjoin(
+                SupplierPaymentReversal,
+                and_(
+                    SupplierPaymentReversal.organization_id == SupplierPayment.organization_id,
+                    SupplierPaymentReversal.payment_id == SupplierPayment.id,
+                ),
+            )
+            .where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentReversal.id.is_(None),
+            )
+            .group_by(SupplierPaymentAllocation.organization_id, SupplierPaymentAllocation.invoice_id)
+            .subquery()
+        )
+        allocated = func.coalesce(active_allocations.c.allocated_amount, literal(0))
+        outstanding = SupplierInvoice.total_amount - allocated
+        day_30 = as_of_date - timedelta(days=30)
+        day_60 = as_of_date - timedelta(days=60)
+        day_90 = as_of_date - timedelta(days=90)
+
+        def bucket(condition):
+            return func.coalesce(func.sum(case((condition, outstanding), else_=literal(0))), literal(0))
+
+        rows = (
+            await self.session.execute(
+                select(
+                    SupplierInvoice.supplier_id.label("supplier_id"),
+                    Supplier.legal_name.label("supplier_name"),
+                    SupplierInvoice.currency_code.label("currency_code"),
+                    bucket(SupplierInvoice.due_date >= as_of_date).label("current_amount"),
+                    bucket((SupplierInvoice.due_date < as_of_date) & (SupplierInvoice.due_date >= day_30)).label("overdue_1_30_amount"),
+                    bucket((SupplierInvoice.due_date < day_30) & (SupplierInvoice.due_date >= day_60)).label("overdue_31_60_amount"),
+                    bucket((SupplierInvoice.due_date < day_60) & (SupplierInvoice.due_date >= day_90)).label("overdue_61_90_amount"),
+                    bucket(SupplierInvoice.due_date < day_90).label("overdue_90_plus_amount"),
+                    func.sum(case((allocated > SupplierInvoice.total_amount, 1), else_=0)).label("overallocated_invoice_count"),
+                )
+                .join(
+                    Supplier,
+                    (Supplier.organization_id == SupplierInvoice.organization_id)
+                    & (Supplier.id == SupplierInvoice.supplier_id),
+                )
+                .outerjoin(
+                    active_allocations,
+                    (active_allocations.c.organization_id == SupplierInvoice.organization_id)
+                    & (active_allocations.c.invoice_id == SupplierInvoice.id),
+                )
+                .where(
+                    SupplierInvoice.organization_id == organization_id,
+                    SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
+                    outstanding != 0,
+                )
+                .group_by(SupplierInvoice.supplier_id, Supplier.legal_name, SupplierInvoice.currency_code)
+                .order_by(SupplierInvoice.supplier_id, SupplierInvoice.currency_code)
+            )
+        ).mappings().all()
+        return [dict(row) for row in rows]
 
     def add(self, invoice: SupplierInvoice) -> None:
         self.session.add(invoice)
