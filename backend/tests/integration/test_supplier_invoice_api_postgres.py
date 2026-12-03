@@ -111,6 +111,15 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         created_by=creator_id,
                         updated_by=creator_id,
                     ),
+                    Supplier(
+                        id="supplier-invoice-api-other-supplier",
+                        organization_id=organization_id,
+                        code="API-SUP-002",
+                        legal_name="Other API Contract Supplier",
+                        is_active=True,
+                        created_by=creator_id,
+                        updated_by=creator_id,
+                    ),
                 ]
             )
             await session.flush()
@@ -257,6 +266,44 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         "total_amount": "880.00",
                     }
                 ]
+
+                # A cross-supplier allocation that exactly settles the invoice must
+                # still be surfaced as an integrity error, not hidden by the zero
+                # outstanding-balance filter in the aggregate query.
+                session.add(
+                    SupplierPayment(
+                        id="supplier-invoice-api-mismatched-payment",
+                        organization_id=organization_id,
+                        supplier_id="supplier-invoice-api-other-supplier",
+                        payment_reference="AGING-MISMATCHED-001",
+                        payment_date=date(2026, 10, 19),
+                        currency_code="XAF",
+                        amount=Decimal("880.00"),
+                        payment_method="BANK_TRANSFER",
+                        idempotency_key="aging-mismatched-payment-key",
+                        created_by=creator_id,
+                    )
+                )
+                await session.flush()
+                session.add(
+                    SupplierPaymentAllocation(
+                        id="supplier-invoice-api-mismatched-allocation",
+                        organization_id=organization_id,
+                        payment_id="supplier-invoice-api-mismatched-payment",
+                        invoice_id=invoice_id,
+                        supplier_id=supplier_id,
+                        amount=Decimal("880.00"),
+                        idempotency_key="aging-mismatched-allocation-key",
+                        created_by=creator_id,
+                    )
+                )
+                await session.flush()
+                corrupted_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert corrupted_aging.status_code == 409, corrupted_aging.text
 
             audit_rows = list(
                 await session.scalars(
