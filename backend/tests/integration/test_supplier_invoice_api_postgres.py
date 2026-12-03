@@ -126,7 +126,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 "currency_code": "XAF",
                 "subtotal": "1000.00",
                 "tax_amount": "180.00",
-                "total_amount": "880.00",
+                "total_amount": "1180.00",
                 "description": "API contract integration proof",
             }
 
@@ -254,7 +254,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         "overdue_31_60_amount": "0.00",
                         "overdue_61_90_amount": "0.00",
                         "overdue_90_plus_amount": "0.00",
-                        "total_amount": "1180.00",
+                        "total_amount": "880.00",
                     }
                 ]
 
