@@ -233,6 +233,56 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 )
                 await session.flush()
 
+                # A separately approved invoice that is fully allocated must not
+                # contribute to any aging bucket, even when it is overdue.
+                settled_payload = {
+                    **payload,
+                    "invoice_number": "API-INV-SETTLED-001",
+                    "due_date": "2026-08-20",
+                    "subtotal": "500.00",
+                    "tax_amount": "0.00",
+                    "total_amount": "500.00",
+                }
+                settled_created = await client.post(
+                    "/api/v1/supplier-invoices/",
+                    json=settled_payload,
+                    headers={"Authorization": f"Bearer {creator_token}"},
+                )
+                assert settled_created.status_code == 201, settled_created.text
+                settled_invoice_id = settled_created.json()["id"]
+                settled_approved = await client.post(
+                    f"/api/v1/supplier-invoices/{settled_invoice_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert settled_approved.status_code == 200, settled_approved.text
+                session.add_all(
+                    [
+                        SupplierPayment(
+                            id="supplier-invoice-api-settled-payment",
+                            organization_id=organization_id,
+                            supplier_id=supplier_id,
+                            payment_reference="AGING-SETTLED-001",
+                            payment_date=date(2026, 10, 19),
+                            currency_code="XAF",
+                            amount=Decimal("500.00"),
+                            payment_method="BANK_TRANSFER",
+                            idempotency_key="aging-settled-payment-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentAllocation(
+                            id="supplier-invoice-api-settled-allocation",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-settled-payment",
+                            invoice_id=settled_invoice_id,
+                            supplier_id=supplier_id,
+                            amount=Decimal("500.00"),
+                            idempotency_key="aging-settled-allocation-key",
+                            created_by=creator_id,
+                        ),
+                    ]
+                )
+                await session.flush()
+
                 other_tenant_read = await client.get(
                     f"/api/v1/supplier-invoices/{invoice_id}",
                     headers={"Authorization": f"Bearer {other_tenant_token}"},
