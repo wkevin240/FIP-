@@ -10,7 +10,7 @@ For each approved invoice:
 
 `outstanding = invoice.total_amount - SUM(non-reversed payment allocations)`
 
-An allocation is excluded when its payment has a persisted reversal event. Allocations are grouped by organization and invoice before they are joined to invoices, preventing a payment's multiple allocation rows from multiplying invoice amounts.
+An allocation is excluded when its payment has a persisted reversal event. Allocations are grouped by organization and invoice before they are joined to invoices, preventing a payment's multiple allocation rows from multiplying invoice amounts. The query also verifies that the payment supplier, allocation supplier and invoice supplier agree, and that the payment and invoice currencies agree. A mismatch is treated as an integrity failure rather than silently netted into a supplier's exposure.
 
 The query scopes allocations and invoices to the requested organization. Supplier identity is joined on both organization and supplier ID. Currency remains part of the grouping key; amounts in different currencies are never added together or converted.
 
