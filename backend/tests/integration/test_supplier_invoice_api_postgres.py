@@ -374,6 +374,56 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 assert after_rejected_write.status_code == 200, after_rejected_write.text
                 assert after_rejected_write.json()["rows"] == rows
 
+
+                # A payment in another currency must not be allocated to the XAF
+                # invoice. Keep the expected database rejection inside a savepoint.
+                session.add(
+                    SupplierPayment(
+                        id="supplier-invoice-api-cross-currency-payment",
+                        organization_id=organization_id,
+                        supplier_id=supplier_id,
+                        payment_reference="AGING-CROSS-CURRENCY-001",
+                        payment_date=date(2026, 10, 19),
+                        currency_code="EUR",
+                        amount=Decimal("100.00"),
+                        payment_method="BANK_TRANSFER",
+                        idempotency_key="aging-cross-currency-payment-key",
+                        created_by=creator_id,
+                    )
+                )
+                await session.flush()
+                with pytest.raises(IntegrityError):
+                    async with session.begin_nested():
+                        session.add(
+                            SupplierPaymentAllocation(
+                                id="supplier-invoice-api-cross-currency-allocation",
+                                organization_id=organization_id,
+                                payment_id="supplier-invoice-api-cross-currency-payment",
+                                invoice_id=invoice_id,
+                                supplier_id=supplier_id,
+                                amount=Decimal("100.00"),
+                                idempotency_key="aging-cross-currency-allocation-key",
+                                created_by=creator_id,
+                            )
+                        )
+                        await session.flush()
+
+                rejected_currency_allocation = await session.scalar(
+                    select(SupplierPaymentAllocation.id).where(
+                        SupplierPaymentAllocation.organization_id == organization_id,
+                        SupplierPaymentAllocation.id == "supplier-invoice-api-cross-currency-allocation",
+                    )
+                )
+                assert rejected_currency_allocation is None
+
+                after_rejected_currency_write = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert after_rejected_currency_write.status_code == 200, after_rejected_currency_write.text
+                assert after_rejected_currency_write.json()["rows"] == rows
+
             audit_rows = list(
                 await session.scalars(
                     select(AuditLog)
