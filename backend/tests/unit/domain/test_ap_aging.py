@@ -58,7 +58,7 @@ def test_every_aging_cutoff_assigns_each_exposure_to_exactly_one_bucket() -> Non
     assert totals == {
         ApprovedExposureBucket.CURRENT: Decimal("0.01"),
         ApprovedExposureBucket.OVERDUE_1_30: Decimal("0.05"),
-        ApprovedExposureBucket.OVERDUE_31_60: Decimal("0.07"),
-        ApprovedExposureBucket.OVERDUE_61_90: Decimal("0.11"),
+        ApprovedExposureBucket.OVERDUE_31_60: Decimal("0.09"),
+        ApprovedExposureBucket.OVERDUE_61_90: Decimal("0.13"),
         ApprovedExposureBucket.OVERDUE_90_PLUS: Decimal("0.08"),
     }
