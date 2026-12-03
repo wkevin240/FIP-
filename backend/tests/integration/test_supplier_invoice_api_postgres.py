@@ -14,6 +14,11 @@ from app.models.audit.audit_log import AuditLog
 from app.models.membership import OrganizationMembership
 from app.models.organization import Organization
 from app.models.supplier import Supplier
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentReversal,
+)
 from app.models.user import User
 
 
@@ -120,7 +125,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 "currency_code": "XAF",
                 "subtotal": "1000.00",
                 "tax_amount": "180.00",
-                "total_amount": "1180.00",
+                "total_amount": "880.00",
                 "description": "API contract integration proof",
             }
 
@@ -156,11 +161,80 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 assert approved["approved_by"] == approver_id
                 assert Decimal(approved["total_amount"]) == Decimal("1180.00")
 
+                # Exercise the PostgreSQL aging aggregate with both active and reversed allocations.
+                # The reversed allocation remains in the append-only history but must not reduce exposure.
+                session.add_all(
+                    [
+                        SupplierPayment(
+                            id="supplier-invoice-api-active-payment",
+                            organization_id=organization_id,
+                            supplier_id=supplier_id,
+                            payment_reference="AGING-ACTIVE-001",
+                            payment_date=__import__("datetime").date(2026, 10, 18),
+                            currency_code="XAF",
+                            amount=Decimal("300.00"),
+                            payment_method="BANK_TRANSFER",
+                            idempotency_key="aging-active-payment-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentAllocation(
+                            id="supplier-invoice-api-active-allocation",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-active-payment",
+                            invoice_id=invoice_id,
+                            supplier_id=supplier_id,
+                            amount=Decimal("300.00"),
+                            idempotency_key="aging-active-allocation-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPayment(
+                            id="supplier-invoice-api-reversed-payment",
+                            organization_id=organization_id,
+                            supplier_id=supplier_id,
+                            payment_reference="AGING-REVERSED-001",
+                            payment_date=__import__("datetime").date(2026, 10, 19),
+                            currency_code="XAF",
+                            amount=Decimal("100.00"),
+                            payment_method="BANK_TRANSFER",
+                            idempotency_key="aging-reversed-payment-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentAllocation(
+                            id="supplier-invoice-api-reversed-allocation",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-reversed-payment",
+                            invoice_id=invoice_id,
+                            supplier_id=supplier_id,
+                            amount=Decimal("100.00"),
+                            idempotency_key="aging-reversed-allocation-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentReversal(
+                            id="supplier-invoice-api-payment-reversal",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-reversed-payment",
+                            idempotency_key="aging-reversal-key",
+                            reason="Integration contract reversal",
+                            reversed_by=approver_id,
+                            reversed_at=__import__("datetime").datetime(2026, 10, 20, tzinfo=__import__("datetime").timezone.utc),
+                        ),
+                    ]
+                )
+                await session.flush()
+
                 other_tenant_read = await client.get(
                     f"/api/v1/supplier-invoices/{invoice_id}",
                     headers={"Authorization": f"Bearer {other_tenant_token}"},
                 )
                 assert other_tenant_read.status_code == 404
+
+                other_tenant_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {other_tenant_token}"},
+                )
+                assert other_tenant_aging.status_code == 200, other_tenant_aging.text
+                assert other_tenant_aging.json()["rows"] == []
 
                 aging = await client.get(
                     "/api/v1/supplier-invoices/aging",
@@ -175,7 +249,7 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         "supplier_name": "API Contract Supplier",
                         "currency_code": "XAF",
                         "current_amount": "0.00",
-                        "overdue_1_30_amount": "1180.00",
+                        "overdue_1_30_amount": "880.00",
                         "overdue_31_60_amount": "0.00",
                         "overdue_61_90_amount": "0.00",
                         "overdue_90_plus_amount": "0.00",
