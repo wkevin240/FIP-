@@ -117,6 +117,27 @@ class SupplierPaymentAllocationResponse(BaseModel):
     organization_id: str
     payment_id: str
     invoice_id: str
+    invoice_number: str
+    invoice_date: date
+    due_date: date
+    currency_code: str
+    invoice_status: Literal["DRAFT", "APPROVED", "CANCELLED"]
+    supplier_id: str
+    amount: Decimal
+    idempotency_key: str
+    created_by: str
+    created_at: datetime | None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class SupplierPaymentAllocationCreatedResponse(BaseModel):
+    """Response for allocation creation, preserving the original ORM-backed contract."""
+
+    id: str
+    organization_id: str
+    payment_id: str
+    invoice_id: str
     supplier_id: str
     amount: Decimal
     idempotency_key: str

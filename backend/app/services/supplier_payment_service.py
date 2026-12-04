@@ -185,6 +185,104 @@ class SupplierPaymentService:
     async def get(self, organization_id: str, payment_id: str) -> dict:
         return await self._payment_response(organization_id, payment_id)
 
+    async def list_allocations(
+        self,
+        organization_id: str,
+        payment_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        # bool is an int subclass in Python, and numeric values such as 1.5
+        # can otherwise pass range checks before reaching SQLAlchemy. Reject
+        # non-integer inputs at the service boundary to avoid backend-dependent
+        # LIMIT/OFFSET coercion.
+        if (
+            type(limit) is not int
+            or type(offset) is not int
+            or limit < 1
+            or limit > 500
+            or offset < 0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="limit must be an integer between 1 and 500 and offset must be a non-negative integer",
+            )
+        statement = (
+            select(
+                SupplierPaymentAllocation,
+                SupplierInvoice.invoice_number,
+                SupplierInvoice.invoice_date,
+                SupplierInvoice.due_date,
+                SupplierInvoice.currency_code,
+                SupplierInvoice.status,
+            )
+            .join(
+                SupplierPayment,
+                and_(
+                    SupplierPayment.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierPayment.id == SupplierPaymentAllocation.payment_id,
+                ),
+            )
+            .outerjoin(
+                SupplierInvoice,
+                and_(
+                    SupplierInvoice.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierInvoice.id == SupplierPaymentAllocation.invoice_id,
+                ),
+            )
+            .where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentAllocation.payment_id == payment_id,
+            )
+            .order_by(
+                SupplierPaymentAllocation.created_at.asc(),
+                SupplierPaymentAllocation.id.asc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.session.execute(statement)).all()
+        # An inner join would silently hide an allocation whose invoice is
+        # missing or belongs to another tenant. Keep the allocation visible and
+        # fail closed instead of presenting an incomplete payment history.
+        if any(invoice_number is None for _, invoice_number, *_ in rows):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier payment allocation references an unavailable invoice",
+            )
+        if not rows:
+            payment_exists = await self.session.scalar(
+                select(SupplierPayment.id).where(
+                    SupplierPayment.organization_id == organization_id,
+                    SupplierPayment.id == payment_id,
+                )
+            )
+            if payment_exists is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Supplier payment not found",
+                )
+        return [
+            {
+                "id": allocation.id,
+                "organization_id": allocation.organization_id,
+                "payment_id": allocation.payment_id,
+                "invoice_id": allocation.invoice_id,
+                "supplier_id": allocation.supplier_id,
+                "amount": allocation.amount,
+                "idempotency_key": allocation.idempotency_key,
+                "created_by": allocation.created_by,
+                "created_at": allocation.created_at,
+                "invoice_number": invoice_number,
+                "invoice_date": invoice_date,
+                "due_date": due_date,
+                "currency_code": currency_code,
+                "invoice_status": invoice_status.value if hasattr(invoice_status, "value") else invoice_status,
+            }
+            for allocation, invoice_number, invoice_date, due_date, currency_code, invoice_status in rows
+        ]
+
     @staticmethod
     def _worklist_cursor_filters(
         supplier_id: str | None,

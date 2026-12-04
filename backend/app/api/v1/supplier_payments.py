@@ -16,6 +16,7 @@ from app.schemas.supplier_payment_reconciliation_status import (
 )
 from app.schemas.supplier_payment import (
     SupplierPaymentAllocationCreate,
+    SupplierPaymentAllocationCreatedResponse,
     SupplierPaymentAllocationResponse,
     SupplierPaymentCreate,
     SupplierPaymentBankReconciliationProposalCreate,
@@ -120,7 +121,7 @@ async def read_supplier_payment(
 
 @router.post(
     "/{payment_id}/allocations",
-    response_model=SupplierPaymentAllocationResponse,
+    response_model=SupplierPaymentAllocationCreatedResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def allocate_supplier_payment(
@@ -136,6 +137,22 @@ async def allocate_supplier_payment(
         payment_id,
         allocation_in,
         idempotency_key,
+    )
+
+
+@router.get(
+    "/{payment_id}/allocations",
+    response_model=list[SupplierPaymentAllocationResponse],
+)
+async def list_supplier_payment_allocations(
+    payment_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
+    service: SupplierPaymentService = Depends(get_supplier_payment_service),
+):
+    return await service.list_allocations(
+        tenant.organization_id, payment_id, limit=limit, offset=offset
     )
 
 
