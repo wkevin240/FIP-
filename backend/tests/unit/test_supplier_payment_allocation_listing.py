@@ -142,3 +142,36 @@ async def test_list_allocations_rejects_allocation_with_unavailable_invoice():
 
     assert exc.value.status_code == 409
     session.scalar.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_list_allocations_preserves_original_allocation_history_after_reversal():
+    allocation = SimpleNamespace(
+        id="allocation-before-reversal",
+        organization_id="org-1",
+        payment_id="payment-reversed",
+        invoice_id="invoice-1",
+        supplier_id="supplier-1",
+        amount=Decimal("40.00"),
+        idempotency_key="allocation-key",
+        created_by="actor-1",
+        created_at=None,
+    )
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [
+            (allocation, "INV-100", date(2026, 11, 1), date(2026, 12, 1), "XAF", "APPROVED"),
+        ])),
+        scalar=AsyncMock(),
+    )
+
+    result = await SupplierPaymentService(session).list_allocations(
+        "org-1", "payment-reversed"
+    )
+
+    # Reversal is an append-only event: it changes the payment's active status,
+    # not the historical fact that this allocation was recorded.
+    assert len(result) == 1
+    assert result[0]["id"] == "allocation-before-reversal"
+    assert result[0]["amount"] == Decimal("40.00")
+    statement = session.execute.await_args.args[0]
+    compiled_sql = str(statement.compile(compile_kwargs={"literal_binds": True}))
+    assert "supplier_payment_reversals" not in compiled_sql
