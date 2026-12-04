@@ -2734,8 +2734,8 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
                 created_by, updated_by, approved_by, approved_at
             ) VALUES (
                 :id, :organization_id, :supplier_id, :invoice_number, :invoice_date,
-                :due_date, 'XAF', 100.00, 0.00, 100.00, 'APPROVED',
-                :actor_id, :actor_id, :manager_id, NOW()
+                :due_date, 'XAF', 100.00, 0.00, 100.00, 'DRAFT',
+                :actor_id, :actor_id, NULL, NULL
             )
             """
         ),
@@ -2749,6 +2749,17 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             "actor_id": actor_id,
             "manager_id": manager_id,
         },
+    )
+    await session.execute(
+        text(
+            """
+            UPDATE supplier_invoices
+               SET status = 'APPROVED', approved_by = :manager_id, approved_at = NOW(),
+                   updated_by = :manager_id
+             WHERE organization_id = :organization_id AND id = :invoice_id
+            """
+        ),
+        {"manager_id": manager_id, "organization_id": organization_id, "invoice_id": invoice_id},
     )
     for account_id, code, account_type in (
         (payable_account_id, f"AP{suffix[:10].upper()}", "LIABILITY"),
@@ -2785,7 +2796,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             ) VALUES (
                 :id, NOW(), NOW(), :organization_id, :invoice_id, 1,
                 'XAF', 100.00, 0.00, 100.00, :payable_account_id, NULL,
-                'APPROVED', :idempotency_key, :request_hash, :actor_id, :manager_id, NOW()
+                'DRAFT', :idempotency_key, :request_hash, :actor_id, NULL, NULL
             )
             """
         ),
@@ -2818,6 +2829,16 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             "coding_id": coding_id,
             "account_id": expense_account_id,
         },
+    )
+    await session.execute(
+        text(
+            """
+            UPDATE supplier_invoice_accounting_codings
+               SET status = 'APPROVED', decided_by = :manager_id, decided_at = NOW()
+             WHERE organization_id = :organization_id AND id = :coding_id
+            """
+        ),
+        {"manager_id": manager_id, "organization_id": organization_id, "coding_id": coding_id},
     )
     await session.execute(
         text(
