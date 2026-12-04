@@ -87,13 +87,25 @@ async def test_list_allocations_applies_bounded_offset_pagination():
     assert statement._offset_clause.value == 50
 
 
+@pytest.mark.parametrize(
+    ("limit", "offset"),
+    [
+        (501, 0),
+        (0, 0),
+        (True, 0),
+        (1.5, 0),
+        (100, False),
+        (100, 2.5),
+        (100, -1),
+    ],
+)
 @pytest.mark.asyncio
-async def test_list_allocations_rejects_invalid_pagination_before_query():
+async def test_list_allocations_rejects_invalid_pagination_before_query(limit, offset):
     session = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock())
 
     with pytest.raises(HTTPException) as exc:
         await SupplierPaymentService(session).list_allocations(
-            "org-1", "payment-1", limit=501, offset=0
+            "org-1", "payment-1", limit=limit, offset=offset
         )
 
     assert exc.value.status_code == 422
