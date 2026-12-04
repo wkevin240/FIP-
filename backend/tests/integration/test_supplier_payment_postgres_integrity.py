@@ -12,7 +12,14 @@ from sqlalchemy import text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.schemas.supplier_payment import SupplierPaymentCreate, SupplierPaymentReverse, SupplierPaymentWorklistStatus
+from fastapi import HTTPException
+
+from app.schemas.supplier_payment import (
+    SupplierPaymentAllocationCreate,
+    SupplierPaymentCreate,
+    SupplierPaymentReverse,
+    SupplierPaymentWorklistStatus,
+)
 from app.models.supplier_payment import SupplierPaymentMethod
 from app.services.supplier_payment_service import SupplierPaymentService
 
@@ -3812,3 +3819,185 @@ async def test_supplier_reconciliation_events_and_ledger_links_obey_closed_perio
             "trg_00_supplier_payment_reconciliation_event_period_lock",
             "trg_00_supplier_payment_reconciliation_ledger_link_period_lock",
         }
+
+
+@pytest.mark.asyncio
+async def test_concurrent_distinct_supplier_payments_cannot_overallocate_one_invoice():
+    """Invoice row locking must serialize allocations from different payments."""
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    _require_cleanup_identity()
+
+    database_uri = (
+        f"postgresql+asyncpg://{os.getenv('POSTGRES_USER', 'fip_user')}"
+        f":{os.getenv('POSTGRES_PASSWORD', 'fip_password')}@{server}"
+        f":{os.getenv('POSTGRES_PORT', '5432')}/{os.getenv('POSTGRES_DB', 'fip_db')}"
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    suffix = uuid4().hex
+    organization_id = f"allocation-race-org-{suffix}"
+    actor_id = f"allocation-race-actor-{suffix}"
+    reviewer_id = f"allocation-race-reviewer-{suffix}"
+    supplier_id = f"allocation-race-supplier-{suffix}"
+    invoice_id = f"allocation-race-invoice-{suffix}"
+    payment_ids = [f"allocation-race-payment-{index}-{suffix}" for index in (1, 2)]
+    blocker = await _connection(admin=True)
+    tasks = []
+    barrier = asyncio.Event()
+    arrivals = 0
+
+    try:
+        await blocker.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id, f"Allocation race {suffix}",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE),
+                   ($3, $4, 'integration-only', TRUE, FALSE)
+            """,
+            actor_id, f"allocation-race-actor-{suffix}@example.test",
+            reviewer_id, f"allocation-race-reviewer-{suffix}@example.test",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, 'Allocation race supplier', TRUE, $4, $4)
+            """,
+            supplier_id, organization_id, f"R{suffix[:12].upper()}", actor_id,
+        )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_invoices (
+                id, organization_id, supplier_id, invoice_number,
+                invoice_date, due_date, currency_code, subtotal, tax_amount,
+                total_amount, status, created_by, updated_by, approved_by, approved_at
+            ) VALUES (
+                $1, $2, $3, $4, DATE '2026-11-01', DATE '2026-11-30',
+                'XAF', 100, 0, 100, 'APPROVED', $5, $5, $6, now()
+            )
+            """,
+            invoice_id, organization_id, supplier_id,
+            f"INV-RACE-{suffix}", actor_id, reviewer_id,
+        )
+        for index, payment_id in enumerate(payment_ids, start=1):
+            await blocker.execute(
+                """
+                INSERT INTO supplier_payments (
+                    id, organization_id, supplier_id, payment_reference, payment_date,
+                    currency_code, amount, payment_method, idempotency_key, created_by
+                ) VALUES ($1, $2, $3, $4, DATE '2026-11-20',
+                          'XAF', $5, 'BANK_TRANSFER', $6, $7)
+                """,
+                payment_id, organization_id, supplier_id,
+                f"RACE-PAY-{index}-{suffix}", "70.00" if index == 1 else "50.00",
+                f"race-payment-key-{index}-{suffix}", actor_id,
+            )
+
+        async def allocate(payment_id: str, amount: str, index: int):
+            nonlocal arrivals
+            async with sessions() as session:
+                pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                original_scalar = session.scalar
+                scalar_calls = 0
+
+                class FirstLookupBarrier:
+                    def __init__(self, wrapped):
+                        self._wrapped = wrapped
+
+                    async def scalar(self, statement, *args, **kwargs):
+                        nonlocal arrivals, scalar_calls
+                        result = await original_scalar(statement, *args, **kwargs)
+                        scalar_calls += 1
+                        if scalar_calls == 1:
+                            arrivals += 1
+                            if arrivals == 2:
+                                barrier.set()
+                            await asyncio.wait_for(barrier.wait(), timeout=10)
+                        return result
+
+                    def __getattr__(self, name):
+                        return getattr(self._wrapped, name)
+
+                service = SupplierPaymentService(FirstLookupBarrier(session))
+                try:
+                    allocation = await service.allocate(
+                        organization_id,
+                        actor_id,
+                        payment_id,
+                        SupplierPaymentAllocationCreate(
+                            invoice_id=invoice_id,
+                            amount=Decimal(amount),
+                        ),
+                        f"race-allocation-key-{index}-{suffix}",
+                    )
+                    return ("accepted", allocation.id, pid)
+                except HTTPException as exc:
+                    return ("rejected", exc.status_code, pid)
+
+        tasks = [
+            asyncio.create_task(allocate(payment_ids[0], "70.00", 1)),
+            asyncio.create_task(allocate(payment_ids[1], "50.00", 2)),
+        ]
+        outcomes = await asyncio.gather(*tasks)
+
+        assert outcomes[0][2] != outcomes[1][2], "allocations must use independent PostgreSQL backends"
+        assert sorted(outcome[0] for outcome in outcomes) == ["accepted", "rejected"]
+        rejected = next(outcome for outcome in outcomes if outcome[0] == "rejected")
+        assert rejected[1] == 422
+
+        persisted = await blocker.fetchrow(
+            """
+            SELECT count(*) AS allocation_count, COALESCE(sum(amount), 0) AS allocated
+              FROM supplier_payment_allocations
+             WHERE organization_id=$1 AND invoice_id=$2
+            """,
+            organization_id, invoice_id,
+        )
+        assert persisted["allocation_count"] == 1
+        assert Decimal(persisted["allocated"]) <= Decimal("100.00")
+        audit_count = await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+             WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_ALLOCATED'
+               AND request_id LIKE $2
+            """,
+            organization_id, f"race-allocation-key-%-{suffix}",
+        )
+        assert audit_count == 1
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await engine.dispose()
+        try:
+            await blocker.execute("SET session_replication_role = replica")
+            await blocker.execute(
+                "DELETE FROM audit_logs WHERE organization_id=$1 AND request_id LIKE $2",
+                organization_id, f"race-allocation-key-%-{suffix}",
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payment_allocations WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payments WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_invoices WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute("DELETE FROM suppliers WHERE organization_id=$1", organization_id)
+            await blocker.execute("DELETE FROM users WHERE id=ANY($1::text[])", [actor_id, reviewer_id])
+            await blocker.execute("DELETE FROM organizations WHERE id=$1", organization_id)
+        finally:
+            await blocker.execute("SET session_replication_role = origin")
+            await blocker.close()
