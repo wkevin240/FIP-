@@ -189,32 +189,71 @@ class SupplierPaymentService:
         self,
         organization_id: str,
         payment_id: str,
-    ) -> list[SupplierPaymentAllocation]:
-        payment_exists = await self.session.scalar(
-            select(SupplierPayment.id).where(
-                SupplierPayment.organization_id == organization_id,
-                SupplierPayment.id == payment_id,
+    ) -> list[dict]:
+        statement = (
+            select(
+                SupplierPaymentAllocation,
+                SupplierInvoice.invoice_number,
+                SupplierInvoice.invoice_date,
+                SupplierInvoice.due_date,
+                SupplierInvoice.currency_code,
+                SupplierInvoice.status,
+            )
+            .join(
+                SupplierPayment,
+                and_(
+                    SupplierPayment.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierPayment.id == SupplierPaymentAllocation.payment_id,
+                ),
+            )
+            .join(
+                SupplierInvoice,
+                and_(
+                    SupplierInvoice.organization_id == SupplierPaymentAllocation.organization_id,
+                    SupplierInvoice.id == SupplierPaymentAllocation.invoice_id,
+                ),
+            )
+            .where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentAllocation.payment_id == payment_id,
+            )
+            .order_by(
+                SupplierPaymentAllocation.created_at.asc(),
+                SupplierPaymentAllocation.id.asc(),
             )
         )
-        if payment_exists is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Supplier payment not found",
-            )
-
-        return list(
-            await self.session.scalars(
-                select(SupplierPaymentAllocation)
-                .where(
-                    SupplierPaymentAllocation.organization_id == organization_id,
-                    SupplierPaymentAllocation.payment_id == payment_id,
-                )
-                .order_by(
-                    SupplierPaymentAllocation.created_at.asc(),
-                    SupplierPaymentAllocation.id.asc(),
+        rows = (await self.session.execute(statement)).all()
+        if not rows:
+            payment_exists = await self.session.scalar(
+                select(SupplierPayment.id).where(
+                    SupplierPayment.organization_id == organization_id,
+                    SupplierPayment.id == payment_id,
                 )
             )
-        )
+            if payment_exists is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Supplier payment not found",
+                )
+        return [
+            {
+                "id": allocation.id,
+                "organization_id": allocation.organization_id,
+                "payment_id": allocation.payment_id,
+                "invoice_id": allocation.invoice_id,
+                "supplier_id": allocation.supplier_id,
+                "amount": allocation.amount,
+                "idempotency_key": allocation.idempotency_key,
+                "created_by": allocation.created_by,
+                "created_at": allocation.created_at,
+                "invoice_number": invoice_number,
+                "invoice_date": invoice_date,
+                "due_date": due_date,
+                "currency_code": currency_code,
+                "invoice_status": invoice_status.value if hasattr(invoice_status, "value") else invoice_status,
+            }
+            for allocation, invoice_number, invoice_date, due_date, currency_code, invoice_status in rows
+        ]
 
     @staticmethod
     def _worklist_cursor_filters(
