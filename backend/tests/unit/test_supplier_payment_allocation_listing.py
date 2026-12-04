@@ -1,3 +1,5 @@
+from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -8,32 +10,43 @@ from app.services.supplier_payment_service import SupplierPaymentService
 
 
 @pytest.mark.asyncio
-async def test_list_allocations_returns_only_payment_allocations_in_stable_order():
-    first = SimpleNamespace(id="allocation-a", payment_id="payment-1")
-    second = SimpleNamespace(id="allocation-b", payment_id="payment-1")
+async def test_list_allocations_includes_invoice_identity_and_stable_order():
+    first = SimpleNamespace(
+        id="allocation-a", organization_id="org-1", payment_id="payment-1",
+        invoice_id="invoice-a", supplier_id="supplier-1", amount=Decimal("25.00"),
+        idempotency_key="key-a", created_by="actor-a", created_at=None,
+    )
+    second = SimpleNamespace(
+        id="allocation-b", organization_id="org-1", payment_id="payment-1",
+        invoice_id="invoice-b", supplier_id="supplier-1", amount=Decimal("75.00"),
+        idempotency_key="key-b", created_by="actor-a", created_at=None,
+    )
     session = SimpleNamespace(
-        scalar=AsyncMock(return_value="payment-1"),
-        scalars=AsyncMock(return_value=[first, second]),
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [
+            (first, "INV-001", date(2026, 11, 1), date(2026, 12, 1), "XAF", "APPROVED"),
+            (second, "INV-002", date(2026, 11, 2), date(2026, 12, 2), "XAF", "APPROVED"),
+        ])),
+        scalar=AsyncMock(),
     )
 
     result = await SupplierPaymentService(session).list_allocations("org-1", "payment-1")
 
-    assert result == [first, second]
-    session.scalar.assert_awaited_once()
-    session.scalars.assert_awaited_once()
-    statement = session.scalars.await_args.args[0]
+    assert [item["invoice_number"] for item in result] == ["INV-001", "INV-002"]
+    assert result[0]["invoice_status"] == "APPROVED"
+    assert result[1]["currency_code"] == "XAF"
+    statement = session.execute.await_args.args[0]
     assert len(statement._order_by_clauses) == 2
 
 
 @pytest.mark.asyncio
 async def test_list_allocations_returns_not_found_for_payment_outside_tenant():
     session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
         scalar=AsyncMock(return_value=None),
-        scalars=AsyncMock(),
     )
 
     with pytest.raises(HTTPException) as exc:
         await SupplierPaymentService(session).list_allocations("org-1", "missing-payment")
 
     assert exc.value.status_code == 404
-    session.scalars.assert_not_awaited()
+    session.scalar.assert_awaited_once()
