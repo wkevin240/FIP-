@@ -2619,7 +2619,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
     row_hash = sha256(f"temporary canonical bank row {suffix}".encode("utf-8")).hexdigest()
 
     await session.execute(
-        text("INSERT INTO organizations (id, name, is_active) VALUES (:id, :name, TRUE)"),
+        text("INSERT INTO organizations (id, name, is_active, functional_currency_code) VALUES (:id, :name, TRUE, 'XAF')"),
         {"id": organization_id, "name": organization_id},
     )
     await session.execute(
