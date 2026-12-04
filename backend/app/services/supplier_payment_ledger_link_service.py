@@ -56,6 +56,23 @@ class SupplierPaymentLedgerLinkService:
         return value.value if isinstance(value, JournalEntryStatus) else str(value)
 
     @staticmethod
+    def _payable_debits_match(
+        expected: dict[str, Decimal],
+        ledger_rows: list[LedgerPosting],
+        bank_ledger_account_id: str,
+    ) -> bool:
+        actual: dict[str, Decimal] = {}
+        for posting in ledger_rows:
+            if posting.account_id == bank_ledger_account_id:
+                continue
+            debit = Decimal(posting.debit).quantize(CENT)
+            credit = Decimal(posting.credit).quantize(CENT)
+            if debit <= ZERO or credit != ZERO:
+                return False
+            actual[posting.account_id] = actual.get(posting.account_id, ZERO) + debit
+        return actual == expected
+
+    @staticmethod
     def _request_hash(
         organization_id: str,
         payment_id: str,
@@ -469,24 +486,16 @@ class SupplierPaymentLedgerLinkService:
                 "A supplier payment must be fully allocated before its bank debit can be linked to the ledger"
             )
 
-        actual_payable_debits: dict[str, Decimal] = {}
-        for posting in ledger_rows:
-            if posting.account_id == bank_account.ledger_account_id:
-                continue
-            debit = Decimal(posting.debit).quantize(CENT)
-            credit = Decimal(posting.credit).quantize(CENT)
-            if debit <= ZERO or credit != ZERO:
-                raise self._conflict(
-                    "Supplier-payment journal may only debit approved supplier payable accounts besides the bank credit"
-                )
-            actual_payable_debits[posting.account_id] = (
-                actual_payable_debits.get(posting.account_id, ZERO) + debit
+        if not self._payable_debits_match(
+            expected_payable_debits,
+            ledger_rows,
+            bank_account.ledger_account_id,
+        ):
+            raise self._conflict(
+                "Supplier-payment journal debits must match approved payable accounts without unrelated debit or credit lines"
             )
 
-        if actual_payable_debits != expected_payable_debits:
-            raise self._conflict(
-                "Posted journal debits do not match the approved payable accounts and amounts of the payment allocations"
-            )
+        # Exact account-level comparison is performed by the helper above.
 
         bank_lines = [posting for posting in ledger_rows if posting.account_id == bank_account.ledger_account_id]
         total_debit = sum((Decimal(posting.debit) for posting in ledger_rows), ZERO)
