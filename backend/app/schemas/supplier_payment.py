@@ -131,6 +131,22 @@ class SupplierPaymentAllocationResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class SupplierPaymentAllocationCreatedResponse(BaseModel):
+    """Response for allocation creation, preserving the original ORM-backed contract."""
+
+    id: str
+    organization_id: str
+    payment_id: str
+    invoice_id: str
+    supplier_id: str
+    amount: Decimal
+    idempotency_key: str
+    created_by: str
+    created_at: datetime | None
+
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
+
 class SupplierPaymentBankMatchCandidate(BaseModel):
     treasury_bank_account_id: str
     bank_name: str | None
