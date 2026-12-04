@@ -39,6 +39,19 @@ async def test_list_allocations_includes_invoice_identity_and_stable_order():
 
 
 @pytest.mark.asyncio
+async def test_list_allocations_returns_empty_list_for_existing_unallocated_payment():
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
+        scalar=AsyncMock(return_value="payment-1"),
+    )
+
+    result = await SupplierPaymentService(session).list_allocations("org-1", "payment-1")
+
+    assert result == []
+    session.scalar.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_list_allocations_returns_not_found_for_payment_outside_tenant():
     session = SimpleNamespace(
         execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
