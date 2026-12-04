@@ -193,10 +193,20 @@ class SupplierPaymentService:
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict]:
-        if limit < 1 or limit > 500 or offset < 0:
+        # bool is an int subclass in Python, and numeric values such as 1.5
+        # can otherwise pass range checks before reaching SQLAlchemy. Reject
+        # non-integer inputs at the service boundary to avoid backend-dependent
+        # LIMIT/OFFSET coercion.
+        if (
+            type(limit) is not int
+            or type(offset) is not int
+            or limit < 1
+            or limit > 500
+            or offset < 0
+        ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="limit must be between 1 and 500 and offset must not be negative",
+                detail="limit must be an integer between 1 and 500 and offset must be a non-negative integer",
             )
         statement = (
             select(
