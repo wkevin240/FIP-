@@ -621,6 +621,7 @@ class SupplierPaymentLedgerLinkService:
                 "bank_credit_matches_statement_amount": True,
                 "total_debit_matches_statement_amount": True,
                 "total_credit_matches_statement_amount": True,
+                "supplier_payable_debits_match_approved_allocations": True,
             },
         }
         evidence_json = json.dumps(
