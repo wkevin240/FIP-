@@ -3190,6 +3190,7 @@ async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requir
         assert repeated["id"] == link["id"]
         assert link["evidence"]["verification"]["source_sha256_verified"] is True
         assert link["evidence"]["verification"]["journal_lines_match_ledger_postings"] is True
+        assert link["evidence"]["verification"]["supplier_payable_debits_match_approved_allocations"] is True
 
         with pytest.raises(HTTPException) as same_confirmer_error:
             await service.link_posted_entry(
