@@ -185,6 +185,37 @@ class SupplierPaymentService:
     async def get(self, organization_id: str, payment_id: str) -> dict:
         return await self._payment_response(organization_id, payment_id)
 
+    async def list_allocations(
+        self,
+        organization_id: str,
+        payment_id: str,
+    ) -> list[SupplierPaymentAllocation]:
+        payment_exists = await self.session.scalar(
+            select(SupplierPayment.id).where(
+                SupplierPayment.organization_id == organization_id,
+                SupplierPayment.id == payment_id,
+            )
+        )
+        if payment_exists is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Supplier payment not found",
+            )
+
+        return list(
+            await self.session.scalars(
+                select(SupplierPaymentAllocation)
+                .where(
+                    SupplierPaymentAllocation.organization_id == organization_id,
+                    SupplierPaymentAllocation.payment_id == payment_id,
+                )
+                .order_by(
+                    SupplierPaymentAllocation.created_at.asc(),
+                    SupplierPaymentAllocation.id.asc(),
+                )
+            )
+        )
+
     @staticmethod
     def _worklist_cursor_filters(
         supplier_id: str | None,
