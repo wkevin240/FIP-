@@ -12,11 +12,15 @@ from sqlalchemy.orm import selectinload, undefer
 
 from app.services.accounting.fiscal_period_mutation_guard import lock_open_fiscal_periods_for_dates
 from app.audit.audit_context import AuditContext
+from app.models.accounting.account import Account
 from app.models.accounting.fiscal_period import FiscalPeriod
 from app.models.accounting.journal_entry import JournalEntry, JournalEntryStatus
 from app.models.accounting.ledger_posting import LedgerPosting
+from app.models.supplier_invoice import SupplierInvoice, SupplierInvoiceStatus
+from app.models.supplier_invoice_accounting_coding import SupplierInvoiceAccountingCoding
 from app.models.supplier_payment import (
     SupplierPayment,
+    SupplierPaymentAllocation,
     SupplierPaymentMethod,
     SupplierPaymentReversal,
 )
@@ -395,6 +399,94 @@ class SupplierPaymentLedgerLinkService:
                 or Decimal(posting.credit) != Decimal(line.credit)
             ):
                 raise self._conflict("Ledger postings do not reproduce the posted journal-entry lines")
+
+        # The bank credit alone is not sufficient evidence that this is the
+        # accounting entry for this supplier payment. Its debit side must
+        # reproduce the approved payable accounts of the invoices actually
+        # settled by the payment allocations.
+        allocation_rows = (
+            await self.session.execute(
+                select(
+                    SupplierPaymentAllocation,
+                    SupplierInvoice.status,
+                    SupplierInvoiceAccountingCoding.payable_account_id,
+                    SupplierInvoiceAccountingCoding.currency_code_snapshot,
+                    Account.is_active,
+                )
+                .join(
+                    SupplierInvoice,
+                    (SupplierInvoice.organization_id == SupplierPaymentAllocation.organization_id)
+                    & (SupplierInvoice.id == SupplierPaymentAllocation.invoice_id),
+                )
+                .join(
+                    SupplierInvoiceAccountingCoding,
+                    (SupplierInvoiceAccountingCoding.organization_id == SupplierPaymentAllocation.organization_id)
+                    & (SupplierInvoiceAccountingCoding.invoice_id == SupplierPaymentAllocation.invoice_id)
+                    & (SupplierInvoiceAccountingCoding.status == "APPROVED"),
+                )
+                .join(
+                    Account,
+                    (Account.organization_id == SupplierInvoiceAccountingCoding.organization_id)
+                    & (Account.id == SupplierInvoiceAccountingCoding.payable_account_id),
+                )
+                .where(
+                    SupplierPaymentAllocation.organization_id == organization_id,
+                    SupplierPaymentAllocation.payment_id == payment_id,
+                )
+                .order_by(SupplierPaymentAllocation.id)
+            )
+        ).all()
+        allocation_count = await self.session.scalar(
+            select(func.count(SupplierPaymentAllocation.id)).where(
+                SupplierPaymentAllocation.organization_id == organization_id,
+                SupplierPaymentAllocation.payment_id == payment_id,
+            )
+        )
+        if not allocation_rows or len(allocation_rows) != allocation_count:
+            raise self._conflict(
+                "Every supplier-payment allocation must reference an invoice with approved accounting coding"
+            )
+
+        allocated_total = ZERO
+        expected_payable_debits: dict[str, Decimal] = {}
+        for allocation, invoice_status, payable_account_id, coding_currency, account_active in allocation_rows:
+            allocation_amount = Decimal(allocation.amount).quantize(CENT)
+            if (
+                invoice_status != SupplierInvoiceStatus.APPROVED
+                or coding_currency != payment.currency_code
+                or not account_active
+            ):
+                raise self._conflict(
+                    "Supplier-payment allocations require approved invoices and active, currency-consistent payable coding"
+                )
+            allocated_total += allocation_amount
+            expected_payable_debits[payable_account_id] = (
+                expected_payable_debits.get(payable_account_id, ZERO) + allocation_amount
+            )
+
+        if allocated_total != Decimal(payment.amount).quantize(CENT):
+            raise self._conflict(
+                "A supplier payment must be fully allocated before its bank debit can be linked to the ledger"
+            )
+
+        actual_payable_debits: dict[str, Decimal] = {}
+        for posting in ledger_rows:
+            if posting.account_id == bank_account.ledger_account_id:
+                continue
+            debit = Decimal(posting.debit).quantize(CENT)
+            credit = Decimal(posting.credit).quantize(CENT)
+            if debit <= ZERO or credit != ZERO:
+                raise self._conflict(
+                    "Supplier-payment journal may only debit approved supplier payable accounts besides the bank credit"
+                )
+            actual_payable_debits[posting.account_id] = (
+                actual_payable_debits.get(posting.account_id, ZERO) + debit
+            )
+
+        if actual_payable_debits != expected_payable_debits:
+            raise self._conflict(
+                "Posted journal debits do not match the approved payable accounts and amounts of the payment allocations"
+            )
 
         bank_lines = [posting for posting in ledger_rows if posting.account_id == bank_account.ledger_account_id]
         total_debit = sum((Decimal(posting.debit) for posting in ledger_rows), ZERO)
