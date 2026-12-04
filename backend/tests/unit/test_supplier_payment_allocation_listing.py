@@ -37,6 +37,11 @@ async def test_list_allocations_includes_invoice_identity_and_stable_order():
     statement = session.execute.await_args.args[0]
     assert len(statement._order_by_clauses) == 2
 
+    # Both joins must be tenant-scoped, not merely the outer allocation filter.
+    compiled_sql = str(statement.compile(compile_kwargs={"literal_binds": True}))
+    assert "supplier_payments.organization_id = supplier_payment_allocations.organization_id" in compiled_sql
+    assert "supplier_invoices.organization_id = supplier_payment_allocations.organization_id" in compiled_sql
+
 
 @pytest.mark.asyncio
 async def test_list_allocations_returns_empty_list_for_existing_unallocated_payment():
