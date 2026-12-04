@@ -145,10 +145,14 @@ async def allocate_supplier_payment(
 )
 async def list_supplier_payment_allocations(
     payment_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
     service: SupplierPaymentService = Depends(get_supplier_payment_service),
 ):
-    return await service.list_allocations(tenant.organization_id, payment_id)
+    return await service.list_allocations(
+        tenant.organization_id, payment_id, limit=limit, offset=offset
+    )
 
 
 @router.get(
