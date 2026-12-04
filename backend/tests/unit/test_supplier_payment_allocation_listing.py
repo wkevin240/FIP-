@@ -99,3 +99,24 @@ async def test_list_allocations_rejects_invalid_pagination_before_query():
     assert exc.value.status_code == 422
     session.execute.assert_not_awaited()
     session.scalar.assert_not_awaited()
+
+
+def test_allocation_creation_response_preserves_orm_attribute_contract():
+    from app.schemas.supplier_payment import SupplierPaymentAllocationCreatedResponse
+
+    allocation = SimpleNamespace(
+        id="allocation-1",
+        organization_id="org-1",
+        payment_id="payment-1",
+        invoice_id="invoice-1",
+        supplier_id="supplier-1",
+        amount=Decimal("10.00"),
+        idempotency_key="allocation-key",
+        created_by="actor-1",
+        created_at=None,
+    )
+
+    response = SupplierPaymentAllocationCreatedResponse.model_validate(allocation)
+
+    assert response.id == "allocation-1"
+    assert response.amount == Decimal("10.00")
