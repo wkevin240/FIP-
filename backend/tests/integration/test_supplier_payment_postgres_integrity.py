@@ -2834,11 +2834,11 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
         text(
             """
             UPDATE supplier_invoice_accounting_codings
-               SET status = 'APPROVED', decided_by = :manager_id, decided_at = NOW()
+               SET status = 'APPROVED', decided_by = :reviewer_id, decided_at = NOW()
              WHERE organization_id = :organization_id AND id = :coding_id
             """
         ),
-        {"manager_id": manager_id, "organization_id": organization_id, "coding_id": coding_id},
+        {"reviewer_id": reviewer_id, "organization_id": organization_id, "coding_id": coding_id},
     )
     await session.execute(
         text(
