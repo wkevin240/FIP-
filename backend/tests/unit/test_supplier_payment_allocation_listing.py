@@ -120,3 +120,25 @@ def test_allocation_creation_response_preserves_orm_attribute_contract():
 
     assert response.id == "allocation-1"
     assert response.amount == Decimal("10.00")
+
+
+@pytest.mark.asyncio
+async def test_list_allocations_rejects_allocation_with_unavailable_invoice():
+    allocation = SimpleNamespace(
+        id="allocation-orphan", organization_id="org-1", payment_id="payment-1",
+        invoice_id="invoice-hidden", supplier_id="supplier-1",
+        amount=Decimal("10.00"), idempotency_key="key-orphan",
+        created_by="actor-a", created_at=None,
+    )
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [
+            (allocation, None, None, None, None, None),
+        ])),
+        scalar=AsyncMock(),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await SupplierPaymentService(session).list_allocations("org-1", "payment-1")
+
+    assert exc.value.status_code == 409
+    session.scalar.assert_not_awaited()
