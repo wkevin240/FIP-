@@ -214,7 +214,7 @@ class SupplierPaymentService:
                     SupplierPayment.id == SupplierPaymentAllocation.payment_id,
                 ),
             )
-            .join(
+            .outerjoin(
                 SupplierInvoice,
                 and_(
                     SupplierInvoice.organization_id == SupplierPaymentAllocation.organization_id,
@@ -233,6 +233,14 @@ class SupplierPaymentService:
             .offset(offset)
         )
         rows = (await self.session.execute(statement)).all()
+        # An inner join would silently hide an allocation whose invoice is
+        # missing or belongs to another tenant. Keep the allocation visible and
+        # fail closed instead of presenting an incomplete payment history.
+        if any(invoice_number is None for _, invoice_number, *_ in rows):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier payment allocation references an unavailable invoice",
+            )
         if not rows:
             payment_exists = await self.session.scalar(
                 select(SupplierPayment.id).where(
