@@ -2796,7 +2796,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             ) VALUES (
                 :id, NOW(), NOW(), :organization_id, :invoice_id, 1,
                 'XAF', 100.00, 0.00, 100.00, :payable_account_id, NULL,
-                'DRAFT', :idempotency_key, :request_hash, :actor_id, NULL, NULL
+                'DRAFT', :idempotency_key, :request_hash, :requester_id, NULL, NULL
             )
             """
         ),
@@ -2807,7 +2807,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             "payable_account_id": payable_account_id,
             "idempotency_key": f"ap-ledger-link-coding-{suffix}",
             "request_hash": sha256(f"ap-ledger-link-coding-{suffix}".encode()).hexdigest(),
-            "actor_id": actor_id,
+            "requester_id": requester_id,
             "manager_id": manager_id,
         },
     )
