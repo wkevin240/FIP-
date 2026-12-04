@@ -16,6 +16,7 @@ from app.schemas.supplier_payment_reconciliation_status import (
 )
 from app.schemas.supplier_payment import (
     SupplierPaymentAllocationCreate,
+    SupplierPaymentAllocationCreatedResponse,
     SupplierPaymentAllocationResponse,
     SupplierPaymentCreate,
     SupplierPaymentBankReconciliationProposalCreate,
@@ -120,7 +121,7 @@ async def read_supplier_payment(
 
 @router.post(
     "/{payment_id}/allocations",
-    response_model=SupplierPaymentAllocationResponse,
+    response_model=SupplierPaymentAllocationCreatedResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def allocate_supplier_payment(
