@@ -189,7 +189,15 @@ class SupplierPaymentService:
         self,
         organization_id: str,
         payment_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
     ) -> list[dict]:
+        if limit < 1 or limit > 500 or offset < 0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="limit must be between 1 and 500 and offset must not be negative",
+            )
         statement = (
             select(
                 SupplierPaymentAllocation,
@@ -221,6 +229,8 @@ class SupplierPaymentService:
                 SupplierPaymentAllocation.created_at.asc(),
                 SupplierPaymentAllocation.id.asc(),
             )
+            .limit(limit)
+            .offset(offset)
         )
         rows = (await self.session.execute(statement)).all()
         if not rows:
