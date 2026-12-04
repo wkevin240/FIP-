@@ -495,6 +495,70 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 ) == Decimal("8.00")
 
 
+                # A valid invoice in another currency must produce a separate
+                # supplier/currency row; the report must never combine XAF and EUR.
+                eur_payload = {
+                    **payload,
+                    "invoice_number": "API-AGING-EUR-001",
+                    "invoice_date": "2026-10-01",
+                    "due_date": "2026-10-20",
+                    "currency_code": "EUR",
+                    "subtotal": "25.00",
+                    "tax_amount": "0.00",
+                    "total_amount": "25.00",
+                }
+                eur_created = await client.post(
+                    "/api/v1/supplier-invoices/",
+                    json=eur_payload,
+                    headers={"Authorization": f"Bearer {creator_token}"},
+                )
+                assert eur_created.status_code == 201, eur_created.text
+                eur_invoice_id = eur_created.json()["id"]
+                eur_approved = await client.post(
+                    f"/api/v1/supplier-invoices/{eur_invoice_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert eur_approved.status_code == 200, eur_approved.text
+
+                multi_currency_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert multi_currency_aging.status_code == 200, multi_currency_aging.text
+                multi_currency_rows = multi_currency_aging.json()["rows"]
+                eur_rows = [
+                    row for row in multi_currency_rows
+                    if row["supplier_id"] == supplier_id and row["currency_code"] == "EUR"
+                ]
+                xaf_rows = [
+                    row for row in multi_currency_rows
+                    if row["supplier_id"] == supplier_id and row["currency_code"] == "XAF"
+                ]
+                assert eur_rows == [{
+                    "supplier_id": supplier_id,
+                    "supplier_name": "API Contract Supplier",
+                    "currency_code": "EUR",
+                    "current_amount": "25.00",
+                    "overdue_1_30_amount": "0.00",
+                    "overdue_31_60_amount": "0.00",
+                    "overdue_61_90_amount": "0.00",
+                    "overdue_90_plus_amount": "0.00",
+                    "total_amount": "25.00",
+                }]
+                assert xaf_rows == [{
+                    "supplier_id": supplier_id,
+                    "supplier_name": "API Contract Supplier",
+                    "currency_code": "XAF",
+                    "current_amount": "0.00",
+                    "overdue_1_30_amount": "880.00",
+                    "overdue_31_60_amount": "0.00",
+                    "overdue_61_90_amount": "0.00",
+                    "overdue_90_plus_amount": "0.00",
+                    "total_amount": "880.00",
+                }]
+
+
             audit_rows = list(
                 await session.scalars(
                     select(AuditLog)
