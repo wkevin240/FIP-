@@ -68,3 +68,34 @@ async def test_list_allocations_returns_not_found_for_payment_outside_tenant():
 
     assert exc.value.status_code == 404
     session.scalar.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_list_allocations_applies_bounded_offset_pagination():
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
+        scalar=AsyncMock(return_value="payment-1"),
+    )
+
+    result = await SupplierPaymentService(session).list_allocations(
+        "org-1", "payment-1", limit=25, offset=50
+    )
+
+    assert result == []
+    statement = session.execute.await_args.args[0]
+    assert statement._limit_clause.value == 25
+    assert statement._offset_clause.value == 50
+
+
+@pytest.mark.asyncio
+async def test_list_allocations_rejects_invalid_pagination_before_query():
+    session = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock())
+
+    with pytest.raises(HTTPException) as exc:
+        await SupplierPaymentService(session).list_allocations(
+            "org-1", "payment-1", limit=501, offset=0
+        )
+
+    assert exc.value.status_code == 422
+    session.execute.assert_not_awaited()
+    session.scalar.assert_not_awaited()
