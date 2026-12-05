@@ -16,6 +16,7 @@ from scripts.benchmark_ap_aging import (  # noqa: E402
     benchmark_url,
     validate_benchmark_database_name,
     validate_connected_benchmark_database,
+    validate_read_only_transaction_status,
 )
 
 
@@ -71,3 +72,13 @@ def test_benchmark_url_rejects_non_benchmark_database(monkeypatch: pytest.Monkey
     )
     with pytest.raises(RuntimeError, match="must end with"):
         benchmark_url()
+
+
+def test_read_only_transaction_status_accepts_postgresql_confirmation() -> None:
+    assert validate_read_only_transaction_status("on") == "on"
+
+
+def test_read_only_transaction_status_rejects_unconfirmed_or_writable_transaction() -> None:
+    for status in (None, "off", "true"):
+        with pytest.raises(RuntimeError, match="read-only transaction"):
+            validate_read_only_transaction_status(status)
