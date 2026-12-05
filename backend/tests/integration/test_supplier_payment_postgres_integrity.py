@@ -2619,7 +2619,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
     row_hash = sha256(f"temporary canonical bank row {suffix}".encode("utf-8")).hexdigest()
 
     await session.execute(
-        text("INSERT INTO organizations (id, name, is_active) VALUES (:id, :name, TRUE)"),
+        text("INSERT INTO organizations (id, name, is_active, functional_currency_code) VALUES (:id, :name, TRUE, 'XAF')"),
         {"id": organization_id, "name": organization_id},
     )
     await session.execute(
@@ -2721,6 +2721,125 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             "actor_id": actor_id,
         },
     )
+    invoice_id = f"ap-ledger-link-invoice-{suffix}"
+    payable_account_id = f"ap-ledger-link-payable-{suffix}"
+    expense_account_id = f"ap-ledger-link-expense-{suffix}"
+    coding_id = f"ap-ledger-link-coding-{suffix}"
+    await session.execute(
+        text(
+            """
+            INSERT INTO supplier_invoices (
+                id, organization_id, supplier_id, invoice_number, invoice_date, due_date,
+                currency_code, subtotal, tax_amount, total_amount, status,
+                created_by, updated_by, approved_by, approved_at
+            ) VALUES (
+                :id, :organization_id, :supplier_id, :invoice_number, :invoice_date,
+                :due_date, 'XAF', 100.00, 0.00, 100.00, 'DRAFT',
+                :actor_id, :actor_id, NULL, NULL
+            )
+            """
+        ),
+        {
+            "id": invoice_id,
+            "organization_id": organization_id,
+            "supplier_id": supplier_id,
+            "invoice_number": f"INV-{suffix[:16].upper()}",
+            "invoice_date": payment_date,
+            "due_date": payment_date,
+            "actor_id": actor_id,
+            "manager_id": manager_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            UPDATE supplier_invoices
+               SET status = 'APPROVED', approved_by = :manager_id, approved_at = NOW(),
+                   updated_by = :manager_id
+             WHERE organization_id = :organization_id AND id = :invoice_id
+            """
+        ),
+        {"manager_id": manager_id, "organization_id": organization_id, "invoice_id": invoice_id},
+    )
+    for account_id, code, account_type in (
+        (payable_account_id, f"AP{suffix[:10].upper()}", "LIABILITY"),
+        (expense_account_id, f"EX{suffix[:10].upper()}", "EXPENSE"),
+    ):
+        await session.execute(
+            text(
+                """
+                INSERT INTO accounts (
+                    id, organization_id, code, name, is_active, account_type,
+                    level, path, created_at, updated_at
+                ) VALUES (
+                    :id, :organization_id, :code, :code, TRUE, :account_type,
+                    1, :path, NOW(), NOW()
+                )
+                """
+            ),
+            {
+                "id": account_id,
+                "organization_id": organization_id,
+                "code": code,
+                "account_type": account_type,
+                "path": f"/TEST/AP-LEDGER-LINK/{code}/",
+            },
+        )
+    await session.execute(
+        text(
+            """
+            INSERT INTO supplier_invoice_accounting_codings (
+                id, created_at, updated_at, organization_id, invoice_id, version,
+                currency_code_snapshot, subtotal_snapshot, tax_amount_snapshot,
+                total_amount_snapshot, payable_account_id, tax_component_account_id,
+                status, idempotency_key, request_hash, created_by, decided_by, decided_at
+            ) VALUES (
+                :id, NOW(), NOW(), :organization_id, :invoice_id, 1,
+                'XAF', 100.00, 0.00, 100.00, :payable_account_id, NULL,
+                'DRAFT', :idempotency_key, :request_hash, :requester_id, NULL, NULL
+            )
+            """
+        ),
+        {
+            "id": coding_id,
+            "organization_id": organization_id,
+            "invoice_id": invoice_id,
+            "payable_account_id": payable_account_id,
+            "idempotency_key": f"ap-ledger-link-coding-{suffix}",
+            "request_hash": sha256(f"ap-ledger-link-coding-{suffix}".encode()).hexdigest(),
+            "requester_id": requester_id,
+            "manager_id": manager_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO supplier_invoice_accounting_coding_lines (
+                id, created_at, updated_at, organization_id, coding_id,
+                line_number, account_id, amount, description
+            ) VALUES (
+                :id, NOW(), NOW(), :organization_id, :coding_id,
+                1, :account_id, 100.00, 'Integration fixture expense allocation'
+            )
+            """
+        ),
+        {
+            "id": f"ap-ledger-link-coding-line-{suffix}",
+            "organization_id": organization_id,
+            "coding_id": coding_id,
+            "account_id": expense_account_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            UPDATE supplier_invoice_accounting_codings
+               SET status = 'APPROVED', decided_by = :reviewer_id, decided_at = NOW()
+             WHERE organization_id = :organization_id AND id = :coding_id
+            """
+        ),
+        {"reviewer_id": reviewer_id, "organization_id": organization_id, "coding_id": coding_id},
+    )
     await session.execute(
         text(
             """
@@ -2740,6 +2859,28 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
             "payment_reference": payment_reference,
             "payment_date": payment_date,
             "idempotency_key": f"ap-ledger-link-payment-key-{suffix}",
+            "actor_id": actor_id,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO supplier_payment_allocations (
+                id, organization_id, payment_id, invoice_id, supplier_id,
+                amount, idempotency_key, created_by
+            ) VALUES (
+                :id, :organization_id, :payment_id, :invoice_id, :supplier_id,
+                100.00, :idempotency_key, :actor_id
+            )
+            """
+        ),
+        {
+            "id": f"ap-ledger-link-allocation-{suffix}",
+            "organization_id": organization_id,
+            "payment_id": payment_id,
+            "invoice_id": invoice_id,
+            "supplier_id": supplier_id,
+            "idempotency_key": f"ap-ledger-link-allocation-key-{suffix}",
             "actor_id": actor_id,
         },
     )
@@ -2825,6 +2966,7 @@ async def _create_supplier_ledger_link_fixture(session, suffix: str) -> dict:
         "supplier_id": supplier_id,
         "bank_account_id": bank_account_id,
         "bank_ledger_account_id": bank_ledger_account_id,
+        "payable_account_id": payable_account_id,
         "payment_id": payment_id,
         "payment_reference": payment_reference,
         "bank_transaction_id": transaction_id,
@@ -2849,7 +2991,7 @@ async def _create_supplier_ledger_link_journal_entry(
     amount = Decimal("100.00") if amount is None else Decimal(amount)
     fiscal_year_id = f"ap-ledger-link-year-{fixture['organization_id']}"
     fiscal_period_id = f"ap-ledger-link-period-{fixture['organization_id']}"
-    counterpart_account_id = f"ap-ledger-link-counterpart-{suffix}"
+    counterpart_account_id = fixture["payable_account_id"]
 
     from sqlalchemy import text
 
@@ -2893,26 +3035,6 @@ async def _create_supplier_ledger_link_journal_entry(
                 "org": fixture["organization_id"],
             },
         )
-    await session.execute(
-        text(
-            """
-            INSERT INTO accounts (
-                id, organization_id, code, name, is_active,
-                account_type, level, path, created_at, updated_at
-            ) VALUES (
-                :id, :org, :code, 'Temporary supplier payment counterpart',
-                TRUE, 'LIABILITY', 1, :path, NOW(), NOW()
-            )
-            """
-        ),
-        {
-            "id": counterpart_account_id,
-            "org": fixture["organization_id"],
-            "code": f"CP{suffix[-10:].upper()}",
-            "path": f"/TEST/AP-LEDGER-LINK/COUNTERPART/{suffix}/",
-        },
-    )
-
     if bank_credit:
         lines = [
             JournalEntryLineCreate(
@@ -3068,6 +3190,7 @@ async def test_supplier_payment_ledger_link_is_idempotent_append_only_and_requir
         assert repeated["id"] == link["id"]
         assert link["evidence"]["verification"]["source_sha256_verified"] is True
         assert link["evidence"]["verification"]["journal_lines_match_ledger_postings"] is True
+        assert link["evidence"]["verification"]["supplier_payable_debits_match_approved_allocations"] is True
 
         with pytest.raises(HTTPException) as same_confirmer_error:
             await service.link_posted_entry(
