@@ -70,22 +70,27 @@ Do not add an index solely because a plan contains a sequential scan. Do not opt
 
 ## Behavioral evidence inventory
 
-The current PostgreSQL API contract in `backend/tests/integration/test_supplier_invoice_api_postgres.py` exercises the aggregate against a real PostgreSQL session and currently demonstrates:
-- an active allocation reduces invoice exposure;
-- an allocation whose payment has a reversal row remains in history but does not reduce exposure;
-- a fully allocated approved invoice is omitted from the exposure result;
-- a different organization receives no rows for the same report request;
-- the database rejects cross-supplier and cross-currency allocation attempts.
+The PostgreSQL API contract in `backend/tests/integration/test_supplier_invoice_api_postgres.py` exercises the aggregate using a real PostgreSQL-backed application session. Its current assertions cover:
+
+| Behavior | Existing evidence |
+|---|---|
+| Active allocation reduces exposure | Exact aggregate response asserts the net amount |
+| Reversed payment does not reduce exposure | Reversal row and retained allocation are included; exact response remains net of active allocations only |
+| Fully allocated approved invoice | A settled invoice is created, approved and allocated; it is absent from the aging result |
+| Organization isolation | A second organization receives an empty aging result |
+| Cross-supplier allocation | PostgreSQL rejects the attempted allocation in a savepoint |
+| Cross-currency allocation | PostgreSQL rejects the attempted allocation in a savepoint |
+| Eight due-date boundary points | Due today, 1, 30, 31, 60, 61, 90 and 91 days overdue are created and checked against exact bucket totals |
+| Multiple currencies for one supplier | Exact XAF and EUR rows and totals are asserted separately |
 
 The SQL compilation test in `backend/tests/unit/test_supplier_invoice_aging_query_shape.py` additionally guards the tenant, reversal, supplier, currency, grouping, and bucket-expression shape. It is not behavioral PostgreSQL evidence.
 
-The following items remain distinct gaps and must not be inferred from the checks above:
-- behavioral assertions for all eight date points: due today, 1, 30, 31, 60, 61, 90, and 91 days overdue;
-- an aggregate result containing at least two currencies for the same supplier, with exact per-currency totals;
-- a persisted over-allocation reaching the aggregate integrity counter (the normal database constraints should reject invalid writes, so this requires a deliberately isolated constraint-bypass fixture or a lower-level controlled test, never a production mutation);
-- a representative-volume query-plan assessment with captured PostgreSQL version, schema revision, cardinalities, parameters, and cache protocol.
+The remaining evidence gaps are narrower:
 
-Before treating AP Aging as complete, add and run explicit tests for those gaps. Report the exact test names and exact-head CI run that have actually executed; do not infer coverage from this checklist.
+- A safe, explicit behavioral test of the aggregate's over-allocation/invalid-allocation counter. Normal database constraints reject the invalid writes attempted by the API contract. Do not disable production integrity constraints or mutate a shared database to manufacture corruption. If this counter is to remain part of the supported contract, test it in an isolated disposable schema using a documented, narrowly scoped integrity-fixture method, or revise the counter contract based on a separate design review.
+- A representative-volume query-plan assessment with captured PostgreSQL version, schema revision, cardinalities, parameters, and cache protocol.
+
+Before treating AP Aging as complete, add and run explicit tests for those remaining gaps. Report exact test names and exact-head CI runs; do not infer coverage from this checklist.
 
 ## Query-plan evidence retention
 
