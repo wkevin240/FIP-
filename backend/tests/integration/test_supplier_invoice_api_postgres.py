@@ -1,9 +1,11 @@
 import os
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.api.dependencies import get_db
@@ -14,6 +16,11 @@ from app.models.audit.audit_log import AuditLog
 from app.models.membership import OrganizationMembership
 from app.models.organization import Organization
 from app.models.supplier import Supplier
+from app.models.supplier_payment import (
+    SupplierPayment,
+    SupplierPaymentAllocation,
+    SupplierPaymentReversal,
+)
 from app.models.user import User
 
 
@@ -105,6 +112,15 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         created_by=creator_id,
                         updated_by=creator_id,
                     ),
+                    Supplier(
+                        id="supplier-invoice-api-other-supplier",
+                        organization_id=organization_id,
+                        code="API-SUP-002",
+                        legal_name="Other API Contract Supplier",
+                        is_active=True,
+                        created_by=creator_id,
+                        updated_by=creator_id,
+                    ),
                 ]
             )
             await session.flush()
@@ -156,11 +172,131 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 assert approved["approved_by"] == approver_id
                 assert Decimal(approved["total_amount"]) == Decimal("1180.00")
 
+                # Exercise the PostgreSQL aging aggregate with both active and reversed allocations.
+                # The reversed allocation remains in the append-only history but must not reduce exposure.
+                session.add_all(
+                    [
+                        SupplierPayment(
+                            id="supplier-invoice-api-active-payment",
+                            organization_id=organization_id,
+                            supplier_id=supplier_id,
+                            payment_reference="AGING-ACTIVE-001",
+                            payment_date=date(2026, 10, 18),
+                            currency_code="XAF",
+                            amount=Decimal("300.00"),
+                            payment_method="BANK_TRANSFER",
+                            idempotency_key="aging-active-payment-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentAllocation(
+                            id="supplier-invoice-api-active-allocation",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-active-payment",
+                            invoice_id=invoice_id,
+                            supplier_id=supplier_id,
+                            amount=Decimal("300.00"),
+                            idempotency_key="aging-active-allocation-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPayment(
+                            id="supplier-invoice-api-reversed-payment",
+                            organization_id=organization_id,
+                            supplier_id=supplier_id,
+                            payment_reference="AGING-REVERSED-001",
+                            payment_date=date(2026, 10, 19),
+                            currency_code="XAF",
+                            amount=Decimal("100.00"),
+                            payment_method="BANK_TRANSFER",
+                            idempotency_key="aging-reversed-payment-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentAllocation(
+                            id="supplier-invoice-api-reversed-allocation",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-reversed-payment",
+                            invoice_id=invoice_id,
+                            supplier_id=supplier_id,
+                            amount=Decimal("100.00"),
+                            idempotency_key="aging-reversed-allocation-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentReversal(
+                            id="supplier-invoice-api-payment-reversal",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-reversed-payment",
+                            idempotency_key="aging-reversal-key",
+                            reason="Integration contract reversal",
+                            reversed_by=approver_id,
+                            reversed_at=datetime(2026, 10, 20, tzinfo=timezone.utc),
+                        ),
+                    ]
+                )
+                await session.flush()
+
+                # A separately approved invoice that is fully allocated must not
+                # contribute to any aging bucket, even when it is overdue.
+                settled_payload = {
+                    **payload,
+                    "invoice_number": "API-INV-SETTLED-001",
+                    "invoice_date": "2026-08-01",
+                    "due_date": "2026-08-20",
+                    "subtotal": "500.00",
+                    "tax_amount": "0.00",
+                    "total_amount": "500.00",
+                }
+                settled_created = await client.post(
+                    "/api/v1/supplier-invoices/",
+                    json=settled_payload,
+                    headers={"Authorization": f"Bearer {creator_token}"},
+                )
+                assert settled_created.status_code == 201, settled_created.text
+                settled_invoice_id = settled_created.json()["id"]
+                settled_approved = await client.post(
+                    f"/api/v1/supplier-invoices/{settled_invoice_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert settled_approved.status_code == 200, settled_approved.text
+                session.add_all(
+                    [
+                        SupplierPayment(
+                            id="supplier-invoice-api-settled-payment",
+                            organization_id=organization_id,
+                            supplier_id=supplier_id,
+                            payment_reference="AGING-SETTLED-001",
+                            payment_date=date(2026, 10, 19),
+                            currency_code="XAF",
+                            amount=Decimal("500.00"),
+                            payment_method="BANK_TRANSFER",
+                            idempotency_key="aging-settled-payment-key",
+                            created_by=creator_id,
+                        ),
+                        SupplierPaymentAllocation(
+                            id="supplier-invoice-api-settled-allocation",
+                            organization_id=organization_id,
+                            payment_id="supplier-invoice-api-settled-payment",
+                            invoice_id=settled_invoice_id,
+                            supplier_id=supplier_id,
+                            amount=Decimal("500.00"),
+                            idempotency_key="aging-settled-allocation-key",
+                            created_by=creator_id,
+                        ),
+                    ]
+                )
+                await session.flush()
+
                 other_tenant_read = await client.get(
                     f"/api/v1/supplier-invoices/{invoice_id}",
                     headers={"Authorization": f"Bearer {other_tenant_token}"},
                 )
                 assert other_tenant_read.status_code == 404
+
+                other_tenant_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {other_tenant_token}"},
+                )
+                assert other_tenant_aging.status_code == 200, other_tenant_aging.text
+                assert other_tenant_aging.json()["rows"] == []
 
                 aging = await client.get(
                     "/api/v1/supplier-invoices/aging",
@@ -175,13 +311,253 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         "supplier_name": "API Contract Supplier",
                         "currency_code": "XAF",
                         "current_amount": "0.00",
-                        "overdue_1_30_amount": "1180.00",
+                        "overdue_1_30_amount": "880.00",
                         "overdue_31_60_amount": "0.00",
                         "overdue_61_90_amount": "0.00",
                         "overdue_90_plus_amount": "0.00",
-                        "total_amount": "1180.00",
+                        "total_amount": "880.00",
                     }
                 ]
+
+                # A cross-supplier allocation that exactly settles the invoice must
+                # still be surfaced as an integrity error, not hidden by the zero
+                # outstanding-balance filter in the aggregate query.
+                session.add(
+                    SupplierPayment(
+                        id="supplier-invoice-api-mismatched-payment",
+                        organization_id=organization_id,
+                        supplier_id="supplier-invoice-api-other-supplier",
+                        payment_reference="AGING-MISMATCHED-001",
+                        payment_date=date(2026, 10, 19),
+                        currency_code="XAF",
+                        amount=Decimal("880.00"),
+                        payment_method="BANK_TRANSFER",
+                        idempotency_key="aging-mismatched-payment-key",
+                        created_by=creator_id,
+                    )
+                )
+                await session.flush()
+                # PostgreSQL must reject the cross-supplier allocation at write time.
+                # Isolate the expected integrity violation in a savepoint so the
+                # surrounding API contract transaction remains usable.
+                with pytest.raises(IntegrityError):
+                    async with session.begin_nested():
+                        session.add(
+                            SupplierPaymentAllocation(
+                                id="supplier-invoice-api-mismatched-allocation",
+                                organization_id=organization_id,
+                                payment_id="supplier-invoice-api-mismatched-payment",
+                                invoice_id=invoice_id,
+                                supplier_id=supplier_id,
+                                amount=Decimal("880.00"),
+                                idempotency_key="aging-mismatched-allocation-key",
+                                created_by=creator_id,
+                            )
+                        )
+                        await session.flush()
+
+                # Confirm the failed allocation was not persisted, then prove
+                # the session and the previously valid exposure remain usable.
+                rejected_allocation = await session.scalar(
+                    select(SupplierPaymentAllocation.id).where(
+                        SupplierPaymentAllocation.organization_id == organization_id,
+                        SupplierPaymentAllocation.id == "supplier-invoice-api-mismatched-allocation",
+                    )
+                )
+                assert rejected_allocation is None
+
+                after_rejected_write = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert after_rejected_write.status_code == 200, after_rejected_write.text
+                assert after_rejected_write.json()["rows"] == rows
+
+
+                # A payment in another currency must not be allocated to the XAF
+                # invoice. Keep the expected database rejection inside a savepoint.
+                session.add(
+                    SupplierPayment(
+                        id="supplier-invoice-api-cross-currency-payment",
+                        organization_id=organization_id,
+                        supplier_id=supplier_id,
+                        payment_reference="AGING-CROSS-CURRENCY-001",
+                        payment_date=date(2026, 10, 19),
+                        currency_code="EUR",
+                        amount=Decimal("100.00"),
+                        payment_method="BANK_TRANSFER",
+                        idempotency_key="aging-cross-currency-payment-key",
+                        created_by=creator_id,
+                    )
+                )
+                await session.flush()
+                with pytest.raises(IntegrityError):
+                    async with session.begin_nested():
+                        session.add(
+                            SupplierPaymentAllocation(
+                                id="supplier-invoice-api-cross-currency-allocation",
+                                organization_id=organization_id,
+                                payment_id="supplier-invoice-api-cross-currency-payment",
+                                invoice_id=invoice_id,
+                                supplier_id=supplier_id,
+                                amount=Decimal("100.00"),
+                                idempotency_key="aging-cross-currency-allocation-key",
+                                created_by=creator_id,
+                            )
+                        )
+                        await session.flush()
+
+                rejected_currency_allocation = await session.scalar(
+                    select(SupplierPaymentAllocation.id).where(
+                        SupplierPaymentAllocation.organization_id == organization_id,
+                        SupplierPaymentAllocation.id == "supplier-invoice-api-cross-currency-allocation",
+                    )
+                )
+                assert rejected_currency_allocation is None
+
+                after_rejected_currency_write = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert after_rejected_currency_write.status_code == 200, after_rejected_currency_write.text
+                assert after_rejected_currency_write.json()["rows"] == rows
+
+                # Verify the SQL aggregate's exact bucket cutoffs against PostgreSQL.
+                # Each approved invoice carries one unit so bucket conservation is explicit.
+                boundary_due_dates = [
+                    ("CURRENT", "2026-10-20"),
+                    ("OVERDUE-01", "2026-10-19"),
+                    ("OVERDUE-30", "2026-09-20"),
+                    ("OVERDUE-31", "2026-09-19"),
+                    ("OVERDUE-60", "2026-08-21"),
+                    ("OVERDUE-61", "2026-08-20"),
+                    ("OVERDUE-90", "2026-07-22"),
+                    ("OVERDUE-91", "2026-07-21"),
+                ]
+                for suffix, due_date in boundary_due_dates:
+                    boundary_payload = {
+                        **payload,
+                        "supplier_id": "supplier-invoice-api-other-supplier",
+                        "invoice_number": f"API-AGING-{suffix}",
+                        "invoice_date": "2026-07-01",
+                        "due_date": due_date,
+                        "currency_code": "XAF",
+                        "subtotal": "1.00",
+                        "tax_amount": "0.00",
+                        "total_amount": "1.00",
+                    }
+                    boundary_created = await client.post(
+                        "/api/v1/supplier-invoices/",
+                        json=boundary_payload,
+                        headers={"Authorization": f"Bearer {creator_token}"},
+                    )
+                    assert boundary_created.status_code == 201, boundary_created.text
+                    boundary_id = boundary_created.json()["id"]
+                    boundary_approved = await client.post(
+                        f"/api/v1/supplier-invoices/{boundary_id}/approve",
+                        headers={"Authorization": f"Bearer {approver_token}"},
+                    )
+                    assert boundary_approved.status_code == 200, boundary_approved.text
+
+                boundary_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert boundary_aging.status_code == 200, boundary_aging.text
+                boundary_rows = boundary_aging.json()["rows"]
+                boundary_row = next(
+                    row for row in boundary_rows
+                    if row["supplier_id"] == "supplier-invoice-api-other-supplier"
+                )
+                assert boundary_row == {
+                    "supplier_id": "supplier-invoice-api-other-supplier",
+                    "supplier_name": "Other API Contract Supplier",
+                    "currency_code": "XAF",
+                    "current_amount": "1.00",
+                    "overdue_1_30_amount": "2.00",
+                    "overdue_31_60_amount": "2.00",
+                    "overdue_61_90_amount": "2.00",
+                    "overdue_90_plus_amount": "1.00",
+                    "total_amount": "8.00",
+                }
+                assert sum(
+                    Decimal(boundary_row[key])
+                    for key in (
+                        "current_amount",
+                        "overdue_1_30_amount",
+                        "overdue_31_60_amount",
+                        "overdue_61_90_amount",
+                        "overdue_90_plus_amount",
+                    )
+                ) == Decimal("8.00")
+
+
+                # A valid invoice in another currency must produce a separate
+                # supplier/currency row; the report must never combine XAF and EUR.
+                eur_payload = {
+                    **payload,
+                    "invoice_number": "API-AGING-EUR-001",
+                    "invoice_date": "2026-10-01",
+                    "due_date": "2026-10-20",
+                    "currency_code": "EUR",
+                    "subtotal": "25.00",
+                    "tax_amount": "0.00",
+                    "total_amount": "25.00",
+                }
+                eur_created = await client.post(
+                    "/api/v1/supplier-invoices/",
+                    json=eur_payload,
+                    headers={"Authorization": f"Bearer {creator_token}"},
+                )
+                assert eur_created.status_code == 201, eur_created.text
+                eur_invoice_id = eur_created.json()["id"]
+                eur_approved = await client.post(
+                    f"/api/v1/supplier-invoices/{eur_invoice_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert eur_approved.status_code == 200, eur_approved.text
+
+                multi_currency_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert multi_currency_aging.status_code == 200, multi_currency_aging.text
+                multi_currency_rows = multi_currency_aging.json()["rows"]
+                eur_rows = [
+                    row for row in multi_currency_rows
+                    if row["supplier_id"] == supplier_id and row["currency_code"] == "EUR"
+                ]
+                xaf_rows = [
+                    row for row in multi_currency_rows
+                    if row["supplier_id"] == supplier_id and row["currency_code"] == "XAF"
+                ]
+                assert eur_rows == [{
+                    "supplier_id": supplier_id,
+                    "supplier_name": "API Contract Supplier",
+                    "currency_code": "EUR",
+                    "current_amount": "25.00",
+                    "overdue_1_30_amount": "0.00",
+                    "overdue_31_60_amount": "0.00",
+                    "overdue_61_90_amount": "0.00",
+                    "overdue_90_plus_amount": "0.00",
+                    "total_amount": "25.00",
+                }]
+                assert xaf_rows == [{
+                    "supplier_id": supplier_id,
+                    "supplier_name": "API Contract Supplier",
+                    "currency_code": "XAF",
+                    "current_amount": "0.00",
+                    "overdue_1_30_amount": "880.00",
+                    "overdue_31_60_amount": "0.00",
+                    "overdue_61_90_amount": "0.00",
+                    "overdue_90_plus_amount": "0.00",
+                    "total_amount": "880.00",
+                }]
+
 
             audit_rows = list(
                 await session.scalars(

@@ -1,66 +1,26 @@
 from datetime import date
 from decimal import Decimal
-from types import SimpleNamespace
 
 import pytest
 
-from app.models.supplier_invoice import SupplierInvoiceStatus
 from app.services.supplier_invoice_service import SupplierInvoiceService
 
 
 @pytest.mark.asyncio
-async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None:
+async def test_approved_exposure_aging_uses_tenant_scoped_repository_aggregates() -> None:
     as_of = date(2026, 9, 16)
-    supplier = SimpleNamespace(legal_name="Supplier One")
-    invoices = [
-        SimpleNamespace(
-            id="invoice-1",
-            supplier_id="supplier-1",
-            supplier=supplier,
-            currency_code="XAF",
-            due_date=date(2026, 9, 16),
-            total_amount=Decimal("100.00"),
-            status=SupplierInvoiceStatus.APPROVED,
-        ),
-        SimpleNamespace(
-            id="invoice-2",
-            supplier_id="supplier-1",
-            supplier=supplier,
-            currency_code="XAF",
-            due_date=date(2026, 8, 17),
-            total_amount=Decimal("50.25"),
-            status=SupplierInvoiceStatus.APPROVED,
-        ),
-        SimpleNamespace(
-            id="invoice-3",
-            supplier_id="supplier-1",
-            supplier=supplier,
-            currency_code="USD",
-            due_date=date(2026, 7, 18),
-            total_amount=Decimal("10.00"),
-            status=SupplierInvoiceStatus.APPROVED,
-        ),
-    ]
-
-    class FakeRepository:
-        async def list_approved_for_exposure(self, organization_id: str):
-            assert organization_id == "org-1"
-            return invoices
-
-    class FakeResult:
-        def all(self):
-            return []
-
-    class FakeSession:
-        async def execute(self, statement):
-            return FakeResult()
-
-    service = SupplierInvoiceService(FakeSession())  # type: ignore[arg-type]
-    service.repository = FakeRepository()
-
-    rows = await service.approved_exposure_aging("org-1", as_of)
-
-    assert rows == [
+    aggregates = [
+        {
+            "supplier_id": "supplier-1",
+            "supplier_name": "Supplier One",
+            "currency_code": "XAF",
+            "current_amount": Decimal("75.00"),
+            "overdue_1_30_amount": Decimal("50.25"),
+            "overdue_31_60_amount": Decimal("0.00"),
+            "overdue_61_90_amount": Decimal("0.00"),
+            "overdue_90_plus_amount": Decimal("0.00"),
+            "overallocated_invoice_count": 0,
+        },
         {
             "supplier_id": "supplier-1",
             "supplier_name": "Supplier One",
@@ -70,17 +30,47 @@ async def test_approved_exposure_aging_groups_by_supplier_and_currency() -> None
             "overdue_31_60_amount": Decimal("10.00"),
             "overdue_61_90_amount": Decimal("0.00"),
             "overdue_90_plus_amount": Decimal("0.00"),
-            "total_amount": Decimal("10.00"),
-        },
-        {
-            "supplier_id": "supplier-1",
-            "supplier_name": "Supplier One",
-            "currency_code": "XAF",
-            "current_amount": Decimal("100.00"),
-            "overdue_1_30_amount": Decimal("50.25"),
-            "overdue_31_60_amount": Decimal("0.00"),
-            "overdue_61_90_amount": Decimal("0.00"),
-            "overdue_90_plus_amount": Decimal("0.00"),
-            "total_amount": Decimal("150.25"),
+            "overallocated_invoice_count": 0,
         },
     ]
+
+    class FakeRepository:
+        async def aggregate_approved_exposure_aging(self, organization_id: str, as_of_date: date):
+            assert organization_id == "org-1"
+            assert as_of_date == as_of
+            return aggregates
+
+    service = SupplierInvoiceService.__new__(SupplierInvoiceService)
+    service.repository = FakeRepository()
+
+    rows = await service.approved_exposure_aging("org-1", as_of)
+
+    assert [(row["supplier_id"], row["currency_code"]) for row in rows] == [
+        ("supplier-1", "XAF"), ("supplier-1", "USD")
+    ]
+    assert rows[0]["total_amount"] == Decimal("125.25")
+    assert rows[1]["total_amount"] == Decimal("10.00")
+
+
+@pytest.mark.asyncio
+async def test_approved_exposure_aging_rejects_overallocated_invoice_group() -> None:
+    class FakeRepository:
+        async def aggregate_approved_exposure_aging(self, organization_id: str, as_of_date: date):
+            return [{
+                "supplier_id": "supplier-1",
+                "supplier_name": "Supplier One",
+                "currency_code": "XAF",
+                "current_amount": Decimal("-0.01"),
+                "overdue_1_30_amount": Decimal("0.00"),
+                "overdue_31_60_amount": Decimal("0.00"),
+                "overdue_61_90_amount": Decimal("0.00"),
+                "overdue_90_plus_amount": Decimal("0.00"),
+                "overallocated_invoice_count": 1,
+            }]
+
+    service = SupplierInvoiceService.__new__(SupplierInvoiceService)
+    service.repository = FakeRepository()
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as error:
+        await service.approved_exposure_aging("org-1", date(2026, 9, 16))
+    assert error.value.status_code == 409
