@@ -72,8 +72,12 @@ class SupplierInvoiceRepository:
         )
         return list(result.all())
 
-    async def aggregate_approved_exposure_aging(self, organization_id: str, as_of_date: date) -> list[dict]:
-        """Aggregate net approved exposure and count each affected invoice once."""
+    def build_approved_exposure_aging_statement(self, organization_id: str, as_of_date: date):
+        """Build the production AP Aging SELECT without executing it.
+
+        Keeping construction separate allows safe SQL compilation and EXPLAIN
+        capture while ensuring benchmarks inspect the same statement as the API.
+        """
         allocation_rows = (
             select(
                 SupplierPaymentAllocation.organization_id.label("organization_id"),
@@ -130,47 +134,50 @@ class SupplierInvoiceRepository:
         def bucket(condition):
             return func.coalesce(func.sum(case((condition, outstanding), else_=literal(0))), literal(0))
 
-        rows = (
-            await self.session.execute(
-                select(
-                    SupplierInvoice.supplier_id.label("supplier_id"),
-                    Supplier.legal_name.label("supplier_name"),
-                    SupplierInvoice.currency_code.label("currency_code"),
-                    bucket(SupplierInvoice.due_date >= as_of_date).label("current_amount"),
-                    bucket((SupplierInvoice.due_date < as_of_date) & (SupplierInvoice.due_date >= day_30)).label("overdue_1_30_amount"),
-                    bucket((SupplierInvoice.due_date < day_30) & (SupplierInvoice.due_date >= day_60)).label("overdue_31_60_amount"),
-                    bucket((SupplierInvoice.due_date < day_60) & (SupplierInvoice.due_date >= day_90)).label("overdue_61_90_amount"),
-                    bucket(SupplierInvoice.due_date < day_90).label("overdue_90_plus_amount"),
-                    func.sum(
-                        case(
-                            ((allocated > SupplierInvoice.total_amount) | (invalid_allocations > 0), 1),
-                            else_=0,
-                        )
-                    ).label("overallocated_invoice_count"),
-                )
-                .join(
-                    Supplier,
-                    (Supplier.organization_id == SupplierInvoice.organization_id)
-                    & (Supplier.id == SupplierInvoice.supplier_id),
-                )
-                .outerjoin(
-                    allocation_rows,
-                    (allocation_rows.c.organization_id == SupplierInvoice.organization_id)
-                    & (allocation_rows.c.invoice_id == SupplierInvoice.id),
-                )
-                .where(
-                    SupplierInvoice.organization_id == organization_id,
-                    SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
-                    or_(
-                        outstanding != 0,
-                        invalid_allocations > 0,
-                        allocated > SupplierInvoice.total_amount,
-                    ),
-                )
-                .group_by(SupplierInvoice.supplier_id, Supplier.legal_name, SupplierInvoice.currency_code)
-                .order_by(SupplierInvoice.supplier_id, SupplierInvoice.currency_code)
+        return (
+            select(
+                SupplierInvoice.supplier_id.label("supplier_id"),
+                Supplier.legal_name.label("supplier_name"),
+                SupplierInvoice.currency_code.label("currency_code"),
+                bucket(SupplierInvoice.due_date >= as_of_date).label("current_amount"),
+                bucket((SupplierInvoice.due_date < as_of_date) & (SupplierInvoice.due_date >= day_30)).label("overdue_1_30_amount"),
+                bucket((SupplierInvoice.due_date < day_30) & (SupplierInvoice.due_date >= day_60)).label("overdue_31_60_amount"),
+                bucket((SupplierInvoice.due_date < day_60) & (SupplierInvoice.due_date >= day_90)).label("overdue_61_90_amount"),
+                bucket(SupplierInvoice.due_date < day_90).label("overdue_90_plus_amount"),
+                func.sum(
+                    case(
+                        ((allocated > SupplierInvoice.total_amount) | (invalid_allocations > 0), 1),
+                        else_=0,
+                    )
+                ).label("overallocated_invoice_count"),
             )
-        ).mappings().all()
+            .join(
+                Supplier,
+                (Supplier.organization_id == SupplierInvoice.organization_id)
+                & (Supplier.id == SupplierInvoice.supplier_id),
+            )
+            .outerjoin(
+                allocation_rows,
+                (allocation_rows.c.organization_id == SupplierInvoice.organization_id)
+                & (allocation_rows.c.invoice_id == SupplierInvoice.id),
+            )
+            .where(
+                SupplierInvoice.organization_id == organization_id,
+                SupplierInvoice.status == SupplierInvoiceStatus.APPROVED,
+                or_(
+                    outstanding != 0,
+                    invalid_allocations > 0,
+                    allocated > SupplierInvoice.total_amount,
+                ),
+            )
+            .group_by(SupplierInvoice.supplier_id, Supplier.legal_name, SupplierInvoice.currency_code)
+            .order_by(SupplierInvoice.supplier_id, SupplierInvoice.currency_code)
+        )
+
+    async def aggregate_approved_exposure_aging(self, organization_id: str, as_of_date: date) -> list[dict]:
+        """Execute the production AP Aging aggregate statement."""
+        statement = self.build_approved_exposure_aging_statement(organization_id, as_of_date)
+        rows = (await self.session.execute(statement)).mappings().all()
         return [dict(row) for row in rows]
 
     def add(self, invoice: SupplierInvoice) -> None:
