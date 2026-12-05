@@ -658,7 +658,16 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                     if row["supplier_id"] == supplier_id and row["currency_code"] == "XAF"
                 )
                 assert overallocated_row["overallocated_invoice_count"] == 0
-                assert overallocated_row["total_amount"] == Decimal("930.00")
+                assert sum(
+                    overallocated_row[key]
+                    for key in (
+                        "current_amount",
+                        "overdue_1_30_amount",
+                        "overdue_31_60_amount",
+                        "overdue_61_90_amount",
+                        "overdue_90_plus_amount",
+                    )
+                ) == Decimal("930.00")
 
                 guarded_aging = await client.get(
                     "/api/v1/supplier-invoices/aging",
