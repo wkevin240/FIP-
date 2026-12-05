@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
+from sqlalchemy import literal, select
 
 # The CLI lives under backend/scripts, while CI invokes pytest from the
 # repository root. Add the backend root explicitly so the same module is
@@ -14,6 +16,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from scripts.benchmark_ap_aging import (  # noqa: E402
     benchmark_url,
+    build_parameterized_explain,
     validate_benchmark_database_name,
     validate_connected_benchmark_database,
     validate_read_only_transaction_status,
@@ -82,3 +85,18 @@ def test_read_only_transaction_status_rejects_unconfirmed_or_writable_transactio
     for status in (None, "off", "true"):
         with pytest.raises(RuntimeError, match="read-only transaction"):
             validate_read_only_transaction_status(status)
+
+
+def test_explain_keeps_bound_values_out_of_sql_text() -> None:
+    tenant_identifier = "tenant-secret-must-not-be-in-artifact"
+    statement = select(literal(tenant_identifier).label("tenant_value")).where(
+        literal(date(2026, 12, 6)) == date(2026, 12, 6)
+    )
+
+    explain_statement, parameters = build_parameterized_explain(statement)
+
+    assert tenant_identifier not in str(explain_statement)
+    assert tenant_identifier in parameters.values()
+    assert "EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON)" in str(
+        explain_statement
+    )
