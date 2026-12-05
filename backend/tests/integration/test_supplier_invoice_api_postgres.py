@@ -559,6 +559,101 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 }]
 
 
+                # Exercise the integrity counter with valid rows whose combined
+                # allocations exceed the invoice total. Row-level database
+                # constraints remain enabled throughout this test.
+                overallocated_payload = {
+                    **payload,
+                    "invoice_number": "API-INV-OVERALLOCATED-001",
+                    "invoice_date": "2026-09-15",
+                    "due_date": "2026-10-15",
+                    "subtotal": "200.00",
+                    "tax_amount": "0.00",
+                    "total_amount": "200.00",
+                }
+                overallocated_created = await client.post(
+                    "/api/v1/supplier-invoices/",
+                    json=overallocated_payload,
+                    headers={"Authorization": f"Bearer {creator_token}"},
+                )
+                assert overallocated_created.status_code == 201, overallocated_created.text
+                overallocated_invoice_id = overallocated_created.json()["id"]
+                overallocated_approved = await client.post(
+                    f"/api/v1/supplier-invoices/{overallocated_invoice_id}/approve",
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert overallocated_approved.status_code == 200, overallocated_approved.text
+
+                session.add_all([
+                    SupplierPayment(
+                        id="supplier-invoice-api-overalloc-payment-1",
+                        organization_id=organization_id,
+                        supplier_id=supplier_id,
+                        payment_reference="AGING-OVERALLOC-001",
+                        payment_date=date(2026, 10, 18),
+                        currency_code="XAF",
+                        amount=Decimal("150.00"),
+                        payment_method="BANK_TRANSFER",
+                        idempotency_key="aging-overalloc-payment-key-1",
+                        created_by=creator_id,
+                    ),
+                    SupplierPayment(
+                        id="supplier-invoice-api-overalloc-payment-2",
+                        organization_id=organization_id,
+                        supplier_id=supplier_id,
+                        payment_reference="AGING-OVERALLOC-002",
+                        payment_date=date(2026, 10, 19),
+                        currency_code="XAF",
+                        amount=Decimal("150.00"),
+                        payment_method="BANK_TRANSFER",
+                        idempotency_key="aging-overalloc-payment-key-2",
+                        created_by=creator_id,
+                    ),
+                    SupplierPaymentAllocation(
+                        id="supplier-invoice-api-overalloc-allocation-1",
+                        organization_id=organization_id,
+                        payment_id="supplier-invoice-api-overalloc-payment-1",
+                        invoice_id=overallocated_invoice_id,
+                        supplier_id=supplier_id,
+                        amount=Decimal("150.00"),
+                        idempotency_key="aging-overalloc-allocation-key-1",
+                        created_by=creator_id,
+                    ),
+                    SupplierPaymentAllocation(
+                        id="supplier-invoice-api-overalloc-allocation-2",
+                        organization_id=organization_id,
+                        payment_id="supplier-invoice-api-overalloc-payment-2",
+                        invoice_id=overallocated_invoice_id,
+                        supplier_id=supplier_id,
+                        amount=Decimal("150.00"),
+                        idempotency_key="aging-overalloc-allocation-key-2",
+                        created_by=creator_id,
+                    ),
+                ])
+                await session.flush()
+
+                from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository
+
+                aggregate_rows = await SupplierInvoiceRepository(session).aggregate_approved_exposure_aging(
+                    organization_id, date(2026, 10, 20)
+                )
+                overallocated_row = next(
+                    row for row in aggregate_rows
+                    if row["supplier_id"] == supplier_id and row["currency_code"] == "XAF"
+                )
+                assert overallocated_row["overallocated_invoice_count"] == 1
+
+                rejected_aging = await client.get(
+                    "/api/v1/supplier-invoices/aging",
+                    params={"as_of_date": "2026-10-20"},
+                    headers={"Authorization": f"Bearer {approver_token}"},
+                )
+                assert rejected_aging.status_code == 409, rejected_aging.text
+                assert rejected_aging.json()["detail"] == (
+                    "Supplier invoice allocations exceed its approved amount"
+                )
+
+
             audit_rows = list(
                 await session.scalars(
                     select(AuditLog)
