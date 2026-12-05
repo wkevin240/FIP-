@@ -1,0 +1,116 @@
+"""Capture a read-only EXPLAIN ANALYZE plan for the production AP Aging SELECT.
+
+This runner intentionally requires an explicitly named disposable benchmark database.
+It never creates fixtures or changes schema/data.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from datetime import date
+from pathlib import Path
+
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.dialects import postgresql
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_ROOT))
+
+from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository  # noqa: E402
+
+
+def benchmark_url() -> str:
+    if os.getenv("FIP_ALLOW_AP_AGING_BENCHMARK") != "YES":
+        raise RuntimeError("Set FIP_ALLOW_AP_AGING_BENCHMARK=YES after confirming the target is disposable.")
+    raw_url = os.getenv("FIP_AP_AGING_BENCHMARK_DATABASE_URL")
+    if not raw_url:
+        raise RuntimeError("FIP_AP_AGING_BENCHMARK_DATABASE_URL is required.")
+    database = make_url(raw_url).database or ""
+    if not (database.endswith("_benchmark") or database.endswith("_bench")):
+        raise RuntimeError("Benchmark database name must end with '_benchmark' or '_bench'.")
+    return raw_url
+
+
+async def run(organization_id: str, as_of_date: date, output: str | None) -> dict:
+    engine = create_async_engine(benchmark_url(), pool_pre_ping=True)
+    try:
+        async with engine.connect() as connection:
+            async with connection.begin():
+                await connection.execute(text("SET TRANSACTION READ ONLY"))
+                safety = (
+                    await connection.execute(
+                        text("SELECT current_database(), current_setting('transaction_read_only'), version()")
+                    )
+                ).one()
+                database_name, read_only, server_version = safety
+                if read_only != "on":
+                    raise RuntimeError("PostgreSQL did not confirm a read-only transaction.")
+
+                repository = SupplierInvoiceRepository(connection)  # builder performs no I/O
+                statement = repository.build_approved_exposure_aging_statement(
+                    organization_id=organization_id,
+                    as_of_date=as_of_date,
+                )
+                compiled = statement.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": True},
+                )
+                plan_sql = (
+                    "EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON) "
+                    + str(compiled)
+                )
+                plan = (
+                    await connection.execute(text(plan_sql))
+                ).scalar_one()
+                table_stats = (
+                    await connection.execute(
+                        text(
+                            """
+                            SELECT relname, n_live_tup
+                            FROM pg_stat_user_tables
+                            WHERE relname IN (
+                                'supplier_invoices',
+                                'supplier_payment_allocations',
+                                'supplier_payments',
+                                'supplier_payment_reversals',
+                                'suppliers'
+                            )
+                            ORDER BY relname
+                            """
+                        )
+                    )
+                ).mappings().all()
+
+                result = {
+                    "database": database_name,
+                    "postgresql_version": server_version,
+                    "transaction_read_only": read_only,
+                    "as_of_date": as_of_date.isoformat(),
+                    "table_estimated_live_rows": [dict(row) for row in table_stats],
+                    "plan": plan,
+                }
+        if output:
+            Path(output).write_text(json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8")
+        return result
+    finally:
+        await engine.dispose()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--organization-id", required=True)
+    parser.add_argument("--as-of-date", required=True, type=date.fromisoformat)
+    parser.add_argument("--output", help="Optional JSON output path; defaults to stdout.")
+    args = parser.parse_args()
+    result = asyncio.run(run(args.organization_id, args.as_of_date, args.output))
+    if not args.output:
+        print(json.dumps(result, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()

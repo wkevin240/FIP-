@@ -71,7 +71,7 @@ Do not add an index solely because a plan contains a sequential scan. Do not opt
 ## Outstanding behavioral evidence
 
 A query-plan result does not replace PostgreSQL behavioral contracts. Before treating AP Aging as complete, the integration suite should independently cover:
-- every SQL bucket boundary (due today, 1, 30, 31, 60, 61, 90, and 91 days overdue);
+- every SQL bucket boundary (due today, 1, 30, 31, 60, 61, and 90/91 days overdue);
 - at least two currencies in the same supplier result set, without cross-currency addition;
 - a fully settled invoice;
 - an over-allocation;
@@ -81,7 +81,6 @@ A query-plan result does not replace PostgreSQL behavioral contracts. Before tre
 
 The AP Aging integration contract and unit tests on the dependent branches cover the listed reversal, tenant, currency, settlement, boundary, and allocation-write protections. Confirm the exact base/head dependency and exact-head CI run before claiming those tests validate a candidate benchmark branch; do not infer coverage from this checklist.
 
-
 ## Statement-capture implementation
 
 The repository exposes `build_approved_exposure_aging_statement(organization_id, as_of_date)` as a pure statement-construction method. It performs no database I/O. The normal aggregate method executes the statement returned by this builder, so SQL capture and production execution share one query definition.
@@ -89,3 +88,22 @@ The repository exposes `build_approved_exposure_aging_statement(organization_id,
 The statement-builder contract test compiles the returned object with the PostgreSQL dialect and checks the organization/date bind parameters, reversal exclusion, tenant guards, five bucket aliases, and integrity counter. This proves construction and SQL shape only; it does not prove query performance or PostgreSQL execution.
 
 A benchmark runner must still execute EXPLAIN against a disposable PostgreSQL database with approved performance-only fixtures. Keep generated benchmark fixtures separate from business records, and retain raw JSON plans plus environment metadata as artifacts.
+
+## Guarded runner
+
+The repository includes `backend/scripts/benchmark_ap_aging.py`. It does not create fixtures or mutate schema/data. Prepare a disposable benchmark database yourself using the project's reviewed migrations and approved performance-only fixtures, then provide an organization present in that database.
+
+Example (run from `backend/`):
+
+```bash
+export FIP_AP_AGING_BENCHMARK_DATABASE_URL='postgresql+asyncpg://.../fip_benchmark'
+export FIP_ALLOW_AP_AGING_BENCHMARK=YES
+python scripts/benchmark_ap_aging.py \
+  --organization-id '<benchmark-organization-id>' \
+  --as-of-date 2026-12-05 \
+  --output ap-aging-plan.json
+```
+
+The runner requires the explicit opt-in and a database name ending in `_benchmark` or `_bench`. It starts a PostgreSQL read-only transaction, verifies PostgreSQL reports `transaction_read_only=on`, builds the production repository statement, and captures `EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON)`. The JSON includes server version, database name, as-of date, estimated live row counts from `pg_stat_user_tables`, and the raw plan.
+
+These safeguards reduce accidental writes; they do not prove that a database is disposable. The operator remains responsible for verifying the target, fixture provenance, and access controls before setting the opt-in. The runner does not seed data, collect exact business totals, or compare baseline/candidate outputs. Do not run it against production.
