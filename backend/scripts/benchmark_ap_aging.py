@@ -24,15 +24,20 @@ sys.path.insert(0, str(BACKEND_ROOT))
 from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository  # noqa: E402
 
 
+def validate_benchmark_database_name(database: str | None) -> str:
+    """Return the configured database name only when it is explicitly benchmark-scoped."""
+    if not database or not (database.endswith("_benchmark") or database.endswith("_bench")):
+        raise RuntimeError("Benchmark database name must end with '_benchmark' or '_bench'.")
+    return database
+
+
 def benchmark_url() -> str:
     if os.getenv("FIP_ALLOW_AP_AGING_BENCHMARK") != "YES":
         raise RuntimeError("Set FIP_ALLOW_AP_AGING_BENCHMARK=YES after confirming the target is disposable.")
     raw_url = os.getenv("FIP_AP_AGING_BENCHMARK_DATABASE_URL")
     if not raw_url:
         raise RuntimeError("FIP_AP_AGING_BENCHMARK_DATABASE_URL is required.")
-    database = make_url(raw_url).database or ""
-    if not (database.endswith("_benchmark") or database.endswith("_bench")):
-        raise RuntimeError("Benchmark database name must end with '_benchmark' or '_bench'.")
+    validate_benchmark_database_name(make_url(raw_url).database)
     return raw_url
 
 
@@ -48,6 +53,12 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                     )
                 ).one()
                 database_name, read_only, server_version = safety
+                expected_database = make_url(os.environ["FIP_AP_AGING_BENCHMARK_DATABASE_URL"]).database
+                if database_name != expected_database:
+                    raise RuntimeError(
+                        "Connected PostgreSQL database does not match the database configured in the benchmark URL."
+                    )
+                validate_benchmark_database_name(database_name)
                 if read_only != "on":
                     raise RuntimeError("PostgreSQL did not confirm a read-only transaction.")
 
