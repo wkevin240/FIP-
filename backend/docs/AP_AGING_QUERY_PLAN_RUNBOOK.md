@@ -1,91 +1,20 @@
-# AP Aging PostgreSQL query-plan runbook
-
-## Purpose
-
-This runbook defines how to collect reproducible query-plan evidence for the supplier payable aging aggregate. It does not prescribe indexes: index changes must be justified by an observed plan and measured workload.
-
-## Safety boundary
-
-- Run the assessment against a disposable PostgreSQL database with a schema and data volume representative of the intended workload.
-- Do not run `EXPLAIN ANALYZE` against production as part of routine investigation: it executes the statement.
-- Do not copy production business records into a developer environment. Use approved, anonymized or generated performance fixtures that are clearly separated from business records.
-- Record PostgreSQL version, schema revision, row counts, data distribution, cache state, and query parameters with every result.
-- Keep organization and currency predicates unchanged. Never remove tenant predicates to make a benchmark easier.
-
-## Capture the statement
-
-Call `SupplierInvoiceRepository.build_approved_exposure_aging_statement(organization_id, as_of_date)` to obtain the exact production `Select` without executing it. Compile that object with the PostgreSQL dialect to capture SQL and bound parameters. The API execution path calls this same builder through `aggregate_approved_exposure_aging`; do not duplicate or manually rewrite the query in a benchmark. Preserve parameter types, especially UUID/text identifiers and dates. A unit contract verifies the tenant/date bind values and the required query guards.
-
-The statement being measured must be the production query shape, including:
-- the allocation aggregate grouped by organization and invoice;
-- the allocation aggregate restricted to approved invoices before grouping, so draft/rejected invoice allocations do not enter the report's working set;
-- the reversal anti-match;
-- tenant-scoped joins to payment, invoice, and supplier;
-- supplier/currency grouping;
-- all five due-date bucket expressions;
-- integrity counters for invalid and over-allocated allocations.
-
-## Explain without executing
-
-First inspect the planner's estimate without executing the query:
-
-```sql
-EXPLAIN (VERBOSE, COSTS, SETTINGS, FORMAT JSON)
-<exact captured SELECT>;
-```
-
-Review:
-- estimated rows at each join and aggregate;
-- sequential scans versus index scans;
-- join algorithms and join order;
-- sort/hash aggregate memory estimates;
-- row-estimate errors relative to known fixture cardinalities;
-- whether organization and status predicates are applied early.
-
-A sequential scan is not automatically a defect. On small tables it may be the correct plan.
-
-## Measure on the disposable benchmark database
-
-Only after confirming that the database is disposable and the query is read-only, run:
-
-```sql
-EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON)
-<exact captured SELECT>;
-```
-
-Repeat under documented cold-cache and warm-cache conditions where feasible. Do not compare timings from different PostgreSQL versions, hardware, data volumes, or cache conditions as if they were equivalent.
-
-Record actual versus estimated rows, execution time, shared hit/read blocks, temporary I/O, sort/hash spills, and planning time. Keep the raw JSON plan as a CI artifact or attach it to the engineering issue; do not paste credentials or sensitive bind values into the artifact.
-
-## Acceptance criteria
-
-A performance change is justified only when:
-1. the baseline and candidate use the same PostgreSQL version, schema, fixture cardinalities, parameters, and cache protocol;
-2. result rows and every bucket amount are identical between baseline and candidate;
-3. integrity counters are identical, including invalid allocations and over-allocations;
-4. tenant and currency isolation remain covered by behavioral tests;
-5. the measured improvement is repeatable and outweighs write/storage cost of any proposed index.
-
-Do not add an index solely because a plan contains a sequential scan. Do not optimize away integrity checks or the reversal exclusion to improve elapsed time.
-
-## Outstanding behavioral evidence
-
-A query-plan result does not replace PostgreSQL behavioral contracts. Before treating AP Aging as complete, the integration suite should independently cover:
-- every SQL bucket boundary (due today, 1, 30, 31, 60, 61, 90, and 91 days overdue);
-- at least two currencies in the same supplier result set, without cross-currency addition;
-- a fully settled invoice;
-- an over-allocation;
-- a cross-supplier and cross-currency allocation rejected by database constraints;
-- a reversed payment whose historical allocation remains stored but does not reduce exposure;
-- organization isolation.
-
-The AP Aging integration contract and unit tests on the dependent branches cover the listed reversal, tenant, currency, settlement, boundary, and allocation-write protections. Confirm the exact base/head dependency and exact-head CI run before claiming those tests validate a candidate benchmark branch; do not infer coverage from this checklist.
-
-
-## Statement-capture implementation
-
-The repository exposes `build_approved_exposure_aging_statement(organization_id, as_of_date)` as a pure statement-construction method. It performs no database I/O. The normal aggregate method executes the statement returned by this builder, so SQL capture and production execution share one query definition.
-
-The statement-builder contract test compiles the returned object with the PostgreSQL dialect and checks the organization/date bind parameters, reversal exclusion, tenant guards, five bucket aliases, and integrity counter. This proves construction and SQL shape only; it does not prove query performance or PostgreSQL execution.
-
 A benchmark runner must still execute EXPLAIN against a disposable PostgreSQL database with approved performance-only fixtures. Keep generated benchmark fixtures separate from business records, and retain raw JSON plans plus environment metadata as artifacts.
+
+## Guarded runner
+
+The repository includes `backend/scripts/benchmark_ap_aging.py`. It does not create fixtures or mutate schema/data. Prepare a disposable benchmark database yourself using the project's reviewed migrations and approved performance-only fixtures, then provide an organization present in that database.
+
+Example (run from `backend/`):
+
+```bash
+export FIP_AP_AGING_BENCHMARK_DATABASE_URL='postgresql+asyncpg://.../fip_benchmark'
+export FIP_ALLOW_AP_AGING_BENCHMARK=YES
+python scripts/benchmark_ap_aging.py \
+  --organization-id '<benchmark-organization-id>' \
+  --as-of-date 2026-12-05 \
+  --output ap-aging-plan.json
+```
+
+The runner requires the explicit opt-in and a database name ending in `_benchmark` or `_bench`. It starts a PostgreSQL read-only transaction, verifies PostgreSQL reports `transaction_read_only=on`, builds the production repository statement, and captures `EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON)`. The JSON includes server version, database name, as-of date, estimated live row counts from `pg_stat_user_tables`, and the raw plan.
+
+These safeguards reduce accidental writes; they do not prove that a database is disposable. The operator remains responsible for verifying the target, fixture provenance, and access controls before setting the opt-in. The runner does not seed data, collect exact business totals, or compare baseline/candidate outputs. Do not run it against production.
