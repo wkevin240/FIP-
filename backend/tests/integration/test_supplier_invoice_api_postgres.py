@@ -560,9 +560,10 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                 }]
 
 
-                # Exercise the integrity counter with valid rows whose combined
-                # allocations exceed the invoice total. Row-level database
-                # constraints remain enabled throughout this test.
+                # The database allocation guard must reject a cumulative amount
+                # above the approved invoice total before it can become persisted.
+                # Keep the failed second write inside a savepoint so the outer
+                # integration transaction remains usable for the aggregate check.
                 overallocated_payload = {
                     **payload,
                     "invoice_number": "API-INV-OVERALLOCATED-001",
@@ -620,18 +621,34 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                         idempotency_key="aging-overalloc-allocation-key-1",
                         created_by=creator_id,
                     ),
-                    SupplierPaymentAllocation(
-                        id="supplier-invoice-api-overalloc-allocation-2",
-                        organization_id=organization_id,
-                        payment_id="supplier-invoice-api-overalloc-payment-2",
-                        invoice_id=overallocated_invoice_id,
-                        supplier_id=supplier_id,
-                        amount=Decimal("150.00"),
-                        idempotency_key="aging-overalloc-allocation-key-2",
-                        created_by=creator_id,
-                    ),
                 ])
                 await session.flush()
+
+                with pytest.raises(IntegrityError, match="allocation exceeds supplier invoice outstanding amount"):
+                    async with session.begin_nested():
+                        session.add(
+                            SupplierPaymentAllocation(
+                                id="supplier-invoice-api-overalloc-allocation-2",
+                                organization_id=organization_id,
+                                payment_id="supplier-invoice-api-overalloc-payment-2",
+                                invoice_id=overallocated_invoice_id,
+                                supplier_id=supplier_id,
+                                amount=Decimal("150.00"),
+                                idempotency_key="aging-overalloc-allocation-key-2",
+                                created_by=creator_id,
+                            )
+                        )
+                        await session.flush()
+
+                persisted_allocation_ids = set(
+                    await session.scalars(
+                        select(SupplierPaymentAllocation.id).where(
+                            SupplierPaymentAllocation.organization_id == organization_id,
+                            SupplierPaymentAllocation.invoice_id == overallocated_invoice_id,
+                        )
+                    )
+                )
+                assert persisted_allocation_ids == {"supplier-invoice-api-overalloc-allocation-1"}
 
                 aggregate_rows = await SupplierInvoiceRepository(session).aggregate_approved_exposure_aging(
                     organization_id, date(2026, 10, 20)
@@ -640,17 +657,16 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                     row for row in aggregate_rows
                     if row["supplier_id"] == supplier_id and row["currency_code"] == "XAF"
                 )
-                assert overallocated_row["overallocated_invoice_count"] == 1
+                assert overallocated_row["overallocated_invoice_count"] == 0
+                assert overallocated_row["total_amount"] == Decimal("930.00")
 
-                rejected_aging = await client.get(
+                guarded_aging = await client.get(
                     "/api/v1/supplier-invoices/aging",
                     params={"as_of_date": "2026-10-20"},
                     headers={"Authorization": f"Bearer {approver_token}"},
                 )
-                assert rejected_aging.status_code == 409, rejected_aging.text
-                assert rejected_aging.json()["detail"] == (
-                    "Supplier invoice allocations exceed its approved amount"
-                )
+                assert guarded_aging.status_code == 200, guarded_aging.text
+
 
 
             audit_rows = list(
