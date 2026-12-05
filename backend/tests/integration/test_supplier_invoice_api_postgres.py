@@ -22,6 +22,7 @@ from app.models.supplier_payment import (
     SupplierPaymentReversal,
 )
 from app.models.user import User
+from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository
 
 
 @pytest.mark.asyncio
@@ -631,8 +632,6 @@ async def test_supplier_invoice_api_preserves_workflow_and_tenant_boundary() -> 
                     ),
                 ])
                 await session.flush()
-
-                from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository
 
                 aggregate_rows = await SupplierInvoiceRepository(session).aggregate_approved_exposure_aging(
                     organization_id, date(2026, 10, 20)
