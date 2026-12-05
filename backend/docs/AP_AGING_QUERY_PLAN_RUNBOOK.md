@@ -68,15 +68,25 @@ A performance change is justified only when:
 
 Do not add an index solely because a plan contains a sequential scan. Do not optimize away integrity checks or the reversal exclusion to improve elapsed time.
 
-## Outstanding behavioral evidence
+## Behavioral evidence inventory
 
-A query-plan result does not replace PostgreSQL behavioral contracts. Before treating AP Aging as complete, the integration suite should independently cover:
-- every SQL bucket boundary (due today, 1, 30, 31, 60, 61, 90, and 91 days overdue);
-- at least two currencies in the same supplier result set, without cross-currency addition;
-- a fully settled invoice;
-- an over-allocation;
-- a cross-supplier and cross-currency allocation rejected by database constraints;
-- a reversed payment whose historical allocation remains stored but does not reduce exposure;
-- organization isolation.
+The current PostgreSQL API contract in `backend/tests/integration/test_supplier_invoice_api_postgres.py` exercises the aggregate against a real PostgreSQL session and currently demonstrates:
+- an active allocation reduces invoice exposure;
+- an allocation whose payment has a reversal row remains in history but does not reduce exposure;
+- a fully allocated approved invoice is omitted from the exposure result;
+- a different organization receives no rows for the same report request;
+- the database rejects cross-supplier and cross-currency allocation attempts.
 
-The existing API contract and unit tests cover only part of this list. Report the exact tests and exact-head CI run that have actually executed; do not infer coverage from this checklist.
+The SQL compilation test in `backend/tests/unit/test_supplier_invoice_aging_query_shape.py` additionally guards the tenant, reversal, supplier, currency, grouping, and bucket-expression shape. It is not behavioral PostgreSQL evidence.
+
+The following items remain distinct gaps and must not be inferred from the checks above:
+- behavioral assertions for all eight date points: due today, 1, 30, 31, 60, 61, 90, and 91 days overdue;
+- an aggregate result containing at least two currencies for the same supplier, with exact per-currency totals;
+- a persisted over-allocation reaching the aggregate integrity counter (the normal database constraints should reject invalid writes, so this requires a deliberately isolated constraint-bypass fixture or a lower-level controlled test, never a production mutation);
+- a representative-volume query-plan assessment with captured PostgreSQL version, schema revision, cardinalities, parameters, and cache protocol.
+
+Before treating AP Aging as complete, add and run explicit tests for those gaps. Report the exact test names and exact-head CI run that have actually executed; do not infer coverage from this checklist.
+
+## Query-plan evidence retention
+
+Store the raw JSON plan and its capture metadata together. The metadata must identify the exact commit, migration/schema revision, PostgreSQL major/minor version, fixture-generation procedure, row counts, bound parameter types, and cache protocol. Redact credentials and tenant identifiers. A plan without this metadata is not reproducible evidence.
