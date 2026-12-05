@@ -45,6 +45,13 @@ def validate_connected_benchmark_database(
     return connected
 
 
+def validate_read_only_transaction_status(read_only: str | None) -> str:
+    """Require PostgreSQL to confirm that the current transaction is read-only."""
+    if read_only != "on":
+        raise RuntimeError("PostgreSQL did not confirm a read-only transaction.")
+    return read_only
+
+
 def benchmark_url() -> str:
     if os.getenv("FIP_ALLOW_AP_AGING_BENCHMARK") != "YES":
         raise RuntimeError("Set FIP_ALLOW_AP_AGING_BENCHMARK=YES after confirming the target is disposable.")
@@ -69,8 +76,7 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                 database_name, read_only, server_version = safety
                 expected_database = make_url(os.environ["FIP_AP_AGING_BENCHMARK_DATABASE_URL"]).database
                 validate_connected_benchmark_database(expected_database, database_name)
-                if read_only != "on":
-                    raise RuntimeError("PostgreSQL did not confirm a read-only transaction.")
+                validate_read_only_transaction_status(read_only)
 
                 repository = SupplierInvoiceRepository(connection)  # builder performs no I/O
                 statement = repository.build_approved_exposure_aging_statement(
