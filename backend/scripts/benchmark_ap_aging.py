@@ -13,10 +13,11 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from sqlalchemy import text
+from sqlalchemy import Select, text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql.elements import TextClause
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_ROOT))
@@ -52,6 +53,16 @@ def validate_read_only_transaction_status(read_only: str | None) -> str:
     return read_only
 
 
+def build_parameterized_explain(statement: Select) -> tuple[TextClause, dict]:
+    """Wrap a SQLAlchemy statement without embedding tenant/date bind values in SQL or artifacts."""
+    compiled = statement.compile(dialect=postgresql.dialect(paramstyle="named"))
+    explain_sql = (
+        "EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON) "
+        + str(compiled)
+    )
+    return text(explain_sql), dict(compiled.params)
+
+
 def benchmark_url() -> str:
     if os.getenv("FIP_ALLOW_AP_AGING_BENCHMARK") != "YES":
         raise RuntimeError("Set FIP_ALLOW_AP_AGING_BENCHMARK=YES after confirming the target is disposable.")
@@ -63,7 +74,8 @@ def benchmark_url() -> str:
 
 
 async def run(organization_id: str, as_of_date: date, output: str | None) -> dict:
-    engine = create_async_engine(benchmark_url(), pool_pre_ping=True)
+    database_url = benchmark_url()
+    engine = create_async_engine(database_url, pool_pre_ping=True)
     try:
         async with engine.connect() as connection:
             async with connection.begin():
@@ -74,7 +86,7 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                     )
                 ).one()
                 database_name, read_only, server_version = safety
-                expected_database = make_url(os.environ["FIP_AP_AGING_BENCHMARK_DATABASE_URL"]).database
+                expected_database = make_url(database_url).database
                 validate_connected_benchmark_database(expected_database, database_name)
                 validate_read_only_transaction_status(read_only)
 
@@ -83,16 +95,9 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                     organization_id=organization_id,
                     as_of_date=as_of_date,
                 )
-                compiled = statement.compile(
-                    dialect=postgresql.dialect(),
-                    compile_kwargs={"literal_binds": True},
-                )
-                plan_sql = (
-                    "EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON) "
-                    + str(compiled)
-                )
+                explain_statement, parameters = build_parameterized_explain(statement)
                 plan = (
-                    await connection.execute(text(plan_sql))
+                    await connection.execute(explain_statement, parameters)
                 ).scalar_one()
                 table_stats = (
                     await connection.execute(
