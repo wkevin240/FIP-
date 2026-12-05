@@ -79,4 +79,4 @@ A query-plan result does not replace PostgreSQL behavioral contracts. Before tre
 - a reversed payment whose historical allocation remains stored but does not reduce exposure;
 - organization isolation.
 
-The existing API contract and unit tests cover only part of this list. Report the exact tests and exact-head CI run that have actually executed; do not infer coverage from this checklist.
+The existing API contract `test_supplier_invoice_api_preserves_workflow_and_tenant_boundary` now explicitly covers the over-allocation counter without disabling database constraints: two individually valid allocations of 150.00 against one approved invoice of 200.00 yield `overallocated_invoice_count == 1`, and the API returns HTTP 409. The integration test uses its existing isolated transaction and unconditional rollback teardown. This does not bypass cross-supplier or cross-currency constraints. Report the exact test and exact-head CI run that have actually executed; do not infer coverage from this checklist.
