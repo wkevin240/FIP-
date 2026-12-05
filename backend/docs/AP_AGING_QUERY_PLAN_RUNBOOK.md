@@ -68,15 +68,24 @@ A performance change is justified only when:
 
 Do not add an index solely because a plan contains a sequential scan. Do not optimize away integrity checks or the reversal exclusion to improve elapsed time.
 
-## Outstanding behavioral evidence
+## Behavioral evidence already present
 
-A query-plan result does not replace PostgreSQL behavioral contracts. Before treating AP Aging as complete, the integration suite should independently cover:
-- every SQL bucket boundary (due today, 1, 30, 31, 60, 61, 90, and 91 days overdue);
-- at least two currencies in the same supplier result set, without cross-currency addition;
-- a fully settled invoice;
-- an over-allocation;
-- a cross-supplier and cross-currency allocation rejected by database constraints;
-- a reversed payment whose historical allocation remains stored but does not reduce exposure;
-- organization isolation.
+The PostgreSQL integration contract `test_supplier_invoice_api_preserves_workflow_and_tenant_boundary` exercises the AP Aging query through the API and repository. On the current AP test branch it verifies:
 
-The existing API contract `test_supplier_invoice_api_preserves_workflow_and_tenant_boundary` verifies the database-level cumulative-allocation guard: after a first 150.00 allocation against an approved 200.00 invoice, a second 150.00 allocation is rejected inside a savepoint. The test confirms that only the first allocation persists, the aggregate reports no over-allocated invoice, and the aging endpoint remains available. This is the reachable invariant under the current database trigger; it does **not** exercise the defensive `overallocated_invoice_count > 0` branch. Reaching that branch would require a separately reviewed legacy-corruption/repair fixture or a controlled database-state restoration, not disabling constraints in this integration contract. Report the exact test and exact-head CI run that have actually executed; do not infer coverage from this checklist.
+- active allocations reduce the approved invoice exposure while allocations belonging to reversed payments remain historical and do not reduce exposure;
+- fully settled invoices contribute no aging row;
+- a different organization sees an empty aging result and cannot read the other organization's invoice;
+- cross-supplier and cross-currency allocations are rejected by PostgreSQL inside savepoints, after which the surrounding transaction and aging endpoint remain usable;
+- all eight due-date points (due today, 1, 30, 31, 60, 61, 90, and 91 days overdue) land in the expected five buckets, with bucket totals conserved;
+- one supplier's XAF and EUR exposures remain separate rows;
+- a second allocation that would cumulatively exceed an approved invoice is rejected by the database guard, only the first allocation remains persisted, and the aggregate retains the expected exposure with an over-allocation count of zero.
+
+The positive `overallocated_invoice_count` branch is defensive under the current write-time trigger: this integration test deliberately verifies the reachable invariant and does not manufacture a corrupt state by disabling constraints. Testing a restored legacy-corruption state requires a separately reviewed restoration/repair fixture.
+
+These are repository-level test assertions, not a substitute for reporting the exact-head CI result. Before relying on this evidence, verify that the named test is present at the reviewed commit and cite the workflow run for that exact SHA.
+
+## Remaining performance evidence
+
+AP Aging still lacks a reproducible representative-volume query-plan assessment. The benchmark must capture the exact repository-generated statement and parameters, PostgreSQL version, schema revision, cardinalities, distribution, cache protocol, planning/execution time, buffer activity, and raw JSON plan. Compare result rows, all five bucket amounts, and integrity counters before comparing performance.
+
+Do not claim AP Aging performance is validated until the benchmark has been run on a disposable PostgreSQL database and its artifacts are retained. No production database or production business data is required for this assessment.
