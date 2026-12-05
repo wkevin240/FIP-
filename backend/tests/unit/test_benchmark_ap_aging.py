@@ -12,7 +12,11 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from scripts.benchmark_ap_aging import benchmark_url, validate_benchmark_database_name
+from scripts.benchmark_ap_aging import (  # noqa: E402
+    benchmark_url,
+    validate_benchmark_database_name,
+    validate_connected_benchmark_database,
+)
 
 
 def test_benchmark_database_name_accepts_explicit_benchmark_suffixes() -> None:
@@ -24,6 +28,29 @@ def test_benchmark_database_name_accepts_explicit_benchmark_suffixes() -> None:
 def test_benchmark_database_name_rejects_non_benchmark_targets(database: str | None) -> None:
     with pytest.raises(RuntimeError, match="must end with"):
         validate_benchmark_database_name(database)
+
+
+def test_connected_benchmark_database_accepts_exact_configured_target() -> None:
+    assert validate_connected_benchmark_database(
+        "fip_perf_benchmark",
+        "fip_perf_benchmark",
+    ) == "fip_perf_benchmark"
+
+
+def test_connected_benchmark_database_rejects_routed_to_different_database() -> None:
+    with pytest.raises(RuntimeError, match="does not match"):
+        validate_connected_benchmark_database(
+            "fip_perf_benchmark",
+            "another_benchmark",
+        )
+
+
+def test_connected_benchmark_database_rejects_non_benchmark_server_identity() -> None:
+    with pytest.raises(RuntimeError, match="must end with"):
+        validate_connected_benchmark_database(
+            "fip_perf_benchmark",
+            "fip_production",
+        )
 
 
 def test_benchmark_url_requires_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
