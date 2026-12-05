@@ -1,0 +1,36 @@
+from __future__ import annotations
+
+import pytest
+
+from scripts.benchmark_ap_aging import benchmark_url, validate_benchmark_database_name
+
+
+def test_benchmark_database_name_accepts_explicit_benchmark_suffixes() -> None:
+    assert validate_benchmark_database_name("fip_perf_benchmark") == "fip_perf_benchmark"
+    assert validate_benchmark_database_name("fip_bench") == "fip_bench"
+
+
+@pytest.mark.parametrize("database", [None, "", "fip", "fip_production", "benchmark_fip"])
+def test_benchmark_database_name_rejects_non_benchmark_targets(database: str | None) -> None:
+    with pytest.raises(RuntimeError, match="must end with"):
+        validate_benchmark_database_name(database)
+
+
+def test_benchmark_url_requires_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FIP_ALLOW_AP_AGING_BENCHMARK", raising=False)
+    monkeypatch.setenv(
+        "FIP_AP_AGING_BENCHMARK_DATABASE_URL",
+        "postgresql+asyncpg://user:secret@localhost/fip_benchmark",
+    )
+    with pytest.raises(RuntimeError, match="FIP_ALLOW_AP_AGING_BENCHMARK"):
+        benchmark_url()
+
+
+def test_benchmark_url_rejects_non_benchmark_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FIP_ALLOW_AP_AGING_BENCHMARK", "YES")
+    monkeypatch.setenv(
+        "FIP_AP_AGING_BENCHMARK_DATABASE_URL",
+        "postgresql+asyncpg://user:secret@localhost/fip_production",
+    )
+    with pytest.raises(RuntimeError, match="must end with"):
+        benchmark_url()
