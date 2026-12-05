@@ -14,7 +14,7 @@ This runbook defines how to collect reproducible query-plan evidence for the sup
 
 ## Capture the statement
 
-Capture the exact SQL and bound parameters emitted by the repository method `aggregate_approved_exposure_aging` for a fixed organization and `as_of_date`. Use the SQLAlchemy statement from the repository rather than rewriting the joins by hand. Preserve parameter types, especially UUID/text identifiers and dates.
+Call `SupplierInvoiceRepository.build_approved_exposure_aging_statement(organization_id, as_of_date)` to obtain the exact production `Select` without executing it. Compile that object with the PostgreSQL dialect to capture SQL and bound parameters. The API execution path calls this same builder through `aggregate_approved_exposure_aging`; do not duplicate or manually rewrite the query in a benchmark. Preserve parameter types, especially UUID/text identifiers and dates. A unit contract verifies the tenant/date bind values and the required query guards.
 
 The statement being measured must be the production query shape, including:
 - the allocation aggregate grouped by organization and invoice;
@@ -79,4 +79,13 @@ A query-plan result does not replace PostgreSQL behavioral contracts. Before tre
 - a reversed payment whose historical allocation remains stored but does not reduce exposure;
 - organization isolation.
 
-The existing API contract and unit tests cover only part of this list. Report the exact tests and exact-head CI run that have actually executed; do not infer coverage from this checklist.
+The AP Aging integration contract and unit tests on the dependent branches cover the listed reversal, tenant, currency, settlement, boundary, and allocation-write protections. Confirm the exact base/head dependency and exact-head CI run before claiming those tests validate a candidate benchmark branch; do not infer coverage from this checklist.
+
+
+## Statement-capture implementation
+
+The repository exposes `build_approved_exposure_aging_statement(organization_id, as_of_date)` as a pure statement-construction method. It performs no database I/O. The normal aggregate method executes the statement returned by this builder, so SQL capture and production execution share one query definition.
+
+The statement-builder contract test compiles the returned object with the PostgreSQL dialect and checks the organization/date bind parameters, reversal exclusion, tenant guards, five bucket aliases, and integrity counter. This proves construction and SQL shape only; it does not prove query performance or PostgreSQL execution.
+
+A benchmark runner must still execute EXPLAIN against a disposable PostgreSQL database with approved performance-only fixtures. Keep generated benchmark fixtures separate from business records, and retain raw JSON plans plus environment metadata as artifacts.
