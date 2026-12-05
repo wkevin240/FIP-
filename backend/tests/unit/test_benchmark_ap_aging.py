@@ -1,6 +1,16 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import pytest
+
+# The CLI lives under backend/scripts, while CI invokes pytest from the
+# repository root. Add the backend root explicitly so the same module is
+# importable in both the CLI and test execution contexts.
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
 
 from scripts.benchmark_ap_aging import benchmark_url, validate_benchmark_database_name
 
