@@ -9,20 +9,24 @@ import os
 import re
 import subprocess
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
 
 _REVISION = re.compile(r"^[0-9a-f]{7,64}$")
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
 def read_code_revision() -> str:
-    """Read the checked-out Git commit; never accept a manually typed revision."""
+    """Read HEAD from this checkout, independent of the caller's working directory."""
     completed = subprocess.run(
         ["git", "rev-parse", "--verify", "HEAD"],
         check=True,
         capture_output=True,
         text=True,
+        cwd=_REPOSITORY_ROOT,
+        timeout=10,
     )
     revision = completed.stdout.strip().lower()
     if not _REVISION.fullmatch(revision):
@@ -69,9 +73,7 @@ async def collect_capture_provenance(
         raise RuntimeError("A date-only AP Aging reference date is required.")
 
     database, server_version = (
-        await connection.execute(
-            text("SELECT current_database(), version()")
-        )
+        await connection.execute(text("SELECT current_database(), version()"))
     ).one()
     schema_revision = (
         await connection.execute(text("SELECT version_num FROM alembic_version"))
