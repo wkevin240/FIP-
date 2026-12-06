@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 import sys
 from datetime import date
 from pathlib import Path
@@ -20,6 +22,7 @@ from scripts.benchmark_ap_aging import (  # noqa: E402
     validate_benchmark_database_name,
     validate_connected_benchmark_database,
     validate_read_only_transaction_status,
+    write_private_json,
 )
 
 
@@ -100,3 +103,24 @@ def test_explain_keeps_bound_values_out_of_sql_text() -> None:
     assert "EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, VERBOSE, FORMAT JSON)" in str(
         explain_statement
     )
+
+
+
+def test_plan_artifact_is_created_with_owner_only_permissions(tmp_path: Path) -> None:
+    target = tmp_path / "plan.json"
+
+    write_private_json(target, {"plan": [{"Node Type": "Seq Scan"}]})
+
+    assert target.read_text(encoding="utf-8").endswith("\n")
+    if os.name == "posix":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_plan_artifact_refuses_to_overwrite_existing_file(tmp_path: Path) -> None:
+    target = tmp_path / "existing-plan.json"
+    target.write_text("preserve-me", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        write_private_json(target, {"plan": []})
+
+    assert target.read_text(encoding="utf-8") == "preserve-me"
