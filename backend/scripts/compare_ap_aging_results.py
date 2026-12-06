@@ -44,6 +44,10 @@ def _index(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], dict[str,
                 raise ValueError(
                     f"row {position} identity field {field} must be a non-empty string"
                 )
+            if value != value.strip():
+                raise ValueError(
+                    f"row {position} identity field {field} must not have surrounding whitespace"
+                )
             key_parts.append(value)
         key = (key_parts[0], key_parts[1])
         if key in indexed:
