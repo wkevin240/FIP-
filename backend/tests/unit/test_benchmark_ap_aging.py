@@ -137,3 +137,15 @@ def test_plan_artifact_serialization_failure_does_not_create_file(tmp_path: Path
         write_private_json(target, cyclic_payload)
 
     assert not target.exists()
+
+
+def test_benchmark_cli_requires_private_output_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.benchmark_ap_aging import main
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["benchmark_ap_aging.py", "--organization-id", "org", "--as-of-date", "2026-12-06"],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2

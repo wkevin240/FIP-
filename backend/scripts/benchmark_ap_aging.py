@@ -149,11 +149,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--organization-id", required=True)
     parser.add_argument("--as-of-date", required=True, type=date.fromisoformat)
-    parser.add_argument("--output", help="Optional JSON output path; defaults to stdout.")
+    parser.add_argument("--output", required=True, help="Required private JSON artifact path; raw plans are never written to stdout.")
     args = parser.parse_args()
-    result = asyncio.run(run(args.organization_id, args.as_of_date, args.output))
-    if not args.output:
-        print(json.dumps(result, indent=2, default=str))
+    asyncio.run(run(args.organization_id, args.as_of_date, args.output))
 
 
 if __name__ == "__main__":
