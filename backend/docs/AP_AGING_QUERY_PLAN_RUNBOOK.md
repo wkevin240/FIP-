@@ -98,9 +98,9 @@ Example (run from `backend/`):
 ```bash
 export FIP_AP_AGING_BENCHMARK_DATABASE_URL='postgresql+asyncpg://.../fip_benchmark'
 export FIP_ALLOW_AP_AGING_BENCHMARK=YES
-python scripts/benchmark_ap_aging.py \\
-  --organization-id '<benchmark-organization-id>' \\
-  --as-of-date 2026-12-05 \\
+python scripts/benchmark_ap_aging.py \
+  --organization-id '<benchmark-organization-id>' \
+  --as-of-date 2026-12-05 \
   --output /restricted/benchmark-artifacts/ap-aging-plan.json
 ```
 
@@ -110,11 +110,11 @@ These safeguards reduce accidental writes; they do not prove that a database is 
 
 ## Exact result-equivalence gate
 
-`backend/scripts/compare_ap_aging_results.py` provides a deterministic, database-independent comparison for two captured AP Aging row sets. It compares the composite identity (`supplier_id`, `currency_code`) and every returned financial field: the five aging buckets and `overallocated_invoice_count`. Row order is ignored; duplicate identities, missing required fields, null/non-finite amounts, booleans used as numbers, and invalid integrity counts fail closed.
+`backend/scripts/compare_ap_aging_results.py` provides a deterministic, database-independent comparison for two captured AP Aging row sets. It compares the composite identity (`supplier_id`, `currency_code`) and every returned financial field: the five aging buckets and `overallocated_invoice_count`. Row order is ignored; duplicate identities, missing required fields, null/non-finite amounts, booleans used as numbers, invalid integrity counts, and any unrecognized result field fail closed. Rejecting unknown fields is important: if a future query adds a financial bucket or integrity metric, an older comparator must not silently ignore it and declare the captures equivalent.
 
 The comparator uses decimal arithmetic and exact equality. It does not apply tolerances, aggregate across currencies, fabricate inputs, query PostgreSQL, or prove that either capture came from a particular database or code revision. Capture provenance and environment equivalence must be established separately before interpreting a successful comparison as evidence. Difference reports intentionally contain only the mismatched field names: supplier identifiers, currency codes, and baseline/candidate monetary values are omitted so routine logs and CI output do not disclose financial details. Validation errors follow the same rule: they identify the row position and field, never the rejected identity or submitted value. Operators needing row-level investigation must use the restricted source artifacts under the applicable access controls; do not add sensitive values to ordinary comparison output.
 
-Unit tests cover order independence, decimal normalization, bucket/counter drift, missing/added groups, and malformed result rows. They also assert that invalid-row errors do not disclose identities or values. These tests validate the comparator contract only; they are not substitutes for comparing two real captures from the same approved benchmark dataset.
+Unit tests cover order independence, decimal normalization, bucket/counter drift, missing/added groups, malformed result rows, and rejection of unrecognized result fields. They also assert that invalid-row errors do not disclose identities or values. These tests validate the comparator contract only; they are not substitutes for comparing two real captures from the same approved benchmark dataset.
 
 ## Capture provenance gate
 
