@@ -88,3 +88,19 @@ def test_comparison_differences_do_not_disclose_supplier_currency_or_amounts() -
     assert "XAF" not in rendered
     assert "EUR" not in rendered
     assert all(set(item) == {"field"} for item in result["differences"])
+
+
+@pytest.mark.parametrize("bad_rows", [
+    [row(supplier_id="private-supplier") , row(supplier_id="private-supplier")],
+    [row(supplier_id="private-supplier", current_amount="private-amount")],
+    [row(supplier_id="private-supplier", current_amount="NaN")],
+    [row(supplier_id="private-supplier", overallocated_invoice_count=-1)],
+])
+def test_validation_errors_do_not_disclose_row_identity_or_values(bad_rows) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        compare_ap_aging_results(bad_rows, [])
+
+    message = str(exc_info.value)
+    assert "private-supplier" not in message
+    assert "private-amount" not in message
+    assert "XAF" not in message
