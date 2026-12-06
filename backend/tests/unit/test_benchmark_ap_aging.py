@@ -20,6 +20,7 @@ from scripts.benchmark_ap_aging import (  # noqa: E402
     benchmark_url,
     build_parameterized_explain,
     validate_benchmark_database_name,
+    validate_capture_provenance_consistency,
     validate_connected_benchmark_database,
     validate_read_only_transaction_status,
     write_private_json,
@@ -149,3 +150,46 @@ def test_benchmark_cli_requires_private_output_path(monkeypatch: pytest.MonkeyPa
     with pytest.raises(SystemExit) as error:
         main()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "field,override",
+    [
+        ("database", "other_benchmark"),
+        ("postgresql_version", "PostgreSQL 16"),
+        ("organization_id", "other-org"),
+        ("as_of_date", "2026-12-05"),
+    ],
+)
+def test_capture_provenance_rejects_conflicting_runtime_facts(field, override) -> None:
+    provenance = {
+        "database": "fip_benchmark",
+        "postgresql_version": "PostgreSQL 17.2",
+        "organization_id": "org-benchmark",
+        "as_of_date": "2026-12-06",
+    }
+    provenance[field] = override
+
+    with pytest.raises(RuntimeError, match=field):
+        validate_capture_provenance_consistency(
+            provenance,
+            database="fip_benchmark",
+            postgresql_version="PostgreSQL 17.2",
+            organization_id="org-benchmark",
+            as_of_date=date(2026, 12, 6),
+        )
+
+
+def test_capture_provenance_accepts_matching_runtime_facts() -> None:
+    validate_capture_provenance_consistency(
+        {
+            "database": "fip_benchmark",
+            "postgresql_version": "PostgreSQL 17.2",
+            "organization_id": "org-benchmark",
+            "as_of_date": "2026-12-06",
+        },
+        database="fip_benchmark",
+        postgresql_version="PostgreSQL 17.2",
+        organization_id="org-benchmark",
+        as_of_date=date(2026, 12, 6),
+    )

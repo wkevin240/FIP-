@@ -54,6 +54,34 @@ def validate_read_only_transaction_status(read_only: str | None) -> str:
     return read_only
 
 
+def validate_capture_provenance_consistency(
+    provenance: dict,
+    *,
+    database: str,
+    postgresql_version: str,
+    organization_id: str,
+    as_of_date: date,
+) -> None:
+    """Reject artifacts whose duplicated runtime facts disagree with provenance."""
+    expected = {
+        "database": database,
+        "postgresql_version": postgresql_version,
+        "organization_id": organization_id,
+        "as_of_date": as_of_date.isoformat(),
+    }
+    if not isinstance(provenance, dict):
+        raise RuntimeError("Capture provenance must be an object.")
+    mismatches = [
+        field for field, value in expected.items()
+        if provenance.get(field) != value
+    ]
+    if mismatches:
+        raise RuntimeError(
+            "Capture provenance conflicts with independently observed capture facts: "
+            + ", ".join(mismatches)
+        )
+
+
 def build_parameterized_explain(statement: Select) -> tuple[TextClause, dict]:
     """Wrap a SQLAlchemy statement without embedding tenant/date bind values in SQL or artifacts."""
     compiled = statement.compile(dialect=postgresql.dialect(paramstyle="named"))
@@ -107,6 +135,14 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                 # Missing Alembic/fixture/cache metadata aborts the capture before a plan is emitted.
                 provenance = await collect_capture_provenance(
                     connection,
+                    organization_id=organization_id,
+                    as_of_date=as_of_date,
+                )
+
+                validate_capture_provenance_consistency(
+                    provenance,
+                    database=database_name,
+                    postgresql_version=server_version,
                     organization_id=organization_id,
                     as_of_date=as_of_date,
                 )
