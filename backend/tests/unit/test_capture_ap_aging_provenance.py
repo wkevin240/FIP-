@@ -24,7 +24,7 @@ def test_read_code_revision_uses_repository_root_and_timeout() -> None:
     assert run.call_args.args[0] == ["git", "rev-parse", "--verify", "HEAD"]
     assert run.call_args.kwargs["cwd"] == _REPOSITORY_ROOT
     assert run.call_args.kwargs["timeout"] == 10
-    assert _REPOSITORY_ROOT == Path(__file__).resolve().parents[2]
+    assert _REPOSITORY_ROOT == Path(__file__).resolve().parents[3]
 
 
 @pytest.mark.parametrize("fixture,cache", [(None, "warm"), ("fixture-v1", None), (" ", "warm")])
