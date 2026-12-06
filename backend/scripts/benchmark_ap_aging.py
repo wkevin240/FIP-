@@ -63,6 +63,18 @@ def build_parameterized_explain(statement: Select) -> tuple[TextClause, dict]:
     return text(explain_sql), dict(compiled.params)
 
 
+def write_private_json(output: str | Path, payload: dict) -> None:
+    """Create a new plan artifact with owner-only permissions; never overwrite an existing path."""
+    path = Path(output)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2, default=str)
+        stream.write("\\n")
+
+
 def benchmark_url() -> str:
     if os.getenv("FIP_ALLOW_AP_AGING_BENCHMARK") != "YES":
         raise RuntimeError("Set FIP_ALLOW_AP_AGING_BENCHMARK=YES after confirming the target is disposable.")
