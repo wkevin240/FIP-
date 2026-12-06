@@ -108,7 +108,6 @@ The runner requires the explicit opt-in and a configured database name ending in
 
 These safeguards reduce accidental writes; they do not prove that a database is disposable. The operator remains responsible for verifying the target, fixture provenance, and access controls before setting the opt-in. The runner does not seed data, collect exact business totals, or compare baseline/candidate outputs. Do not run it against production.
 
-
 ## Exact result-equivalence gate
 
 `backend/scripts/compare_ap_aging_results.py` provides a deterministic, database-independent comparison for two captured AP Aging row sets. It compares the composite identity (`supplier_id`, `currency_code`) and every returned financial field: the five aging buckets and `overallocated_invoice_count`. Row order is ignored; duplicate identities, missing required fields, null/non-finite amounts, booleans used as numbers, and invalid integrity counts fail closed.
@@ -116,3 +115,11 @@ These safeguards reduce accidental writes; they do not prove that a database is 
 The comparator uses decimal arithmetic and exact equality. It does not apply tolerances, aggregate across currencies, fabricate inputs, query PostgreSQL, or prove that either capture came from a particular database or code revision. Capture provenance and environment equivalence must be established separately before interpreting a successful comparison as evidence.
 
 Unit tests cover order independence, decimal normalization, bucket/counter drift, missing/added groups, and malformed result rows. These tests validate the comparator contract only; they are not substitutes for comparing two real captures from the same approved benchmark dataset.
+
+## Capture provenance gate
+
+`backend/scripts/compare_ap_aging_provenance.py` validates the metadata required before two captures may be treated as comparable. It requires exact, non-empty, trimmed values for database, PostgreSQL version, schema revision, application code revision, organization, as-of date, approved fixture revision, and cache protocol. A difference in any field blocks comparability.
+
+This is deliberately a validator, not an attestation mechanism: it does not discover or prove the values supplied by an operator. Capture tooling must record these values from their authoritative sources before the gate can be meaningful. In particular, a manually typed revision or fixture label is not proof of provenance. Do not treat a passing metadata comparison as evidence of financial equivalence; run the exact result comparator as a separate gate after obtaining both real captures.
+
+The unit tests use explicitly labeled contract values to exercise validation behavior only. They are not benchmark captures and do not represent business data.
