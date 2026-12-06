@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -40,9 +40,9 @@ async def test_collection_requires_explicit_fixture_and_cache_labels(fixture, ca
 
 @pytest.mark.asyncio
 async def test_collection_reads_database_and_alembic_revision_from_postgres() -> None:
-    first = AsyncMock()
+    first = MagicMock()
     first.one.return_value = ("fip_benchmark", "PostgreSQL 17.2")
-    second = AsyncMock()
+    second = MagicMock()
     second.scalar_one.return_value = "migration_abc"
     connection = AsyncMock()
     connection.execute.side_effect = [first, second]
