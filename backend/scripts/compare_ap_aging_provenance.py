@@ -46,8 +46,7 @@ def compare_capture_provenance(
     differences = [
         {
             "field": field,
-            "baseline": left[field],
-            "candidate": right[field],
+            # Values may contain tenant or environment identifiers; keep reports redacted.
         }
         for field in PROVENANCE_FIELDS
         if left[field] != right[field]
