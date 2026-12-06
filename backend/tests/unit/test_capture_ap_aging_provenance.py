@@ -113,3 +113,61 @@ async def test_collection_rejects_datetime_as_reference_date_before_database_acc
             cache_protocol="warm-cache",
         )
     connection.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "database,server_version,schema_revision",
+    [
+        ("fip_benchmark", " PostgreSQL 17.2", "migration_abc"),
+        ("fip_benchmark", "PostgreSQL 17.2 ", "migration_abc"),
+        ("fip_benchmark", "PostgreSQL 17.2", " migration_abc"),
+        ("fip_benchmark", "PostgreSQL 17.2", "migration_abc "),
+    ],
+)
+@pytest.mark.asyncio
+async def test_collection_rejects_whitespace_padded_authority_values(
+    database, server_version, schema_revision
+) -> None:
+    first = MagicMock()
+    first.one.return_value = (database, server_version)
+    second = MagicMock()
+    second.scalar_one.return_value = schema_revision
+    connection = AsyncMock()
+    connection.execute.side_effect = [first, second]
+
+    with pytest.raises(RuntimeError, match="valid"):
+        await collect_capture_provenance(
+            connection,
+            organization_id="org-benchmark",
+            as_of_date=date(2026, 12, 6),
+            fixture_revision="approved-fixture-revision",
+            cache_protocol="warm-cache",
+        )
+
+
+@pytest.mark.parametrize("organization_id", [None, "", " ", " org-benchmark"])
+@pytest.mark.asyncio
+async def test_collection_rejects_invalid_organization_before_database_access(
+    organization_id,
+) -> None:
+    connection = AsyncMock()
+    with pytest.raises(RuntimeError, match="organization"):
+        await collect_capture_provenance(
+            connection,
+            organization_id=organization_id,
+            as_of_date=date(2026, 12, 6),
+            fixture_revision="approved-fixture-revision",
+            cache_protocol="warm-cache",
+        )
+    connection.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stdout", ["", "not-a-git-sha", "g" * 40, "a" * 6])
+def test_read_code_revision_rejects_invalid_git_output(stdout) -> None:
+    completed = type("Completed", (), {"stdout": stdout})()
+    with patch(
+        "scripts.capture_ap_aging_provenance.subprocess.run",
+        return_value=completed,
+    ):
+        with pytest.raises(RuntimeError, match="valid checked-out Git revision"):
+            read_code_revision()
