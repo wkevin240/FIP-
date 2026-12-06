@@ -65,7 +65,7 @@ def build_parameterized_explain(statement: Select) -> tuple[TextClause, dict]:
 
 def write_private_json(output: str | Path, payload: dict) -> None:
     """Serialize first, then exclusively create a private artifact without overwriting."""
-    serialized = json.dumps(payload, indent=2, default=str) + "\\n"
+    serialized = json.dumps(payload, indent=2, default=str) + "\n"
     path = Path(output)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
