@@ -22,68 +22,44 @@ def row(**overrides):
 def test_comparison_is_order_independent_and_decimal_exact() -> None:
     first = row()
     second = row(supplier_id="another-key", currency_code="EUR", current_amount="2.5")
-
     result = compare_ap_aging_results([first, second], [second, first])
-
-    assert result == {
-        "equivalent": True,
-        "baseline_rows": 2,
-        "candidate_rows": 2,
-        "differences": [],
-    }
+    assert result == {"equivalent": True, "baseline_rows": 2, "candidate_rows": 2, "differences": []}
 
 
 def test_comparison_detects_bucket_and_integrity_counter_changes() -> None:
-    baseline = row()
-    candidate = row(current_amount="9.99", overallocated_invoice_count=1)
-
-    result = compare_ap_aging_results([baseline], [candidate])
-
+    result = compare_ap_aging_results([row()], [row(current_amount="9.99", overallocated_invoice_count=1)])
     assert result["equivalent"] is False
-    assert [item["field"] for item in result["differences"]] == [
-        "current_amount",
-        "overallocated_invoice_count",
-    ]
+    assert [item["field"] for item in result["differences"]] == ["current_amount", "overallocated_invoice_count"]
 
 
 def test_comparison_detects_missing_and_added_supplier_currency_groups() -> None:
-    baseline = row()
-    candidate = row(supplier_id="other-supplier")
-
-    result = compare_ap_aging_results([baseline], [candidate])
-
+    result = compare_ap_aging_results([row()], [row(supplier_id="other-supplier")])
     assert [item["field"] for item in result["differences"]] == ["__row__", "__row__"]
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("supplier_id", None),
-        ("supplier_id", 123),
-        ("supplier_id", ""),
-        ("supplier_id", "   "),
-        ("currency_code", None),
-        ("currency_code", 456),
-        ("currency_code", ""),
-        ("currency_code", "  "),
-    ],
-)
+@pytest.mark.parametrize("field,value", [
+    ("supplier_id", None), ("supplier_id", 123), ("supplier_id", ""), ("supplier_id", "   "),
+    ("currency_code", None), ("currency_code", 456), ("currency_code", ""), ("currency_code", "  "),
+])
 def test_comparison_rejects_missing_or_non_string_identity(field, value) -> None:
     with pytest.raises(ValueError, match="identity field"):
         compare_ap_aging_results([row(**{field: value})], [])
 
 
-@pytest.mark.parametrize(
-    "rows",
-    [
-        [row(), row()],
-        [row(current_amount="NaN")],
-        [row(current_amount=True)],
-        [row(overallocated_invoice_count=-1)],
-        [row(overallocated_invoice_count=0.5)],
-        [{**row(), "overdue_90_plus_amount": None}],
-    ],
-)
+@pytest.mark.parametrize("field,value", [
+    ("supplier_id", " supplier-key"), ("supplier_id", "supplier-key "),
+    ("currency_code", " XAF"), ("currency_code", "XAF "),
+])
+def test_comparison_rejects_surrounding_identity_whitespace(field, value) -> None:
+    with pytest.raises(ValueError, match="surrounding whitespace"):
+        compare_ap_aging_results([row(**{field: value})], [])
+
+
+@pytest.mark.parametrize("rows", [
+    [row(), row()], [row(current_amount="NaN")], [row(current_amount=True)],
+    [row(overallocated_invoice_count=-1)], [row(overallocated_invoice_count=0.5)],
+    [{**row(), "overdue_90_plus_amount": None}],
+])
 def test_comparison_rejects_duplicate_or_invalid_result_rows(rows) -> None:
     with pytest.raises(ValueError):
         compare_ap_aging_results(rows, [])
