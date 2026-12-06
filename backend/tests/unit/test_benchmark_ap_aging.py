@@ -165,8 +165,12 @@ def test_capture_provenance_rejects_conflicting_runtime_facts(field, override) -
     provenance = {
         "database": "fip_benchmark",
         "postgresql_version": "PostgreSQL 17.2",
+        "schema_revision": "migration_abc",
+        "code_revision": "abcdef1234567",
         "organization_id": "org-benchmark",
         "as_of_date": "2026-12-06",
+        "fixture_revision": "fixture-revision-1",
+        "cache_protocol": "warm-cache-v1",
     }
     provenance[field] = override
 
@@ -183,13 +187,68 @@ def test_capture_provenance_rejects_conflicting_runtime_facts(field, override) -
 def test_capture_provenance_accepts_matching_runtime_facts() -> None:
     validate_capture_provenance_consistency(
         {
-            "database": "fip_benchmark",
-            "postgresql_version": "PostgreSQL 17.2",
-            "organization_id": "org-benchmark",
-            "as_of_date": "2026-12-06",
-        },
+        "database": "fip_benchmark",
+        "postgresql_version": "PostgreSQL 17.2",
+        "schema_revision": "migration_abc",
+        "code_revision": "abcdef1234567",
+        "organization_id": "org-benchmark",
+        "as_of_date": "2026-12-06",
+        "fixture_revision": "fixture-revision-1",
+        "cache_protocol": "warm-cache-v1",
+    },
         database="fip_benchmark",
         postgresql_version="PostgreSQL 17.2",
         organization_id="org-benchmark",
         as_of_date=date(2026, 12, 6),
     )
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["schema_revision", "code_revision", "fixture_revision", "cache_protocol"],
+)
+def test_capture_provenance_rejects_missing_non_runtime_metadata(field) -> None:
+    provenance = {
+        "database": "fip_benchmark",
+        "postgresql_version": "PostgreSQL 17.2",
+        "schema_revision": "migration_abc",
+        "code_revision": "abcdef1234567",
+        "organization_id": "org-benchmark",
+        "as_of_date": "2026-12-06",
+        "fixture_revision": "fixture-revision-1",
+        "cache_protocol": "warm-cache-v1",
+    }
+    provenance.pop(field)
+
+    with pytest.raises(RuntimeError, match="incomplete or malformed"):
+        validate_capture_provenance_consistency(
+            provenance,
+            database="fip_benchmark",
+            postgresql_version="PostgreSQL 17.2",
+            organization_id="org-benchmark",
+            as_of_date=date(2026, 12, 6),
+        )
+
+
+@pytest.mark.parametrize("value", [None, "", " padded "])
+def test_capture_provenance_rejects_malformed_non_runtime_metadata(value) -> None:
+    provenance = {
+        "database": "fip_benchmark",
+        "postgresql_version": "PostgreSQL 17.2",
+        "schema_revision": "migration_abc",
+        "code_revision": "abcdef1234567",
+        "organization_id": "org-benchmark",
+        "as_of_date": "2026-12-06",
+        "fixture_revision": "fixture-revision-1",
+        "cache_protocol": "warm-cache-v1",
+    }
+    provenance["fixture_revision"] = value
+
+    with pytest.raises(RuntimeError, match="incomplete or malformed"):
+        validate_capture_provenance_consistency(
+            provenance,
+            database="fip_benchmark",
+            postgresql_version="PostgreSQL 17.2",
+            organization_id="org-benchmark",
+            as_of_date=date(2026, 12, 6),
+        )
