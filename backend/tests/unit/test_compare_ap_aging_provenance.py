@@ -58,6 +58,20 @@ def test_provenance_rejects_invalid_or_noncanonical_as_of_dates(value: str) -> N
         validate_capture_provenance(metadata(as_of_date=value))
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"fixture_checksum": "sha256:example"},
+        {"database_password": "must-not-enter-provenance"},
+        {1: "non-string-key"},
+    ],
+)
+def test_provenance_rejects_unknown_or_non_string_fields(extra) -> None:
+    supplied = {**metadata(), **extra}
+    with pytest.raises(ValueError, match="unsupported fields"):
+        validate_capture_provenance(supplied)
+
+
 def test_provenance_requires_an_object() -> None:
     with pytest.raises(ValueError, match="must be an object"):
         validate_capture_provenance(None)
