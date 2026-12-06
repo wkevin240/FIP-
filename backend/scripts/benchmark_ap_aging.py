@@ -24,6 +24,7 @@ sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository  # noqa: E402
 from scripts.capture_ap_aging_provenance import collect_capture_provenance  # noqa: E402
+from scripts.compare_ap_aging_provenance import validate_capture_provenance  # noqa: E402
 
 
 def validate_benchmark_database_name(database: str | None) -> str:
@@ -62,18 +63,21 @@ def validate_capture_provenance_consistency(
     organization_id: str,
     as_of_date: date,
 ) -> None:
-    """Reject artifacts whose duplicated runtime facts disagree with provenance."""
+    """Require complete provenance and consistency with independently observed capture facts."""
+    try:
+        validated = validate_capture_provenance(provenance)
+    except ValueError:
+        raise RuntimeError("Capture provenance is incomplete or malformed.") from None
+
     expected = {
         "database": database,
         "postgresql_version": postgresql_version,
         "organization_id": organization_id,
         "as_of_date": as_of_date.isoformat(),
     }
-    if not isinstance(provenance, dict):
-        raise RuntimeError("Capture provenance must be an object.")
     mismatches = [
         field for field, value in expected.items()
-        if provenance.get(field) != value
+        if validated[field] != value
     ]
     if mismatches:
         raise RuntimeError(
