@@ -110,7 +110,7 @@ def test_plan_artifact_is_created_with_owner_only_permissions(tmp_path: Path) ->
 
     write_private_json(target, {"plan": [{"Node Type": "Seq Scan"}]})
 
-    assert target.read_text(encoding="utf-8").endswith("\\n")
+    assert target.read_text(encoding="utf-8").endswith("\n")
     if os.name == "posix":
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
