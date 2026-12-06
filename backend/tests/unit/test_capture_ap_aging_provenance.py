@@ -12,7 +12,7 @@ from scripts.capture_ap_aging_provenance import (
 
 
 def test_read_code_revision_uses_checked_out_git_commit() -> None:
-    completed = type("Completed", (), {"stdout": "abcdef123456\\n"})()
+    completed = type("Completed", (), {"stdout": "abcdef123456\n"})()
     with patch(
         "scripts.capture_ap_aging_provenance.subprocess.run",
         return_value=completed,
