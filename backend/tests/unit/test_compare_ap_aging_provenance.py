@@ -52,3 +52,15 @@ def test_provenance_rejects_missing_or_ambiguous_values(value) -> None:
 def test_provenance_requires_an_object() -> None:
     with pytest.raises(ValueError, match="must be an object"):
         validate_capture_provenance(None)
+
+
+def test_provenance_differences_do_not_disclose_values() -> None:
+    baseline = metadata(organization_id="tenant-secret-a")
+    candidate = metadata(organization_id="tenant-secret-b")
+
+    result = compare_capture_provenance(baseline, candidate)
+
+    assert result["comparable"] is False
+    assert result["differences"] == [{"field": "organization_id"}]
+    assert "tenant-secret-a" not in repr(result)
+    assert "tenant-secret-b" not in repr(result)
