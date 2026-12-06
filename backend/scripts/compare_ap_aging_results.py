@@ -19,9 +19,10 @@ AMOUNT_FIELDS = (
 )
 COUNT_FIELDS = ("overallocated_invoice_count",)
 VALUE_FIELDS = AMOUNT_FIELDS + COUNT_FIELDS
+ALLOWED_FIELDS = frozenset(IDENTITY_FIELDS + VALUE_FIELDS)
 
 
-def _decimal(value: Any, *, field: str, key: tuple[str, str]) -> Decimal:
+def _decimal(value: Any, *, field: str) -> Decimal:
     if isinstance(value, bool) or value is None:
         raise ValueError(f"{field} must be a finite numeric value")
     try:
@@ -38,6 +39,8 @@ def _index(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], dict[str,
     for position, row in enumerate(rows):
         if not isinstance(row, Mapping):
             raise ValueError(f"row {position} must be an object")
+        if any(not isinstance(field, str) for field in row) or set(row) - ALLOWED_FIELDS:
+            raise ValueError(f"row {position} contains unsupported result fields")
         key_parts: list[str] = []
         for field in IDENTITY_FIELDS:
             value = row.get(field)
@@ -57,7 +60,7 @@ def _index(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], dict[str,
         for field in VALUE_FIELDS:
             if field not in row:
                 raise ValueError(f"row {position} is missing required field {field}")
-            values[field] = _decimal(row[field], field=field, key=key)
+            values[field] = _decimal(row[field], field=field)
         if values["overallocated_invoice_count"] < 0 or values["overallocated_invoice_count"] % 1:
             raise ValueError(
                 f"row {position} overallocated_invoice_count must be a non-negative integer"

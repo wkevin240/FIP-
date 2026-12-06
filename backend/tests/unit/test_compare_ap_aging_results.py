@@ -65,6 +65,15 @@ def test_comparison_rejects_duplicate_or_invalid_result_rows(rows) -> None:
         compare_ap_aging_results(rows, [])
 
 
+@pytest.mark.parametrize("extra", [
+    {"new_financial_bucket": "999999.99"},
+    {"new_integrity_counter": 7},
+])
+def test_comparison_rejects_unrecognized_fields_instead_of_ignoring_them(extra) -> None:
+    with pytest.raises(ValueError, match="unsupported result fields"):
+        compare_ap_aging_results([{**row(), **extra}], [row()])
+
+
 def test_comparison_differences_do_not_disclose_supplier_currency_or_amounts() -> None:
     baseline = row(
         supplier_id="sensitive-supplier-baseline",
@@ -91,7 +100,7 @@ def test_comparison_differences_do_not_disclose_supplier_currency_or_amounts() -
 
 
 @pytest.mark.parametrize("bad_rows", [
-    [row(supplier_id="private-supplier") , row(supplier_id="private-supplier")],
+    [row(supplier_id="private-supplier"), row(supplier_id="private-supplier")],
     [row(supplier_id="private-supplier", current_amount="private-amount")],
     [row(supplier_id="private-supplier", current_amount="NaN")],
     [row(supplier_id="private-supplier", overallocated_invoice_count=-1)],
