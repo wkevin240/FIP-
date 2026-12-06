@@ -56,6 +56,24 @@ def test_comparison_detects_missing_and_added_supplier_currency_groups() -> None
 
 
 @pytest.mark.parametrize(
+    "field,value",
+    [
+        ("supplier_id", None),
+        ("supplier_id", 123),
+        ("supplier_id", ""),
+        ("supplier_id", "   "),
+        ("currency_code", None),
+        ("currency_code", 456),
+        ("currency_code", ""),
+        ("currency_code", "  "),
+    ],
+)
+def test_comparison_rejects_missing_or_non_string_identity(field, value) -> None:
+    with pytest.raises(ValueError, match="identity field"):
+        compare_ap_aging_results([row(**{field: value})], [])
+
+
+@pytest.mark.parametrize(
     "rows",
     [
         [row(), row()],
