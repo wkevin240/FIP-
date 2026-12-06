@@ -1,14 +1,14 @@
 """Collect AP Aging benchmark provenance from runtime authorities.
 
 Fixture and cache labels remain explicit operator inputs; this module does not
-pretend to attest them. Missing authorities fail closed.
+pretend to attest them. Missing or malformed authorities fail closed.
 """
 from __future__ import annotations
 
 import os
 import re
 import subprocess
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -37,6 +37,13 @@ def _required_label(name: str, explicit: str | None, environment_name: str) -> s
     return value
 
 
+def _authoritative_text(name: str, value: Any) -> str:
+    """Reject NULL, non-text, empty, or padded values returned by an authority."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise RuntimeError(f"Unable to establish a valid {name} from its authority.")
+    return value
+
+
 async def collect_capture_provenance(
     connection: Any,
     *,
@@ -58,6 +65,8 @@ async def collect_capture_provenance(
         or organization_id != organization_id.strip()
     ):
         raise RuntimeError("A non-empty, trimmed organization identifier is required.")
+    if not isinstance(as_of_date, date) or isinstance(as_of_date, datetime):
+        raise RuntimeError("A date-only AP Aging reference date is required.")
 
     database, server_version = (
         await connection.execute(
@@ -69,9 +78,9 @@ async def collect_capture_provenance(
     ).scalar_one()
 
     return {
-        "database": str(database),
-        "postgresql_version": str(server_version),
-        "schema_revision": str(schema_revision),
+        "database": _authoritative_text("database name", database),
+        "postgresql_version": _authoritative_text("PostgreSQL version", server_version),
+        "schema_revision": _authoritative_text("Alembic schema revision", schema_revision),
         "code_revision": read_code_revision(),
         "organization_id": organization_id,
         "as_of_date": as_of_date.isoformat(),
