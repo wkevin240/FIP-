@@ -128,7 +128,12 @@ def test_plan_artifact_refuses_to_overwrite_existing_file(tmp_path: Path) -> Non
 def test_plan_artifact_serialization_failure_does_not_create_file(tmp_path: Path) -> None:
     target = tmp_path / "invalid-plan.json"
 
-    with pytest.raises(TypeError):
-        write_private_json(target, {"plan": object()})
+    cyclic_payload: dict[str, object] = {"plan": []}
+    cyclic_payload["self"] = cyclic_payload
+
+    # default=str handles unsupported leaves; a recursive container is a
+    # genuine JSON serialization failure.
+    with pytest.raises(ValueError, match="Circular reference"):
+        write_private_json(target, cyclic_payload
 
     assert not target.exists()
