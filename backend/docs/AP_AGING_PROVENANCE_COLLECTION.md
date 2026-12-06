@@ -4,9 +4,12 @@
 version from the active connection, schema revision from Alembic's
 `alembic_version` table, and code revision from the checked-out Git HEAD.
 
-The collector fails if the Alembic revision cannot be read or the checkout is
-not a valid Git revision. It does not silently substitute operator-entered
-database, schema, or code identifiers.
+The collector validates operator-supplied organization, fixture and cache
+labels before database I/O. It rejects non-date reference values (including
+timestamps) and rejects NULL, non-text, empty or whitespace-padded database,
+server-version and Alembic values returned by PostgreSQL. Missing or malformed
+authoritative facts fail closed; they are never converted to strings such as
+`"None"` and presented as valid provenance.
 
 Fixture revision and cache protocol are intentionally explicit inputs (or
 `FIP_AP_AGING_FIXTURE_REVISION` and `FIP_AP_AGING_CACHE_PROTOCOL`). They are
