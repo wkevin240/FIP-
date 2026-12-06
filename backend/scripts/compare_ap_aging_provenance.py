@@ -6,6 +6,7 @@ or attest database, schema, source-control, fixture, or cache state.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date
 from typing import Any
 
 PROVENANCE_FIELDS = (
@@ -32,6 +33,17 @@ def validate_capture_provenance(metadata: Mapping[str, Any]) -> dict[str, str]:
             raise ValueError(
                 f"capture provenance field {field} must be a non-empty, trimmed string"
             )
+        if field == "as_of_date":
+            try:
+                parsed_date = date.fromisoformat(value)
+            except ValueError:
+                raise ValueError(
+                    "capture provenance field as_of_date must be a valid ISO date"
+                ) from None
+            if parsed_date.isoformat() != value:
+                raise ValueError(
+                    "capture provenance field as_of_date must use canonical ISO format"
+                )
         validated[field] = value
     return validated
 

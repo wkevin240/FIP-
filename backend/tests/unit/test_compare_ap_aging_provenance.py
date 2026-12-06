@@ -42,11 +42,20 @@ def test_any_provenance_drift_blocks_comparison(field: str) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [None, "", "   ", " value", "value " , 17],
+    [None, "", "   ", " value", "value ", 17],
 )
 def test_provenance_rejects_missing_or_ambiguous_values(value) -> None:
     with pytest.raises(ValueError, match="capture provenance field"):
         validate_capture_provenance(metadata(schema_revision=value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["2026-13-01", "2026-02-30", "06/12/2026", "2026-6-2", "2026-12-06T00:00:00"],
+)
+def test_provenance_rejects_invalid_or_noncanonical_as_of_dates(value: str) -> None:
+    with pytest.raises(ValueError, match="as_of_date"):
+        validate_capture_provenance(metadata(as_of_date=value))
 
 
 def test_provenance_requires_an_object() -> None:
