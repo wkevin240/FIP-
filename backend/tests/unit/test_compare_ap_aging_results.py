@@ -63,3 +63,28 @@ def test_comparison_rejects_surrounding_identity_whitespace(field, value) -> Non
 def test_comparison_rejects_duplicate_or_invalid_result_rows(rows) -> None:
     with pytest.raises(ValueError):
         compare_ap_aging_results(rows, [])
+
+
+def test_comparison_differences_do_not_disclose_supplier_currency_or_amounts() -> None:
+    baseline = row(
+        supplier_id="sensitive-supplier-baseline",
+        currency_code="XAF",
+        current_amount="987654321.12",
+    )
+    candidate = row(
+        supplier_id="sensitive-supplier-candidate",
+        currency_code="EUR",
+        current_amount="123456789.98",
+    )
+
+    result = compare_ap_aging_results([baseline], [candidate])
+    rendered = repr(result)
+
+    assert result["equivalent"] is False
+    assert "sensitive-supplier-baseline" not in rendered
+    assert "sensitive-supplier-candidate" not in rendered
+    assert "987654321.12" not in rendered
+    assert "123456789.98" not in rendered
+    assert "XAF" not in rendered
+    assert "EUR" not in rendered
+    assert all(set(item) == {"field"} for item in result["differences"])

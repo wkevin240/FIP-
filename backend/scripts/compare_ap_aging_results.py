@@ -73,21 +73,12 @@ def compare_ap_aging_results(
     differences: list[dict[str, str]] = []
 
     for key in sorted(left.keys() | right.keys()):
-        if key not in left:
-            differences.append({"supplier_id": key[0], "currency_code": key[1], "field": "__row__", "baseline": "missing", "candidate": "present"})
-            continue
-        if key not in right:
-            differences.append({"supplier_id": key[0], "currency_code": key[1], "field": "__row__", "baseline": "present", "candidate": "missing"})
+        if key not in left or key not in right:
+            differences.append({"field": "__row__"})
             continue
         for field in VALUE_FIELDS:
             if left[key][field] != right[key][field]:
-                differences.append({
-                    "supplier_id": key[0],
-                    "currency_code": key[1],
-                    "field": field,
-                    "baseline": str(left[key][field]),
-                    "candidate": str(right[key][field]),
-                })
+                differences.append({"field": field})
 
     return {
         "equivalent": not differences,
