@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,7 +12,7 @@ from scripts.capture_ap_aging_provenance import (
 
 
 def test_read_code_revision_uses_checked_out_git_commit() -> None:
-    completed = type("Completed", (), {"stdout": "abcdef123456\n"})()
+    completed = type("Completed", (), {"stdout": "abcdef123456\\n"})()
     with patch(
         "scripts.capture_ap_aging_provenance.subprocess.run",
         return_value=completed,
@@ -67,3 +67,49 @@ async def test_collection_reads_database_and_alembic_revision_from_postgres() ->
         "fixture_revision": "approved-fixture-revision",
         "cache_protocol": "warm-cache",
     }
+
+
+@pytest.mark.parametrize(
+    "database,server_version,schema_revision",
+    [
+        (None, "PostgreSQL 17.2", "migration_abc"),
+        (" ", "PostgreSQL 17.2", "migration_abc"),
+        ("fip_benchmark", None, "migration_abc"),
+        ("fip_benchmark", 17, "migration_abc"),
+        ("fip_benchmark", "PostgreSQL 17.2", None),
+        ("fip_benchmark", "PostgreSQL 17.2", ""),
+    ],
+)
+@pytest.mark.asyncio
+async def test_collection_rejects_malformed_authoritative_values(
+    database, server_version, schema_revision
+) -> None:
+    first = MagicMock()
+    first.one.return_value = (database, server_version)
+    second = MagicMock()
+    second.scalar_one.return_value = schema_revision
+    connection = AsyncMock()
+    connection.execute.side_effect = [first, second]
+
+    with pytest.raises(RuntimeError, match="valid"):
+        await collect_capture_provenance(
+            connection,
+            organization_id="org-benchmark",
+            as_of_date=date(2026, 12, 6),
+            fixture_revision="approved-fixture-revision",
+            cache_protocol="warm-cache",
+        )
+
+
+@pytest.mark.asyncio
+async def test_collection_rejects_datetime_as_reference_date_before_database_access() -> None:
+    connection = AsyncMock()
+    with pytest.raises(RuntimeError, match="date-only"):
+        await collect_capture_provenance(
+            connection,
+            organization_id="org-benchmark",
+            as_of_date=datetime(2026, 12, 6, 12, 0),
+            fixture_revision="approved-fixture-revision",
+            cache_protocol="warm-cache",
+        )
+    connection.execute.assert_not_awaited()
