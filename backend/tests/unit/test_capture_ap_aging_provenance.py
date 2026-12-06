@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from scripts.capture_ap_aging_provenance import (
+    _REPOSITORY_ROOT,
     collect_capture_provenance,
     read_code_revision,
 )
 
 
-def test_read_code_revision_uses_checked_out_git_commit() -> None:
+def test_read_code_revision_uses_repository_root_and_timeout() -> None:
     completed = type("Completed", (), {"stdout": "abcdef123456\n"})()
     with patch(
         "scripts.capture_ap_aging_provenance.subprocess.run",
@@ -20,6 +22,9 @@ def test_read_code_revision_uses_checked_out_git_commit() -> None:
         assert read_code_revision() == "abcdef123456"
     run.assert_called_once()
     assert run.call_args.args[0] == ["git", "rev-parse", "--verify", "HEAD"]
+    assert run.call_args.kwargs["cwd"] == _REPOSITORY_ROOT
+    assert run.call_args.kwargs["timeout"] == 10
+    assert _REPOSITORY_ROOT == Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize("fixture,cache", [(None, "warm"), ("fixture-v1", None), (" ", "warm")])
