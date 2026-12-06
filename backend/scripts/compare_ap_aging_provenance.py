@@ -19,12 +19,17 @@ PROVENANCE_FIELDS = (
     "fixture_revision",
     "cache_protocol",
 )
+_ALLOWED_PROVENANCE_FIELDS = frozenset(PROVENANCE_FIELDS)
 
 
 def validate_capture_provenance(metadata: Mapping[str, Any]) -> dict[str, str]:
     """Return normalized string metadata, rejecting missing or ambiguous values."""
     if not isinstance(metadata, Mapping):
         raise ValueError("capture provenance must be an object")
+
+    unknown_fields = set(metadata) - _ALLOWED_PROVENANCE_FIELDS
+    if any(not isinstance(field, str) for field in metadata) or unknown_fields:
+        raise ValueError("capture provenance contains unsupported fields")
 
     validated: dict[str, str] = {}
     for field in PROVENANCE_FIELDS:
