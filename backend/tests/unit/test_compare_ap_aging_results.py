@@ -113,3 +113,16 @@ def test_validation_errors_do_not_disclose_row_identity_or_values(bad_rows) -> N
     assert "private-supplier" not in message
     assert "private-amount" not in message
     assert "XAF" not in message
+
+
+def test_comparison_accepts_large_integral_count_without_decimal_modulo_overflow() -> None:
+    result = compare_ap_aging_results(
+        [row(overallocated_invoice_count="1e1000000")],
+        [row(overallocated_invoice_count="1e1000000")],
+    )
+    assert result["equivalent"] is True
+
+
+def test_comparison_rejects_fractional_count_without_decimal_modulo() -> None:
+    with pytest.raises(ValueError, match="non-negative integer"):
+        compare_ap_aging_results([row(overallocated_invoice_count="1.5")], [])

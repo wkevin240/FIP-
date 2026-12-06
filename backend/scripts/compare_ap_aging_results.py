@@ -61,7 +61,7 @@ def _index(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], dict[str,
             if field not in row:
                 raise ValueError(f"row {position} is missing required field {field}")
             values[field] = _decimal(row[field], field=field)
-        if values["overallocated_invoice_count"] < 0 or values["overallocated_invoice_count"] % 1:
+        if values["overallocated_invoice_count"] < 0 or values["overallocated_invoice_count"] != values["overallocated_invoice_count"].to_integral_value():
             raise ValueError(
                 f"row {position} overallocated_invoice_count must be a non-negative integer"
             )
