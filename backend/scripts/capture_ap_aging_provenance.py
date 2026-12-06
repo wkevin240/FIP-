@@ -8,7 +8,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
@@ -31,6 +30,13 @@ def read_code_revision() -> str:
     return revision
 
 
+def _required_label(name: str, explicit: str | None, environment_name: str) -> str:
+    value = explicit if explicit is not None else os.getenv(environment_name)
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise RuntimeError(f"An explicit, trimmed {name} is required.")
+    return value
+
+
 async def collect_capture_provenance(
     connection: Any,
     *,
@@ -39,7 +45,20 @@ async def collect_capture_provenance(
     fixture_revision: str | None = None,
     cache_protocol: str | None = None,
 ) -> dict[str, str]:
-    """Collect database/server/schema/code facts and require explicit test protocol labels."""
+    """Validate operator inputs before I/O, then collect authoritative runtime facts."""
+    fixture = _required_label(
+        "fixture revision", fixture_revision, "FIP_AP_AGING_FIXTURE_REVISION"
+    )
+    cache = _required_label(
+        "cache protocol", cache_protocol, "FIP_AP_AGING_CACHE_PROTOCOL"
+    )
+    if (
+        not isinstance(organization_id, str)
+        or not organization_id
+        or organization_id != organization_id.strip()
+    ):
+        raise RuntimeError("A non-empty, trimmed organization identifier is required.")
+
     database, server_version = (
         await connection.execute(
             text("SELECT current_database(), version()")
@@ -48,15 +67,6 @@ async def collect_capture_provenance(
     schema_revision = (
         await connection.execute(text("SELECT version_num FROM alembic_version"))
     ).scalar_one()
-
-    fixture = fixture_revision or os.getenv("FIP_AP_AGING_FIXTURE_REVISION")
-    cache = cache_protocol or os.getenv("FIP_AP_AGING_CACHE_PROTOCOL")
-    for name, value in (("fixture revision", fixture), ("cache protocol", cache)):
-        if not isinstance(value, str) or not value or value != value.strip():
-            raise RuntimeError(f"An explicit, trimmed {name} is required.")
-
-    if not isinstance(organization_id, str) or not organization_id or organization_id != organization_id.strip():
-        raise RuntimeError("A non-empty, trimmed organization identifier is required.")
 
     return {
         "database": str(database),
