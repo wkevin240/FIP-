@@ -105,13 +105,12 @@ def test_explain_keeps_bound_values_out_of_sql_text() -> None:
     )
 
 
-
 def test_plan_artifact_is_created_with_owner_only_permissions(tmp_path: Path) -> None:
     target = tmp_path / "plan.json"
 
     write_private_json(target, {"plan": [{"Node Type": "Seq Scan"}]})
 
-    assert target.read_text(encoding="utf-8").endswith("\n")
+    assert target.read_text(encoding="utf-8").endswith("\\n")
     if os.name == "posix":
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
@@ -124,3 +123,12 @@ def test_plan_artifact_refuses_to_overwrite_existing_file(tmp_path: Path) -> Non
         write_private_json(target, {"plan": []})
 
     assert target.read_text(encoding="utf-8") == "preserve-me"
+
+
+def test_plan_artifact_serialization_failure_does_not_create_file(tmp_path: Path) -> None:
+    target = tmp_path / "invalid-plan.json"
+
+    with pytest.raises(TypeError):
+        write_private_json(target, {"plan": object()})
+
+    assert not target.exists()
