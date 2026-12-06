@@ -37,12 +37,15 @@ def _index(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], dict[str,
     for position, row in enumerate(rows):
         if not isinstance(row, Mapping):
             raise ValueError(f"row {position} must be an object")
-        try:
-            key = tuple(str(row[field]) for field in IDENTITY_FIELDS)
-        except KeyError as exc:
-            raise ValueError(f"row {position} is missing identity field {exc.args[0]}") from None
-        if not all(key) or key[0] == "None" or key[1] == "None":
-            raise ValueError(f"row {position} has an empty supplier/currency identity")
+        key_parts: list[str] = []
+        for field in IDENTITY_FIELDS:
+            value = row.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"row {position} identity field {field} must be a non-empty string"
+                )
+            key_parts.append(value)
+        key = (key_parts[0], key_parts[1])
         if key in indexed:
             raise ValueError(f"duplicate AP Aging result identity: {key!r}")
         values: dict[str, Decimal] = {}
