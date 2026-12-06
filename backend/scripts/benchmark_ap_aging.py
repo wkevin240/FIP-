@@ -23,6 +23,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.repositories.supplier_invoice_repository import SupplierInvoiceRepository  # noqa: E402
+from scripts.capture_ap_aging_provenance import collect_capture_provenance  # noqa: E402
 
 
 def validate_benchmark_database_name(database: str | None) -> str:
@@ -65,7 +66,7 @@ def build_parameterized_explain(statement: Select) -> tuple[TextClause, dict]:
 
 def write_private_json(output: str | Path, payload: dict) -> None:
     """Serialize first, then exclusively create a private artifact without overwriting."""
-    serialized = json.dumps(payload, indent=2, default=str) + "\n"
+    serialized = json.dumps(payload, indent=2, default=str) + "\\n"
     path = Path(output)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -102,6 +103,14 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                 validate_connected_benchmark_database(expected_database, database_name)
                 validate_read_only_transaction_status(read_only)
 
+                # Provenance is collected in the same read-only transaction as EXPLAIN.
+                # Missing Alembic/fixture/cache metadata aborts the capture before a plan is emitted.
+                provenance = await collect_capture_provenance(
+                    connection,
+                    organization_id=organization_id,
+                    as_of_date=as_of_date,
+                )
+
                 repository = SupplierInvoiceRepository(connection)  # builder performs no I/O
                 statement = repository.build_approved_exposure_aging_statement(
                     organization_id=organization_id,
@@ -131,6 +140,7 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                 ).mappings().all()
 
                 result = {
+                    "provenance": provenance,
                     "database": database_name,
                     "postgresql_version": server_version,
                     "transaction_read_only": read_only,
