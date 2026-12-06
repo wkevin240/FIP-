@@ -64,15 +64,15 @@ def build_parameterized_explain(statement: Select) -> tuple[TextClause, dict]:
 
 
 def write_private_json(output: str | Path, payload: dict) -> None:
-    """Create a new plan artifact with owner-only permissions; never overwrite an existing path."""
+    """Serialize first, then exclusively create a private artifact without overwriting."""
+    serialized = json.dumps(payload, indent=2, default=str) + "\n"
     path = Path(output)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        json.dump(payload, stream, indent=2, default=str)
-        stream.write("\n")
+        stream.write(serialized)
 
 
 def benchmark_url() -> str:
