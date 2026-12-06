@@ -72,7 +72,7 @@ def write_private_json(output: str | Path, payload: dict) -> None:
     descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         json.dump(payload, stream, indent=2, default=str)
-        stream.write("\\n")
+        stream.write("\n")
 
 
 def benchmark_url() -> str:
@@ -139,7 +139,7 @@ async def run(organization_id: str, as_of_date: date, output: str | None) -> dic
                     "plan": plan,
                 }
         if output:
-            Path(output).write_text(json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8")
+            write_private_json(output, result)
         return result
     finally:
         await engine.dispose()
