@@ -357,3 +357,6 @@ These checks protect the API read-model contract; PostgreSQL constraints and
 the reconciliation services remain the authoritative persistence and
 transition boundaries. The response validation does not prove bank settlement
 or replace independent accounting review.
+
+
+The status response preserves the latest historical ledger link when a reconciliation is REVERSED, but only when the linked journal entry is also REVERSED. This is a historical reference, not an active ledger link.
