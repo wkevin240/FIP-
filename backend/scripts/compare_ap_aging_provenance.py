@@ -5,6 +5,7 @@ or attest database, schema, source-control, fixture, or cache state.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from datetime import date
 from typing import Any
@@ -20,6 +21,7 @@ PROVENANCE_FIELDS = (
     "cache_protocol",
 )
 _ALLOWED_PROVENANCE_FIELDS = frozenset(PROVENANCE_FIELDS)
+_GIT_REVISION = re.compile(r"^[0-9a-f]{7,64}$")
 
 
 def validate_capture_provenance(metadata: Mapping[str, Any]) -> dict[str, str]:
@@ -52,6 +54,10 @@ def validate_capture_provenance(metadata: Mapping[str, Any]) -> dict[str, str]:
                 raise ValueError(
                     "capture provenance field as_of_date must use canonical ISO format"
                 )
+        if field == "code_revision" and not _GIT_REVISION.fullmatch(value):
+            raise ValueError(
+                "capture provenance field code_revision must be a canonical Git revision"
+            )
         validated[field] = value
     return validated
 
@@ -76,3 +82,4 @@ def compare_capture_provenance(
         "fields_checked": list(PROVENANCE_FIELDS),
         "differences": differences,
     }
+}
