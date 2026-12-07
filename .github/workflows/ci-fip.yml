@@ -41,6 +41,12 @@ jobs:
           pip install .
       - name: Run unit tests
         run: pytest -q backend/tests/unit
+      - name: Verify Alembic has one merged head
+        run: |
+          heads="$(alembic heads)"
+          printf '%s\n' "$heads"
+          count="$(printf '%s\n' "$heads" | grep -c '(head)' || true)"
+          test "$count" -eq 1
       - name: Apply database migrations
         env:
           POSTGRES_SERVER: localhost
@@ -193,6 +199,70 @@ jobs:
           POSTGRES_PASSWORD: "ci-only-database-password"
           POSTGRES_DB: fip_db
         run: pytest -q backend/tests/integration/test_customer_postgres_integrity.py
+      - name: Verify customer invoice PostgreSQL invariants
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_customer_invoice_postgres_integrity.py
+      - name: Verify customer receipt allocation PostgreSQL invariants
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_customer_receipt_postgres_integrity.py
+      - name: Verify bank statement import PostgreSQL invariants
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_bank_statement_import_postgres_integrity.py
+      - name: Verify customer receipt bank matching PostgreSQL contract
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py -k "not ledger_link"
+      - name: Verify reconciliation-to-ledger provenance PostgreSQL contract
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: pytest -q backend/tests/integration/test_customer_receipt_bank_matching_postgres.py -k ledger_link
+      - name: Verify supplier invoice and payment PostgreSQL contracts
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: |
+          pytest -q \
+            backend/tests/integration/test_supplier_postgres_integrity.py \
+            backend/tests/integration/test_supplier_invoice_postgres_integrity.py \
+            backend/tests/integration/test_supplier_invoice_api_postgres.py \
+            backend/tests/integration/test_supplier_payment_postgres_integrity.py \
+            backend/tests/integration/test_supplier_payment_workflow.py
+      - name: Verify latest migration downgrade and re-upgrade
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: "5432"
+          POSTGRES_USER: fip_user
+          POSTGRES_PASSWORD: "ci-only-database-password"
+          POSTGRES_DB: fip_db
+        run: |
+          alembic downgrade 20261129_0030
+          alembic upgrade head
       - name: Verify migration drift
         env:
           POSTGRES_SERVER: localhost
