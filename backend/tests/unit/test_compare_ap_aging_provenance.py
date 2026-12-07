@@ -51,9 +51,10 @@ def test_identical_provenance_is_comparable() -> None:
 
 @pytest.mark.parametrize("field", PROVENANCE_FIELDS)
 def test_any_provenance_drift_blocks_comparison(field: str) -> None:
+    changed_value = "f" * 40 if field == "code_revision" else "different-value"
     result = compare_capture_provenance(
         metadata(),
-        metadata(**{field: "different-value"}),
+        metadata(**{field: changed_value}),
     )
     assert result["comparable"] is False
     assert [item["field"] for item in result["differences"]] == [field]
