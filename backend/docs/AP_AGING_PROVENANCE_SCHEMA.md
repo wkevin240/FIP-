@@ -12,7 +12,9 @@ The provenance comparator accepts exactly these eight metadata keys:
 - `cache_protocol`
 
 Every value must be a non-empty, trimmed string. `as_of_date` must be a real
-calendar date in canonical `YYYY-MM-DD` form.
+calendar date in canonical `YYYY-MM-DD` form. `code_revision` must be a
+lowercase hexadecimal Git object ID between 7 and 64 characters, matching the
+collector's accepted `git rev-parse` output contract.
 
 Unknown keys and non-string keys are rejected before set-based schema checks.
 This ordering matters for arbitrary `Mapping` implementations: a malformed
@@ -26,7 +28,9 @@ document its authoritative source before relying on it for comparability.
 
 This strict schema does not attest values. In particular, fixture revision and
 cache protocol remain operator-supplied labels until a separate mechanism
-establishes their provenance. Do not treat schema validation as cryptographic
+establishes their provenance. A syntactically valid Git object ID is also only
+a recorded identifier; it does not prove that the corresponding source tree
+was used to produce a capture. Do not treat schema validation as cryptographic
 integrity or as evidence that two benchmark environments are equivalent.
 
 The validator reports field names only. Do not add submitted values, credentials,
