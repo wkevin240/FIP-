@@ -68,4 +68,34 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
             raise ValueError("Non-bank payments cannot have a bank-reconciliation status")
         return self
 
+    @model_validator(mode="after")
+    def validate_status_evidence(self):
+        event_required = self.status != "UNMATCHED" and self.status != "NOT_APPLICABLE"
+        if event_required != (self.latest_event is not None):
+            raise ValueError("Reconciliation status and latest event evidence are inconsistent")
+
+        transaction_required = event_required
+        if transaction_required != (self.bank_transaction is not None):
+            raise ValueError("Reconciliation event and bank transaction evidence are inconsistent")
+
+        link_required = self.status in {
+            "LINKED_TO_POSTED_ENTRY",
+            "LINKED_ENTRY_REVERSED",
+        }
+        if link_required != (self.latest_ledger_link is not None):
+            raise ValueError("Reconciliation status and ledger-link evidence are inconsistent")
+
+        if self.status == "NOT_APPLICABLE" and self.latest_ledger_link is not None:
+            raise ValueError("Non-bank payments cannot carry ledger-link evidence")
+
+        if self.payment_reversed and self.status in {
+            "PROPOSAL_PENDING",
+            "CONFIRMED_NOT_LINKED",
+            "LINKED_TO_POSTED_ENTRY",
+            "LINKED_ENTRY_REVERSED",
+        }:
+            raise ValueError("A reversed payment cannot retain an active reconciliation")
+
+        return self
+
     model_config = ConfigDict(extra="forbid")
