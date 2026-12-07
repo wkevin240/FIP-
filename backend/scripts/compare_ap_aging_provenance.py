@@ -27,8 +27,11 @@ def validate_capture_provenance(metadata: Mapping[str, Any]) -> dict[str, str]:
     if not isinstance(metadata, Mapping):
         raise ValueError("capture provenance must be an object")
 
-    unknown_fields = set(metadata) - _ALLOWED_PROVENANCE_FIELDS
-    if any(not isinstance(field, str) for field in metadata) or unknown_fields:
+    fields = tuple(metadata)
+    if any(not isinstance(field, str) for field in fields):
+        raise ValueError("capture provenance contains unsupported fields")
+    unknown_fields = set(fields) - _ALLOWED_PROVENANCE_FIELDS
+    if unknown_fields:
         raise ValueError("capture provenance contains unsupported fields")
 
     validated: dict[str, str] = {}
