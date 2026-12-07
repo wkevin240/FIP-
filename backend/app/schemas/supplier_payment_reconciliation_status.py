@@ -74,6 +74,14 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
         if event_required != (self.latest_event is not None):
             raise ValueError("Reconciliation status and latest event evidence are inconsistent")
 
+        if self.latest_event is not None:
+            if self.latest_event.organization_id != self.organization_id:
+                raise ValueError("Reconciliation event belongs to a different organization")
+            if self.latest_event.supplier_payment_id != self.supplier_payment_id:
+                raise ValueError("Reconciliation event belongs to a different supplier payment")
+            if self.bank_transaction is None or self.latest_event.bank_transaction_id != self.bank_transaction.id:
+                raise ValueError("Reconciliation event and bank transaction identities do not match")
+
         transaction_required = event_required
         if transaction_required != (self.bank_transaction is not None):
             raise ValueError("Reconciliation event and bank transaction evidence are inconsistent")
