@@ -88,12 +88,31 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
         if not link_required and not historical_link_allowed and self.latest_ledger_link is not None:
             raise ValueError("This reconciliation status cannot carry ledger-link evidence")
 
+        expected_event_type = {
+            "PROPOSAL_PENDING": "PROPOSED",
+            "REJECTED": "REJECTED",
+            "CONFIRMED_NOT_LINKED": "CONFIRMED",
+            "LINKED_TO_POSTED_ENTRY": "CONFIRMED",
+            "LINKED_ENTRY_REVERSED": "CONFIRMED",
+            "REVERSED": "REVERSED",
+        }.get(self.status)
+        if self.latest_event is not None and self.latest_event.event_type != expected_event_type:
+            raise ValueError("Reconciliation status does not match the latest event type")
+
         if self.latest_ledger_link is not None:
             linked_entry_status = self.latest_ledger_link.journal_entry_status
             if self.status == "LINKED_TO_POSTED_ENTRY" and linked_entry_status != "POSTED":
                 raise ValueError("A posted-link status requires a POSTED journal entry")
             if self.status in {"LINKED_ENTRY_REVERSED", "REVERSED"} and linked_entry_status != "REVERSED":
                 raise ValueError("A reversed-link status requires a REVERSED journal entry")
+
+            expected_link_event_id = (
+                self.latest_event.previous_event_id
+                if self.status == "REVERSED"
+                else self.latest_event.id
+            )
+            if self.latest_ledger_link.reconciliation_event_id != expected_link_event_id:
+                raise ValueError("Ledger-link evidence does not belong to the active confirmation event")
 
         if self.payment_reversed and self.status in {
             "PROPOSAL_PENDING",
