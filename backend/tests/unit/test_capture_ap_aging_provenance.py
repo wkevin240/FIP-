@@ -33,7 +33,7 @@ def test_read_code_revision_uses_repository_root_and_timeout() -> None:
 
 def test_read_code_revision_rejects_dirty_worktree() -> None:
     revision = type("Completed", (), {"stdout": "abcdef123456\\n"})()
-    dirty = type("Completed", (), {"stdout": " M backend/app.py\\n"})()
+    dirty = type("Completed", (), {"stdout": " M backend/app.py\n"})()
     with patch(
         "scripts.capture_ap_aging_provenance.subprocess.run",
         side_effect=[revision, dirty],
