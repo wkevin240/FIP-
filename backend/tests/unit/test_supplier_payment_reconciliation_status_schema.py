@@ -220,3 +220,27 @@ def test_ledger_link_must_reference_the_confirmation_event(status, link_event_id
     payload["latest_ledger_link"]["reconciliation_event_id"] = link_event_id
     with pytest.raises(ValidationError):
         SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("organization_id", "other-org"),
+        ("supplier_payment_id", "other-payment"),
+        ("bank_transaction_id", "other-bank-transaction"),
+    ],
+)
+def test_reconciliation_event_must_belong_to_the_returned_payment_and_bank_transaction(
+    field, value
+):
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["latest_event"][field] = value
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_reconciliation_event_bank_transaction_must_match_returned_transaction():
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["bank_transaction"]["id"] = "different-bank-transaction"
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
