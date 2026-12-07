@@ -364,3 +364,13 @@ The status response preserves the latest historical ledger link when a reconcili
 
 The response contract also binds the reported state to the exact latest event type:
 `PROPOSAL_PENDING` requires `PROPOSED`, `REJECTED` requires `REJECTED`, confirmed states require `CONFIRMED`, and `REVERSED` requires `REVERSED`. A ledger-link record must reference the confirmation event represented by the status; for a reversed cycle this is the predecessor of the latest reversal event. This prevents a valid-looking link from an unrelated or superseded reconciliation cycle being attached to the current status snapshot. These are response-shape consistency checks and do not replace database foreign keys or lifecycle enforcement.
+
+
+The response contract also checks entity scope across the evidence graph: the
+latest event must belong to the same organization and supplier payment as the
+top-level snapshot, and its bank-transaction identifier must equal the
+transaction returned alongside it. This prevents individually valid records
+from different tenants, payments or bank movements being combined into one
+plausible-looking response. These checks are read-model safeguards; tenant
+scoping, foreign keys and transactional service/database controls remain
+authoritative.
