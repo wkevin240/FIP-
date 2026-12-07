@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -34,12 +35,12 @@ def test_read_code_revision_uses_repository_root_and_timeout() -> None:
 @pytest.mark.parametrize(
     "status_output",
     [
-        " M backend/app.py\n",  # unstaged modification
-        "M  backend/app.py\n",  # staged modification
-        "A  backend/new_module.py\n",  # staged addition
-        "?? backend/untracked.py\n",  # untracked source
-        " D backend/removed.py\n",  # unstaged deletion
-        "R  backend/old.py -> backend/new.py\n",  # staged rename
+        " M backend/app.py\n",
+        "M  backend/app.py\n",
+        "A  backend/new_module.py\n",
+        "?? backend/untracked.py\n",
+        " D backend/removed.py\n",
+        "R  backend/old.py -> backend/new.py\n",
     ],
 )
 def test_read_code_revision_rejects_every_reported_worktree_change(
@@ -54,6 +55,32 @@ def test_read_code_revision_rejects_every_reported_worktree_change(
         with pytest.raises(RuntimeError, match="dirty working tree"):
             read_code_revision()
     assert _REPOSITORY_ROOT == Path(__file__).resolve().parents[3]
+
+
+@pytest.mark.parametrize(
+    "failure_index,error",
+    [
+        (0, OSError("git executable unavailable")),
+        (0, subprocess.CalledProcessError(128, ["git", "rev-parse"])),
+        (0, subprocess.TimeoutExpired(["git", "rev-parse"], 10)),
+        (1, subprocess.CalledProcessError(128, ["git", "status"])),
+        (1, subprocess.TimeoutExpired(["git", "status"], 10)),
+    ],
+)
+def test_read_code_revision_fails_closed_when_git_cannot_verify_state(
+    failure_index: int, error: Exception
+) -> None:
+    revision = type("Completed", (), {"stdout": "abcdef123456\n"})()
+    outcomes = [revision, type("Completed", (), {"stdout": ""})()]
+    outcomes[failure_index] = error
+    with patch(
+        "scripts.capture_ap_aging_provenance.subprocess.run",
+        side_effect=outcomes,
+    ):
+        with pytest.raises(
+            RuntimeError, match="Unable to verify the checked-out Git revision"
+        ):
+            read_code_revision()
 
 
 @pytest.mark.parametrize("fixture,cache", [(None, "warm"), ("fixture-v1", None), (" ", "warm")])
