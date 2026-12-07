@@ -60,3 +60,21 @@ def test_supplier_payment_reconciliation_status_accepts_not_applicable_state():
     result = SupplierPaymentReconciliationStatusResponse.model_validate(payload)
     assert result.payment_method.value == "CASH"
     assert result.status == "NOT_APPLICABLE"
+
+
+@pytest.mark.parametrize(
+    ("payment_method", "status"),
+    [
+        ("BANK_TRANSFER", "NOT_APPLICABLE"),
+        ("CASH", "UNMATCHED"),
+        ("CASH", "LINKED_TO_POSTED_ENTRY"),
+    ],
+)
+def test_supplier_payment_reconciliation_status_rejects_inconsistent_method_state(
+    payment_method, status
+):
+    payload = _unmatched_status_payload()
+    payload["payment_method"] = payment_method
+    payload["status"] = status
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
