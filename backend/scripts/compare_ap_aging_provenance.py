@@ -82,4 +82,3 @@ def compare_capture_provenance(
         "fields_checked": list(PROVENANCE_FIELDS),
         "differences": differences,
     }
-}
