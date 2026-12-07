@@ -14,11 +14,15 @@ The provenance comparator accepts exactly these eight metadata keys:
 Every value must be a non-empty, trimmed string. `as_of_date` must be a real
 calendar date in canonical `YYYY-MM-DD` form.
 
-Unknown keys and non-string keys are rejected. This is intentional fail-closed
-behavior: a newly introduced provenance attribute must not be silently ignored
-by an older comparator. Add a new field to `PROVENANCE_FIELDS`, update the
-capture producer and all relevant tests, and document its authoritative source
-before relying on it for comparability.
+Unknown keys and non-string keys are rejected before set-based schema checks.
+This ordering matters for arbitrary `Mapping` implementations: a malformed
+mapping may yield an unhashable key, which must still produce the validator's
+controlled `ValueError` rather than leaking an incidental `TypeError`.
+
+This is intentional fail-closed behavior: a newly introduced provenance
+attribute must not be silently ignored by an older comparator. Add a new field
+to `PROVENANCE_FIELDS`, update the capture producer and all relevant tests, and
+document its authoritative source before relying on it for comparability.
 
 This strict schema does not attest values. In particular, fixture revision and
 cache protocol remain operator-supplied labels until a separate mechanism
