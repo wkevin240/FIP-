@@ -31,9 +31,22 @@ def test_read_code_revision_uses_repository_root_and_timeout() -> None:
         assert call.kwargs["timeout"] == 10
 
 
-def test_read_code_revision_rejects_dirty_worktree() -> None:
+@pytest.mark.parametrize(
+    "status_output",
+    [
+        " M backend/app.py\n",  # unstaged modification
+        "M  backend/app.py\n",  # staged modification
+        "A  backend/new_module.py\n",  # staged addition
+        "?? backend/untracked.py\n",  # untracked source
+        " D backend/removed.py\n",  # unstaged deletion
+        "R  backend/old.py -> backend/new.py\n",  # staged rename
+    ],
+)
+def test_read_code_revision_rejects_every_reported_worktree_change(
+    status_output: str,
+) -> None:
     revision = type("Completed", (), {"stdout": "abcdef123456\n"})()
-    dirty = type("Completed", (), {"stdout": " M backend/app.py\n"})()
+    dirty = type("Completed", (), {"stdout": status_output})()
     with patch(
         "scripts.capture_ap_aging_provenance.subprocess.run",
         side_effect=[revision, dirty],
