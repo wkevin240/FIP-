@@ -68,4 +68,60 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
             raise ValueError("Non-bank payments cannot have a bank-reconciliation status")
         return self
 
+    @model_validator(mode="after")
+    def validate_status_evidence(self):
+        event_required = self.status != "UNMATCHED" and self.status != "NOT_APPLICABLE"
+        if event_required != (self.latest_event is not None):
+            raise ValueError("Reconciliation status and latest event evidence are inconsistent")
+
+        transaction_required = event_required
+        if transaction_required != (self.bank_transaction is not None):
+            raise ValueError("Reconciliation event and bank transaction evidence are inconsistent")
+
+        link_required = self.status in {
+            "LINKED_TO_POSTED_ENTRY",
+            "LINKED_ENTRY_REVERSED",
+        }
+        historical_link_allowed = self.status == "REVERSED"
+        if link_required and self.latest_ledger_link is None:
+            raise ValueError("Linked reconciliation status requires ledger-link evidence")
+        if not link_required and not historical_link_allowed and self.latest_ledger_link is not None:
+            raise ValueError("This reconciliation status cannot carry ledger-link evidence")
+
+        expected_event_type = {
+            "PROPOSAL_PENDING": "PROPOSED",
+            "REJECTED": "REJECTED",
+            "CONFIRMED_NOT_LINKED": "CONFIRMED",
+            "LINKED_TO_POSTED_ENTRY": "CONFIRMED",
+            "LINKED_ENTRY_REVERSED": "CONFIRMED",
+            "REVERSED": "REVERSED",
+        }.get(self.status)
+        if self.latest_event is not None and self.latest_event.event_type != expected_event_type:
+            raise ValueError("Reconciliation status does not match the latest event type")
+
+        if self.latest_ledger_link is not None:
+            linked_entry_status = self.latest_ledger_link.journal_entry_status
+            if self.status == "LINKED_TO_POSTED_ENTRY" and linked_entry_status != "POSTED":
+                raise ValueError("A posted-link status requires a POSTED journal entry")
+            if self.status in {"LINKED_ENTRY_REVERSED", "REVERSED"} and linked_entry_status != "REVERSED":
+                raise ValueError("A reversed-link status requires a REVERSED journal entry")
+
+            expected_link_event_id = (
+                self.latest_event.previous_event_id
+                if self.status == "REVERSED"
+                else self.latest_event.id
+            )
+            if self.latest_ledger_link.reconciliation_event_id != expected_link_event_id:
+                raise ValueError("Ledger-link evidence does not belong to the active confirmation event")
+
+        if self.payment_reversed and self.status in {
+            "PROPOSAL_PENDING",
+            "CONFIRMED_NOT_LINKED",
+            "LINKED_TO_POSTED_ENTRY",
+            "LINKED_ENTRY_REVERSED",
+        }:
+            raise ValueError("A reversed payment cannot retain an active reconciliation")
+
+        return self
+
     model_config = ConfigDict(extra="forbid")

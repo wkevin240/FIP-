@@ -341,3 +341,26 @@ The reconciliation-status response also enforces a cross-field contract: only
 not be reported as `NOT_APPLICABLE`. Non-bank payment methods must report
 `NOT_APPLICABLE`. This is an API consistency check; it does not infer bank
 settlement or accounting treatment.
+
+
+### Reconciliation status evidence contract
+
+The consolidated supplier-payment reconciliation response validates not only the
+payment method/state pairing but also the presence of the evidence required by
+each state. An unmatched bank transfer has no event, bank transaction or ledger
+link. Every persisted reconciliation state requires its latest event and
+associated bank transaction. A posted-ledger-link state additionally requires
+the latest ledger-link record. A reversed payment cannot be exposed with an
+active proposal or confirmation state.
+
+These checks protect the API read-model contract; PostgreSQL constraints and
+the reconciliation services remain the authoritative persistence and
+transition boundaries. The response validation does not prove bank settlement
+or replace independent accounting review.
+
+
+The status response preserves the latest historical ledger link when a reconciliation is REVERSED, but only when the linked journal entry is also REVERSED. This is a historical reference, not an active ledger link.
+
+
+The response contract also binds the reported state to the exact latest event type:
+`PROPOSAL_PENDING` requires `PROPOSED`, `REJECTED` requires `REJECTED`, confirmed states require `CONFIRMED`, and `REVERSED` requires `REVERSED`. A ledger-link record must reference the confirmation event represented by the status; for a reversed cycle this is the predecessor of the latest reversal event. This prevents a valid-looking link from an unrelated or superseded reconciliation cycle being attached to the current status snapshot. These are response-shape consistency checks and do not replace database foreign keys or lifecycle enforcement.
