@@ -186,3 +186,37 @@ def test_reversed_reconciliation_can_be_reported_without_a_historical_link():
     result = SupplierPaymentReconciliationStatusResponse.model_validate(payload)
     assert result.status == "REVERSED"
     assert result.latest_ledger_link is None
+
+
+@pytest.mark.parametrize(
+    ("status", "event_type"),
+    [
+        ("PROPOSAL_PENDING", "CONFIRMED"),
+        ("REJECTED", "PROPOSED"),
+        ("CONFIRMED_NOT_LINKED", "REVERSED"),
+        ("REVERSED", "CONFIRMED"),
+    ],
+)
+def test_reconciliation_status_must_match_latest_event_type(status, event_type):
+    payload = _persisted_reconciliation_payload(status, "REVERSED")
+    payload["latest_event"]["event_type"] = event_type
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("status", "link_event_id"),
+    [
+        ("LINKED_TO_POSTED_ENTRY", "different-event"),
+        ("LINKED_ENTRY_REVERSED", "different-event"),
+        ("REVERSED", "different-confirmation"),
+    ],
+)
+def test_ledger_link_must_reference_the_confirmation_event(status, link_event_id):
+    payload = _persisted_reconciliation_payload(
+        status,
+        "REVERSED" if status != "LINKED_TO_POSTED_ENTRY" else "POSTED",
+    )
+    payload["latest_ledger_link"]["reconciliation_event_id"] = link_event_id
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
