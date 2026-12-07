@@ -31,6 +31,19 @@ def read_code_revision() -> str:
     revision = completed.stdout.strip().lower()
     if not _REVISION.fullmatch(revision):
         raise RuntimeError("Unable to establish a valid checked-out Git revision.")
+
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=_REPOSITORY_ROOT,
+        timeout=10,
+    )
+    if status.stdout:
+        raise RuntimeError(
+            "Cannot attest benchmark code revision from a dirty working tree."
+        )
     return revision
 
 

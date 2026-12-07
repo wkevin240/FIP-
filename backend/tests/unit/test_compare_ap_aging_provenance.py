@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pytest
 
 from scripts.compare_ap_aging_provenance import (
@@ -14,13 +16,30 @@ def metadata(**overrides):
         "database": "fip_perf_benchmark",
         "postgresql_version": "PostgreSQL 17.2",
         "schema_revision": "schema-revision-sha",
-        "code_revision": "application-commit-sha",
+        "code_revision": "0123456789abcdef0123456789abcdef01234567",
         "organization_id": "benchmark-organization",
         "as_of_date": "2026-12-06",
         "fixture_revision": "approved-fixture-revision",
         "cache_protocol": "warm-cache",
     }
     return {**values, **overrides}
+
+
+class _UnhashableKeyMapping(Mapping):
+    """Adversarial Mapping implementation yielding a non-hashable key."""
+
+    def __init__(self, values):
+        self._values = values
+
+    def __getitem__(self, key):
+        return self._values[key]
+
+    def __iter__(self):
+        yield from self._values
+        yield []
+
+    def __len__(self):
+        return len(self._values) + 1
 
 
 def test_identical_provenance_is_comparable() -> None:
@@ -32,9 +51,14 @@ def test_identical_provenance_is_comparable() -> None:
 
 @pytest.mark.parametrize("field", PROVENANCE_FIELDS)
 def test_any_provenance_drift_blocks_comparison(field: str) -> None:
+    changed_values = {
+        "code_revision": "f" * 40,
+        "as_of_date": "2026-12-07",
+    }
+    changed_value = changed_values.get(field, "different-value")
     result = compare_capture_provenance(
         metadata(),
-        metadata(**{field: "different-value"}),
+        metadata(**{field: changed_value}),
     )
     assert result["comparable"] is False
     assert [item["field"] for item in result["differences"]] == [field]
@@ -59,6 +83,22 @@ def test_provenance_rejects_invalid_or_noncanonical_as_of_dates(value: str) -> N
 
 
 @pytest.mark.parametrize(
+    "value",
+    ["", "abcdef", "g" * 40, "A" * 40, "0" * 6, "0" * 65, " 0" * 20],
+)
+def test_provenance_rejects_noncanonical_code_revisions(value: str) -> None:
+    with pytest.raises(ValueError, match="code_revision"):
+        validate_capture_provenance(metadata(code_revision=value))
+
+
+@pytest.mark.parametrize("length", [7, 12, 40, 64])
+def test_provenance_accepts_lowercase_hex_git_revisions(length: int) -> None:
+    assert validate_capture_provenance(
+        metadata(code_revision="a" * length)
+    )["code_revision"] == "a" * length
+
+
+@pytest.mark.parametrize(
     "extra",
     [
         {"fixture_checksum": "sha256:example"},
@@ -68,6 +108,12 @@ def test_provenance_rejects_invalid_or_noncanonical_as_of_dates(value: str) -> N
 )
 def test_provenance_rejects_unknown_or_non_string_fields(extra) -> None:
     supplied = {**metadata(), **extra}
+    with pytest.raises(ValueError, match="unsupported fields"):
+        validate_capture_provenance(supplied)
+
+
+def test_provenance_rejects_unhashable_mapping_keys_without_type_error() -> None:
+    supplied = _UnhashableKeyMapping(metadata())
     with pytest.raises(ValueError, match="unsupported fields"):
         validate_capture_provenance(supplied)
 
