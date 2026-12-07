@@ -78,3 +78,37 @@ def test_supplier_payment_reconciliation_status_rejects_inconsistent_method_stat
     payload["status"] = status
     with pytest.raises(ValidationError):
         SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("status", "bank_transaction", "latest_event", "latest_ledger_link"),
+    [
+        ("PROPOSAL_PENDING", None, None, None),
+        ("REJECTED", None, None, None),
+        ("LINKED_TO_POSTED_ENTRY", None, None, None),
+        ("UNMATCHED", {"id": "bank-1"}, None, None),
+    ],
+)
+def test_supplier_payment_reconciliation_status_requires_consistent_evidence(
+    status, bank_transaction, latest_event, latest_ledger_link
+):
+    payload = _unmatched_status_payload()
+    payload.update(
+        status=status,
+        bank_transaction=bank_transaction,
+        latest_event=latest_event,
+        latest_ledger_link=latest_ledger_link,
+    )
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_supplier_payment_reconciliation_status_rejects_active_cycle_after_payment_reversal():
+    payload = _unmatched_status_payload()
+    payload.update(
+        payment_reversed=True,
+        status="PROPOSAL_PENDING",
+        bank_transaction={"id": "bank-1"},
+    )
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
