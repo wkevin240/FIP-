@@ -15,15 +15,31 @@ from scripts.capture_ap_aging_provenance import (
 
 def test_read_code_revision_uses_repository_root_and_timeout() -> None:
     completed = type("Completed", (), {"stdout": "abcdef123456\n"})()
+    clean = type("Completed", (), {"stdout": ""})()
     with patch(
         "scripts.capture_ap_aging_provenance.subprocess.run",
-        return_value=completed,
+        side_effect=[completed, clean],
     ) as run:
         assert read_code_revision() == "abcdef123456"
-    run.assert_called_once()
-    assert run.call_args.args[0] == ["git", "rev-parse", "--verify", "HEAD"]
-    assert run.call_args.kwargs["cwd"] == _REPOSITORY_ROOT
-    assert run.call_args.kwargs["timeout"] == 10
+    assert run.call_count == 2
+    assert run.call_args_list[0].args[0] == ["git", "rev-parse", "--verify", "HEAD"]
+    assert run.call_args_list[1].args[0] == [
+        "git", "status", "--porcelain", "--untracked-files=all"
+    ]
+    for call in run.call_args_list:
+        assert call.kwargs["cwd"] == _REPOSITORY_ROOT
+        assert call.kwargs["timeout"] == 10
+
+
+def test_read_code_revision_rejects_dirty_worktree() -> None:
+    revision = type("Completed", (), {"stdout": "abcdef123456\\n"})()
+    dirty = type("Completed", (), {"stdout": " M backend/app.py\\n"})()
+    with patch(
+        "scripts.capture_ap_aging_provenance.subprocess.run",
+        side_effect=[revision, dirty],
+    ):
+        with pytest.raises(RuntimeError, match="dirty working tree"):
+            read_code_revision()
     assert _REPOSITORY_ROOT == Path(__file__).resolve().parents[3]
 
 
