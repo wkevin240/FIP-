@@ -132,3 +132,40 @@ def test_plan_artifact_serialization_failure_does_not_create_file(tmp_path: Path
         write_private_json(target, {"plan": object()})
 
     assert not target.exists()
+
+
+
+def test_plan_artifact_partial_write_failure_removes_created_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "partial-plan.json"
+    real_fdopen = os.fdopen
+
+    class FailingStream:
+        def __init__(self, descriptor: int) -> None:
+            self.stream = real_fdopen(descriptor, "w", encoding="utf-8")
+
+        def __enter__(self) -> "FailingStream":
+            return self
+
+        def __exit__(self, exc_type, exc, traceback) -> None:
+            self.stream.close()
+
+        def write(self, value: str) -> int:
+            self.stream.write(value[:8])
+            self.stream.flush()
+            raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(
+        benchmark_module.os,
+        "fdopen",
+        lambda descriptor, *args, **kwargs: FailingStream(descriptor),
+    )
+
+    with pytest.raises(OSError, match="simulated storage failure"):
+        write_private_json(target, {"plan": [{"Node Type": "Seq Scan"}]})
+
+    assert not target.exists()
