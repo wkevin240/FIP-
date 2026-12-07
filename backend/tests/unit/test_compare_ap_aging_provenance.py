@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pytest
 
 from scripts.compare_ap_aging_provenance import (
@@ -21,6 +23,23 @@ def metadata(**overrides):
         "cache_protocol": "warm-cache",
     }
     return {**values, **overrides}
+
+
+class _UnhashableKeyMapping(Mapping):
+    """Adversarial Mapping implementation yielding a non-hashable key."""
+
+    def __init__(self, values):
+        self._values = values
+
+    def __getitem__(self, key):
+        return self._values[key]
+
+    def __iter__(self):
+        yield from self._values
+        yield []
+
+    def __len__(self):
+        return len(self._values) + 1
 
 
 def test_identical_provenance_is_comparable() -> None:
@@ -68,6 +87,12 @@ def test_provenance_rejects_invalid_or_noncanonical_as_of_dates(value: str) -> N
 )
 def test_provenance_rejects_unknown_or_non_string_fields(extra) -> None:
     supplied = {**metadata(), **extra}
+    with pytest.raises(ValueError, match="unsupported fields"):
+        validate_capture_provenance(supplied)
+
+
+def test_provenance_rejects_unhashable_mapping_keys_without_type_error() -> None:
+    supplied = _UnhashableKeyMapping(metadata())
     with pytest.raises(ValueError, match="unsupported fields"):
         validate_capture_provenance(supplied)
 
