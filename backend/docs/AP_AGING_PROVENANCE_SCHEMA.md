@@ -30,13 +30,15 @@ This strict schema does not attest values. In particular, fixture revision and
 cache protocol remain operator-supplied labels until a separate mechanism
 establishes their provenance. A syntactically valid Git object ID is also only
 a recorded identifier; it does not prove that the corresponding source tree
-was used to produce a capture. The collector now refuses to record `HEAD` when
+was used to produce a capture. The collector refuses to record `HEAD` when
 `git status --porcelain --untracked-files=all` reports staged, unstaged, or
-untracked files. This prevents a benchmark from claiming a commit revision
-while executing tracked edits or untracked source files. Ignored files are not
-reported by this check; the benchmark environment must still control ignored
-runtime/configuration inputs separately. Do not treat schema validation as cryptographic
-integrity or as evidence that two benchmark environments are equivalent.
+untracked files. Git command errors, missing executables, and timeouts also
+abort collection with a controlled error: failure to inspect repository state
+must never be interpreted as a clean tree. Ignored files are not reported by
+this check; the benchmark environment must still control ignored
+runtime/configuration inputs separately. Do not treat schema validation as
+cryptographic integrity or as evidence that two benchmark environments are
+equivalent.
 
 The validator reports field names only. Do not add submitted values, credentials,
 tenant identifiers, or financial data to routine validation errors.

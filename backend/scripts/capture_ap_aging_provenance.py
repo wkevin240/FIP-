@@ -19,27 +19,33 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
 def read_code_revision() -> str:
-    """Read HEAD from this checkout, independent of the caller's working directory."""
-    completed = subprocess.run(
-        ["git", "rev-parse", "--verify", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-        cwd=_REPOSITORY_ROOT,
-        timeout=10,
-    )
-    revision = completed.stdout.strip().lower()
-    if not _REVISION.fullmatch(revision):
-        raise RuntimeError("Unable to establish a valid checked-out Git revision.")
+    """Read HEAD from this checkout, requiring Git checks to complete reliably."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=_REPOSITORY_ROOT,
+            timeout=10,
+        )
+        revision = completed.stdout.strip().lower()
+        if not _REVISION.fullmatch(revision):
+            raise RuntimeError("Unable to establish a valid checked-out Git revision.")
 
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all"],
-        check=True,
-        capture_output=True,
-        text=True,
-        cwd=_REPOSITORY_ROOT,
-        timeout=10,
-    )
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=_REPOSITORY_ROOT,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError(
+            "Unable to verify the checked-out Git revision and working-tree state."
+        ) from None
+
     if status.stdout:
         raise RuntimeError(
             "Cannot attest benchmark code revision from a dirty working tree."
