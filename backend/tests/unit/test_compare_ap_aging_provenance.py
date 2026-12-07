@@ -16,7 +16,7 @@ def metadata(**overrides):
         "database": "fip_perf_benchmark",
         "postgresql_version": "PostgreSQL 17.2",
         "schema_revision": "schema-revision-sha",
-        "code_revision": "application-commit-sha",
+        "code_revision": "0123456789abcdef0123456789abcdef01234567",
         "organization_id": "benchmark-organization",
         "as_of_date": "2026-12-06",
         "fixture_revision": "approved-fixture-revision",
@@ -75,6 +75,22 @@ def test_provenance_rejects_missing_or_ambiguous_values(value) -> None:
 def test_provenance_rejects_invalid_or_noncanonical_as_of_dates(value: str) -> None:
     with pytest.raises(ValueError, match="as_of_date"):
         validate_capture_provenance(metadata(as_of_date=value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "abcdef", "g" * 40, "A" * 40, "0" * 6, "0" * 65, " 0" * 20],
+)
+def test_provenance_rejects_noncanonical_code_revisions(value: str) -> None:
+    with pytest.raises(ValueError, match="code_revision"):
+        validate_capture_provenance(metadata(code_revision=value))
+
+
+@pytest.mark.parametrize("length", [7, 12, 40, 64])
+def test_provenance_accepts_lowercase_hex_git_revisions(length: int) -> None:
+    assert validate_capture_provenance(
+        metadata(code_revision="a" * length)
+    )["code_revision"] == "a" * length
 
 
 @pytest.mark.parametrize(
