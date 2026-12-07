@@ -82,11 +82,18 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
             "LINKED_TO_POSTED_ENTRY",
             "LINKED_ENTRY_REVERSED",
         }
-        if link_required != (self.latest_ledger_link is not None):
-            raise ValueError("Reconciliation status and ledger-link evidence are inconsistent")
+        historical_link_allowed = self.status == "REVERSED"
+        if link_required and self.latest_ledger_link is None:
+            raise ValueError("Linked reconciliation status requires ledger-link evidence")
+        if not link_required and not historical_link_allowed and self.latest_ledger_link is not None:
+            raise ValueError("This reconciliation status cannot carry ledger-link evidence")
 
-        if self.status == "NOT_APPLICABLE" and self.latest_ledger_link is not None:
-            raise ValueError("Non-bank payments cannot carry ledger-link evidence")
+        if self.latest_ledger_link is not None:
+            linked_entry_status = self.latest_ledger_link.journal_entry_status
+            if self.status == "LINKED_TO_POSTED_ENTRY" and linked_entry_status != "POSTED":
+                raise ValueError("A posted-link status requires a POSTED journal entry")
+            if self.status in {"LINKED_ENTRY_REVERSED", "REVERSED"} and linked_entry_status != "REVERSED":
+                raise ValueError("A reversed-link status requires a REVERSED journal entry")
 
         if self.payment_reversed and self.status in {
             "PROPOSAL_PENDING",
