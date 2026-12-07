@@ -334,3 +334,10 @@ All fixtures are isolated to a generated test tenant and removed after the test.
 The test proves the database serialization and cross-domain exclusivity
 mechanism; it does not replace independent accounting review of the journal's
 business substance.
+
+
+The reconciliation-status response also enforces a cross-field contract: only
+`BANK_TRANSFER` payments may carry bank-reconciliation states, and they may
+not be reported as `NOT_APPLICABLE`. Non-bank payment methods must report
+`NOT_APPLICABLE`. This is an API consistency check; it does not infer bank
+settlement or accounting treatment.
