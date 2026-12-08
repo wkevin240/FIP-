@@ -91,16 +91,16 @@ def write_private_json(output: str | Path, payload: dict) -> None:
         # when the destination already exists; unlike lstat()+unlink(), this
         # does not expose a partially-written destination or a cleanup race.
         os.link(temporary_path, path)
-        # Persist the directory entry as well as the file contents. Without
-        # this, a successful return only guarantees atomic visibility, not
-        # survival of the new name across a system crash.
+        # Persist the destination entry before removing the temporary name.
         _fsync_directory(path.parent)
     except BaseException as exc:
         active_error = exc
         raise
     finally:
+        temporary_name_removed = False
         try:
             temporary_path.unlink()
+            temporary_name_removed = True
         except FileNotFoundError:
             pass
         except OSError as cleanup_error:
@@ -111,6 +111,20 @@ def write_private_json(output: str | Path, payload: dict) -> None:
             active_error.add_note(
                 f"Temporary benchmark artifact cleanup also failed: {cleanup_error!r}"
             )
+
+        # The first directory fsync makes publication durable. Removing the
+        # temporary hard-link name is a second directory mutation and needs
+        # its own sync if we want successful cleanup to be durable as well.
+        if temporary_name_removed:
+            try:
+                _fsync_directory(path.parent)
+            except OSError as cleanup_sync_error:
+                if active_error is None:
+                    raise
+                active_error.add_note(
+                    "Temporary benchmark artifact cleanup directory sync also failed: "
+                    f"{cleanup_sync_error!r}"
+                )
 
 
 def _fsync_directory(directory: Path) -> None:
