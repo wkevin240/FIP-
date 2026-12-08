@@ -23,6 +23,7 @@ from scripts.benchmark_ap_aging import (  # noqa: E402
     validate_connected_benchmark_database,
     validate_read_only_transaction_status,
     write_private_json,
+    main,
 )
 
 
@@ -298,3 +299,27 @@ def test_directory_fsync_is_skipped_on_non_posix_platforms(
     )
 
     benchmark_module._fsync_directory(tmp_path)
+
+
+
+def test_benchmark_cli_requires_private_output_before_any_database_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_ap_aging",
+            "--organization-id",
+            "org-under-test",
+            "--as-of-date",
+            "2026-12-08",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
