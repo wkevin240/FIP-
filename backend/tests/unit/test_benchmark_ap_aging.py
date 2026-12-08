@@ -137,9 +137,6 @@ def test_plan_artifact_serialization_failure_does_not_create_file(tmp_path: Path
     assert not target.exists()
 
 
-
-
-
 def test_plan_artifact_is_not_visible_until_fully_written(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -161,7 +158,7 @@ def test_plan_artifact_is_not_visible_until_fully_written(
 
     assert observed["destination_absent"] is True
     assert '"complete": true' in str(observed["temporary_content"])
-    assert target.read_text(encoding="utf-8").endswith("\\n")
+    assert target.read_text(encoding="utf-8").endswith("\n")
     assert list(tmp_path.iterdir()) == [target]
 
 
@@ -178,6 +175,7 @@ def test_plan_artifact_link_failure_preserves_existing_destination(
 
     assert target.read_text(encoding="utf-8") == "preserve-me"
     assert list(tmp_path.iterdir()) == [target]
+
 
 def test_plan_artifact_partial_write_failure_removes_created_file(
     tmp_path: Path,
