@@ -25,7 +25,7 @@ class SupplierPaymentReconciliationLedgerLinkStatus(BaseModel):
     reconciliation_event_id: str
     journal_entry_id: str
     journal_entry_status: Literal["DRAFT", "POSTED", "REVERSED"]
-    link_sequence: int = Field(gt=0)
+    link_sequence: int = Field(gt=0, strict=True)
     previous_link_id: str | None
     actor_id: str
     linked_at: datetime
