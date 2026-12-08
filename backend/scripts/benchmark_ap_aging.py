@@ -90,11 +90,27 @@ def write_private_json(output: str | Path, payload: dict) -> None:
         # when the destination already exists; unlike lstat()+unlink(), this
         # does not expose a partially-written destination or a cleanup race.
         os.link(temporary_path, path)
+        # Persist the directory entry as well as the file contents. Without
+        # this, a successful return only guarantees atomic visibility, not
+        # survival of the new name across a system crash.
+        _fsync_directory(path.parent)
     finally:
         try:
             temporary_path.unlink()
         except FileNotFoundError:
             pass
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Persist directory-entry changes on POSIX filesystems that support it."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def benchmark_url() -> str:
