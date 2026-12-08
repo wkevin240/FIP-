@@ -173,8 +173,6 @@ def test_plan_artifact_link_failure_preserves_existing_destination(
 
     target = tmp_path / "existing-atomic-plan.json"
     target.write_text("preserve-me", encoding="utf-8")
-    real_link = os.link
-
     with pytest.raises(FileExistsError):
         write_private_json(target, {"replacement": True})
 
