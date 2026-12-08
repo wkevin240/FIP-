@@ -253,3 +253,48 @@ def test_plan_artifact_reports_directory_fsync_failure_after_atomic_publish(
     # means crash durability could not be confirmed; it is not a partial file.
     assert target.read_text(encoding="utf-8").endswith("\n")
     assert '"complete": true' in target.read_text(encoding="utf-8")
+
+
+
+def test_directory_fsync_closes_descriptor_when_fsync_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    opened: list[tuple[Path, int]] = []
+    closed: list[int] = []
+
+    def fake_open(path, flags):
+        opened.append((Path(path), flags))
+        return 731
+
+    def fail_fsync(descriptor: int) -> None:
+        assert descriptor == 731
+        raise OSError("simulated directory fsync failure")
+
+    monkeypatch.setattr(benchmark_module.os, "open", fake_open)
+    monkeypatch.setattr(benchmark_module.os, "fsync", fail_fsync)
+    monkeypatch.setattr(benchmark_module.os, "close", closed.append)
+
+    with pytest.raises(OSError, match="directory fsync failure"):
+        benchmark_module._fsync_directory(tmp_path)
+
+    assert opened and opened[0][0] == tmp_path
+    assert closed == [731]
+
+
+def test_directory_fsync_is_skipped_on_non_posix_platforms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    monkeypatch.setattr(benchmark_module.os, "name", "nt")
+    monkeypatch.setattr(
+        benchmark_module.os,
+        "open",
+        lambda *args, **kwargs: pytest.fail("directory must not be opened on non-POSIX"),
+    )
+
+    benchmark_module._fsync_directory(tmp_path)
