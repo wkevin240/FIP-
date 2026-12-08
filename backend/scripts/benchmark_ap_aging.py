@@ -76,7 +76,12 @@ def write_private_json(output: str | Path, payload: dict) -> None:
     temporary_path = Path(temporary_name)
     try:
         # mkstemp creates the temporary file exclusively with owner-only access.
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        try:
+            stream = os.fdopen(descriptor, "w", encoding="utf-8")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(serialized)
             stream.flush()
             os.fsync(stream.fileno())
