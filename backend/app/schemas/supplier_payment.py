@@ -278,7 +278,7 @@ class SupplierPaymentBankReconciliationEventResponse(BaseModel):
     organization_id: str
     bank_transaction_id: str
     supplier_payment_id: str
-    event_sequence: int = Field(gt=0)
+    event_sequence: int = Field(gt=0, strict=True)
     event_type: Literal["PROPOSED", "CONFIRMED", "REJECTED", "REVERSED"]
     previous_event_id: str | None
     actor_id: str
