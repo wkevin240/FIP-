@@ -119,10 +119,21 @@ def _fsync_directory(directory: Path) -> None:
         return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     descriptor = os.open(directory, flags)
+    active_error: BaseException | None = None
     try:
         os.fsync(descriptor)
+    except BaseException as exc:
+        active_error = exc
+        raise
     finally:
-        os.close(descriptor)
+        try:
+            os.close(descriptor)
+        except OSError as close_error:
+            if active_error is None:
+                raise
+            active_error.add_note(
+                f"Directory descriptor close also failed: {close_error!r}"
+            )
 
 
 def benchmark_url() -> str:
