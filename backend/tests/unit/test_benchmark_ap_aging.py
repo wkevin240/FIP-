@@ -225,7 +225,7 @@ def test_plan_artifact_fsyncs_parent_directory_after_publication(
     def verify_directory_sync(directory: Path) -> None:
         observed.append(target.is_file())
         assert directory == tmp_path
-        assert target.read_text(encoding="utf-8").endswith("\\n")
+        assert target.read_text(encoding="utf-8").endswith("\n")
 
     monkeypatch.setattr(benchmark_module, "_fsync_directory", verify_directory_sync)
     write_private_json(target, {"complete": True})
@@ -251,5 +251,5 @@ def test_plan_artifact_reports_directory_fsync_failure_after_atomic_publish(
 
     # The link operation already published a complete file. The exception
     # means crash durability could not be confirmed; it is not a partial file.
-    assert target.read_text(encoding="utf-8").endswith("\\n")
+    assert target.read_text(encoding="utf-8").endswith("\n")
     assert '"complete": true' in target.read_text(encoding="utf-8")
