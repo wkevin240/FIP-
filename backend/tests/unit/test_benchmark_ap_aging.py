@@ -323,3 +323,23 @@ def test_benchmark_cli_requires_private_output_before_any_database_access(
         main()
 
     assert exc_info.value.code == 2
+
+
+def test_plan_artifact_file_fsync_failure_does_not_publish_or_leave_temporary_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "file-fsync-failure.json"
+
+    def fail_fsync(descriptor: int) -> None:
+        raise OSError("simulated file fsync failure")
+
+    monkeypatch.setattr(benchmark_module.os, "fsync", fail_fsync)
+
+    with pytest.raises(OSError, match="file fsync failure"):
+        write_private_json(target, {"complete": True})
+
+    assert not target.exists()
+    assert list(tmp_path.iterdir()) == []
