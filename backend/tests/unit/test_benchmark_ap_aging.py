@@ -221,17 +221,19 @@ def test_plan_artifact_fsyncs_parent_directory_after_publication(
     import scripts.benchmark_ap_aging as benchmark_module
 
     target = tmp_path / "durable-plan.json"
-    observed: list[bool] = []
+    observed: list[tuple[bool, bool]] = []
 
     def verify_directory_sync(directory: Path) -> None:
-        observed.append(target.is_file())
+        observed.append((target.is_file(), not list(tmp_path.glob(".*.tmp"))))
         assert directory == tmp_path
         assert target.read_text(encoding="utf-8").endswith("\n")
 
     monkeypatch.setattr(benchmark_module, "_fsync_directory", verify_directory_sync)
     write_private_json(target, {"complete": True})
 
-    assert observed == [True]
+    # First sync persists publication while the temporary hard-link still exists;
+    # second sync persists removal of that temporary directory entry.
+    assert observed == [(True, False), (True, True)]
 
 
 def test_plan_artifact_reports_directory_fsync_failure_after_atomic_publish(
