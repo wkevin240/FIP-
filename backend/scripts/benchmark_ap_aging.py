@@ -71,8 +71,26 @@ def write_private_json(output: str | Path, payload: dict) -> None:
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(serialized)
+    created = os.fstat(descriptor)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(serialized)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        # Remove only the inode created by this call. If the path was replaced
+        # while writing, do not unlink an unrelated file or symlink.
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        try:
+            current = os.lstat(path)
+            if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def benchmark_url() -> str:
