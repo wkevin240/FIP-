@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -64,33 +65,36 @@ def build_parameterized_explain(statement: Select) -> tuple[TextClause, dict]:
 
 
 def write_private_json(output: str | Path, payload: dict) -> None:
-    """Serialize first, then exclusively create a private artifact without overwriting."""
+    """Atomically publish a private JSON artifact without overwriting an existing path."""
     serialized = json.dumps(payload, indent=2, default=str) + "\n"
     path = Path(output)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
-    created = os.fstat(descriptor)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temporary_path = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        # mkstemp creates the temporary file exclusively with owner-only access.
+        try:
+            stream = os.fdopen(descriptor, "w", encoding="utf-8")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(serialized)
             stream.flush()
             os.fsync(stream.fileno())
-    except BaseException:
-        # Remove only the inode created by this call. If the path was replaced
-        # while writing, do not unlink an unrelated file or symlink.
+
+        # A hard link publishes the fully-written inode atomically and fails
+        # when the destination already exists; unlike lstat()+unlink(), this
+        # does not expose a partially-written destination or a cleanup race.
+        os.link(temporary_path, path)
+    finally:
         try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        try:
-            current = os.lstat(path)
-            if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
-                os.unlink(path)
+            temporary_path.unlink()
         except FileNotFoundError:
             pass
-        raise
 
 
 def benchmark_url() -> str:

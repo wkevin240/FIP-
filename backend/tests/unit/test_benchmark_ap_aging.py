@@ -137,6 +137,45 @@ def test_plan_artifact_serialization_failure_does_not_create_file(tmp_path: Path
     assert not target.exists()
 
 
+def test_plan_artifact_is_not_visible_until_fully_written(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "atomic-plan.json"
+    real_link = os.link
+    observed: dict[str, object] = {}
+
+    def inspect_before_publish(source, destination, *args, **kwargs):
+        temporary = Path(source)
+        observed["temporary_content"] = temporary.read_text(encoding="utf-8")
+        observed["destination_absent"] = not Path(destination).exists()
+        return real_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(benchmark_module.os, "link", inspect_before_publish)
+    write_private_json(target, {"complete": True})
+
+    assert observed["destination_absent"] is True
+    assert '"complete": true' in str(observed["temporary_content"])
+    assert target.read_text(encoding="utf-8").endswith("\n")
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_plan_artifact_link_failure_preserves_existing_destination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "existing-atomic-plan.json"
+    target.write_text("preserve-me", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        write_private_json(target, {"replacement": True})
+
+    assert target.read_text(encoding="utf-8") == "preserve-me"
+    assert list(tmp_path.iterdir()) == [target]
+
 
 def test_plan_artifact_partial_write_failure_removes_created_file(
     tmp_path: Path,
