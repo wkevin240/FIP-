@@ -79,8 +79,15 @@ def write_private_json(output: str | Path, payload: dict) -> None:
         # mkstemp creates the temporary file exclusively with owner-only access.
         try:
             stream = os.fdopen(descriptor, "w", encoding="utf-8")
-        except BaseException:
-            os.close(descriptor)
+        except BaseException as setup_error:
+            try:
+                os.close(descriptor)
+            except OSError as close_error:
+                # Descriptor cleanup is secondary: retain the stream-setup
+                # failure so callers can diagnose why publication never began.
+                setup_error.add_note(
+                    f"Temporary artifact descriptor close also failed: {close_error!r}"
+                )
             raise
         with stream:
             stream.write(serialized)
