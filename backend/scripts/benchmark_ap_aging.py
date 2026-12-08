@@ -74,6 +74,7 @@ def write_private_json(output: str | Path, payload: dict) -> None:
         dir=path.parent,
     )
     temporary_path = Path(temporary_name)
+    active_error: BaseException | None = None
     try:
         # mkstemp creates the temporary file exclusively with owner-only access.
         try:
@@ -94,11 +95,22 @@ def write_private_json(output: str | Path, payload: dict) -> None:
         # this, a successful return only guarantees atomic visibility, not
         # survival of the new name across a system crash.
         _fsync_directory(path.parent)
+    except BaseException as exc:
+        active_error = exc
+        raise
     finally:
         try:
             temporary_path.unlink()
         except FileNotFoundError:
             pass
+        except OSError as cleanup_error:
+            if active_error is None:
+                raise
+            # Do not replace the write/publication failure with a secondary
+            # cleanup error. Keep the original exception as the primary cause.
+            active_error.add_note(
+                f"Temporary benchmark artifact cleanup also failed: {cleanup_error!r}"
+            )
 
 
 def _fsync_directory(directory: Path) -> None:

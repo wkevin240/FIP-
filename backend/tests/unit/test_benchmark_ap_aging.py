@@ -343,3 +343,72 @@ def test_plan_artifact_file_fsync_failure_does_not_publish_or_leave_temporary_fi
 
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+
+def test_plan_artifact_cleanup_failure_does_not_mask_primary_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "cleanup-after-write-failure.json"
+    real_fdopen = os.fdopen
+
+    class FailingStream:
+        def __init__(self, descriptor: int) -> None:
+            self.stream = real_fdopen(descriptor, "w", encoding="utf-8")
+
+        def __enter__(self) -> "FailingStream":
+            return self
+
+        def __exit__(self, exc_type, exc, traceback) -> None:
+            self.stream.close()
+
+        def write(self, value: str) -> int:
+            raise OSError("primary write failure")
+
+    def fail_temporary_unlink(path: Path, *args, **kwargs) -> None:
+        if path.name != target.name:
+            raise PermissionError("secondary cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    original_unlink = Path.unlink
+    monkeypatch.setattr(benchmark_module.os, "fdopen", lambda descriptor, *args, **kwargs: FailingStream(descriptor))
+    monkeypatch.setattr(Path, "unlink", fail_temporary_unlink)
+
+    with pytest.raises(OSError, match="primary write failure") as exc_info:
+        write_private_json(target, {"complete": True})
+
+    assert any("secondary cleanup failure" in note for note in exc_info.value.__notes__)
+    assert not target.exists()
+    # Cleanup was denied by the simulated filesystem error; the remaining
+    # private temporary file is visible to the test rather than hidden.
+    leftovers = list(tmp_path.iterdir())
+    assert len(leftovers) == 1
+    assert leftovers[0].name.startswith(f".{target.name}.")
+
+
+def test_plan_artifact_cleanup_failure_after_publish_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "cleanup-after-publish.json"
+    original_unlink = Path.unlink
+
+    def fail_temporary_unlink(path: Path, *args, **kwargs) -> None:
+        if path.name != target.name:
+            raise PermissionError("temporary cleanup denied")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_temporary_unlink)
+
+    with pytest.raises(PermissionError, match="temporary cleanup denied"):
+        write_private_json(target, {"complete": True})
+
+    assert target.is_file()
+    assert '"complete": true' in target.read_text(encoding="utf-8")
+    leftovers = list(tmp_path.iterdir())
+    assert len(leftovers) == 2
