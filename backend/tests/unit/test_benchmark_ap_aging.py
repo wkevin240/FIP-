@@ -128,8 +128,11 @@ def test_plan_artifact_refuses_to_overwrite_existing_file(tmp_path: Path) -> Non
 def test_plan_artifact_serialization_failure_does_not_create_file(tmp_path: Path) -> None:
     target = tmp_path / "invalid-plan.json"
 
-    with pytest.raises(TypeError):
-        write_private_json(target, {"plan": object()})
+    payload: dict[str, object] = {}
+    payload["self"] = payload
+
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        write_private_json(target, payload)
 
     assert not target.exists()
 
