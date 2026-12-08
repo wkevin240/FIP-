@@ -412,3 +412,47 @@ def test_plan_artifact_cleanup_failure_after_publish_is_reported(
     assert '"complete": true' in target.read_text(encoding="utf-8")
     leftovers = list(tmp_path.iterdir())
     assert len(leftovers) == 2
+
+
+
+def test_directory_fsync_failure_is_not_masked_by_close_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    def fail_fsync(descriptor: int) -> None:
+        raise OSError("primary directory fsync failure")
+
+    def fail_close(descriptor: int) -> None:
+        raise OSError("secondary descriptor close failure")
+
+    monkeypatch.setattr(benchmark_module.os, "open", lambda *args, **kwargs: 73)
+    monkeypatch.setattr(benchmark_module.os, "fsync", fail_fsync)
+    monkeypatch.setattr(benchmark_module.os, "close", fail_close)
+
+    with pytest.raises(OSError, match="primary directory fsync failure") as exc_info:
+        benchmark_module._fsync_directory(tmp_path)
+
+    assert any(
+        "secondary descriptor close failure" in note
+        for note in exc_info.value.__notes__
+    )
+
+
+def test_directory_descriptor_close_failure_after_sync_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    monkeypatch.setattr(benchmark_module.os, "open", lambda *args, **kwargs: 73)
+    monkeypatch.setattr(benchmark_module.os, "fsync", lambda descriptor: None)
+
+    def fail_close(descriptor: int) -> None:
+        raise OSError("directory descriptor close failure")
+
+    monkeypatch.setattr(benchmark_module.os, "close", fail_close)
+
+    with pytest.raises(OSError, match="directory descriptor close failure"):
+        benchmark_module._fsync_directory(tmp_path)
