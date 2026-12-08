@@ -90,11 +90,27 @@ def write_private_json(output: str | Path, payload: dict) -> None:
         # when the destination already exists; unlike lstat()+unlink(), this
         # does not expose a partially-written destination or a cleanup race.
         os.link(temporary_path, path)
+        # Persist the directory entry as well as the file contents. Without
+        # this, a successful return only guarantees atomic visibility, not
+        # survival of the new name across a system crash.
+        _fsync_directory(path.parent)
     finally:
         try:
             temporary_path.unlink()
         except FileNotFoundError:
             pass
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Persist directory-entry changes on POSIX filesystems that support it."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def benchmark_url() -> str:
@@ -171,11 +187,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--organization-id", required=True)
     parser.add_argument("--as-of-date", required=True, type=date.fromisoformat)
-    parser.add_argument("--output", help="Optional JSON output path; defaults to stdout.")
+    parser.add_argument("--output", required=True, help="Private JSON artifact path; raw query plans are never written to stdout.")
     args = parser.parse_args()
-    result = asyncio.run(run(args.organization_id, args.as_of_date, args.output))
-    if not args.output:
-        print(json.dumps(result, indent=2, default=str))
+    asyncio.run(run(args.organization_id, args.as_of_date, args.output))
 
 
 if __name__ == "__main__":
