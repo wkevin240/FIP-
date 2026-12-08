@@ -211,3 +211,45 @@ def test_plan_artifact_partial_write_failure_removes_created_file(
         write_private_json(target, {"plan": [{"Node Type": "Seq Scan"}]})
 
     assert not target.exists()
+
+
+def test_plan_artifact_fsyncs_parent_directory_after_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "durable-plan.json"
+    observed: list[bool] = []
+
+    def verify_directory_sync(directory: Path) -> None:
+        observed.append(target.is_file())
+        assert directory == tmp_path
+        assert target.read_text(encoding="utf-8").endswith("\\n")
+
+    monkeypatch.setattr(benchmark_module, "_fsync_directory", verify_directory_sync)
+    write_private_json(target, {"complete": True})
+
+    assert observed == [True]
+
+
+def test_plan_artifact_reports_directory_fsync_failure_after_atomic_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.benchmark_ap_aging as benchmark_module
+
+    target = tmp_path / "directory-sync-failure.json"
+
+    def fail_directory_sync(directory: Path) -> None:
+        raise OSError("simulated directory fsync failure")
+
+    monkeypatch.setattr(benchmark_module, "_fsync_directory", fail_directory_sync)
+
+    with pytest.raises(OSError, match="directory fsync failure"):
+        write_private_json(target, {"complete": True})
+
+    # The link operation already published a complete file. The exception
+    # means crash durability could not be confirmed; it is not a partial file.
+    assert target.read_text(encoding="utf-8").endswith("\\n")
+    assert '"complete": true' in target.read_text(encoding="utf-8")
