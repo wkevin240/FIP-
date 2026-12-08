@@ -244,3 +244,19 @@ def test_reconciliation_event_bank_transaction_must_match_returned_transaction()
     payload["bank_transaction"]["id"] = "different-bank-transaction"
     with pytest.raises(ValidationError):
         SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize("sequence", [0, -1])
+def test_reconciliation_status_rejects_non_positive_event_sequence(sequence):
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["latest_event"]["event_sequence"] = sequence
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize("sequence", [0, -1])
+def test_reconciliation_status_rejects_non_positive_ledger_link_sequence(sequence):
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["latest_ledger_link"]["link_sequence"] = sequence
+    with pytest.raises(ValidationError):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
