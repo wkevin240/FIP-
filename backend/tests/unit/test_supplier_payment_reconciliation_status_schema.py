@@ -292,3 +292,65 @@ def test_reconciliation_status_rejects_coerced_ledger_link_sequence(sequence):
     payload["latest_ledger_link"]["link_sequence"] = sequence
     with pytest.raises(ValidationError):
         SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_reconciliation_status_rejects_bank_transaction_currency_mismatch():
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["bank_transaction"]["currency_code"] = "EUR"
+
+    with pytest.raises(ValidationError, match="currencies do not match"):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_reconciliation_status_accepts_matching_bank_transaction_currency():
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    result = SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+    assert result.currency_code == result.bank_transaction.currency_code
+
+
+def test_reconciliation_status_normalizes_currency_codes_before_comparison():
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["currency_code"] = " xaf "
+    payload["bank_transaction"]["currency_code"] = "xaf"
+
+    result = SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+    assert result.currency_code == "XAF"
+    assert result.bank_transaction.currency_code == "XAF"
+
+
+@pytest.mark.parametrize("currency_code", ["", "XA", "XAF1", "€AF", "ＡＢＣ"])
+def test_reconciliation_status_rejects_malformed_payment_currency_code(currency_code):
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["currency_code"] = currency_code
+
+    with pytest.raises(ValidationError, match="three-letter ASCII code"):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize("currency_code", ["", "XA", "XAF1", "€AF", "ＡＢＣ"])
+def test_reconciliation_status_rejects_malformed_bank_currency_code(currency_code):
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["bank_transaction"]["currency_code"] = currency_code
+
+    with pytest.raises(ValidationError, match="three-letter ASCII code"):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize("currency_code", [b"XAF", 123, True])
+def test_reconciliation_status_rejects_non_string_payment_currency_code(currency_code):
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["currency_code"] = currency_code
+
+    with pytest.raises(ValidationError, match="Currency code must be a string"):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+@pytest.mark.parametrize("currency_code", [b"XAF", 123, True])
+def test_reconciliation_status_rejects_non_string_bank_currency_code(currency_code):
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["bank_transaction"]["currency_code"] = currency_code
+
+    with pytest.raises(ValidationError, match="Currency code must be a string"):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)

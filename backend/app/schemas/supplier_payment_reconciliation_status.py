@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.supplier_payment import SupplierPaymentMethod
 from app.schemas.supplier_payment import SupplierPaymentBankReconciliationEventResponse
@@ -16,6 +16,16 @@ class SupplierPaymentReconciliationBankTransactionStatus(BaseModel):
     currency_code: str
     external_id: str
     reference: str | None
+
+    @field_validator("currency_code", mode="before")
+    @classmethod
+    def normalize_currency_code(cls, value: object) -> object:
+        if not isinstance(value, str):
+            raise ValueError("Currency code must be a string")
+        value = value.strip().upper()
+        if not value.isascii() or len(value) != 3 or not value.isalpha():
+            raise ValueError("Currency code must be a three-letter ASCII code")
+        return value
 
     model_config = ConfigDict(extra="forbid")
 
@@ -59,6 +69,16 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
     latest_event: SupplierPaymentBankReconciliationEventResponse | None
     latest_ledger_link: SupplierPaymentReconciliationLedgerLinkStatus | None
 
+    @field_validator("currency_code", mode="before")
+    @classmethod
+    def normalize_currency_code(cls, value: object) -> object:
+        if not isinstance(value, str):
+            raise ValueError("Currency code must be a string")
+        value = value.strip().upper()
+        if not value.isascii() or len(value) != 3 or not value.isalpha():
+            raise ValueError("Currency code must be a three-letter ASCII code")
+        return value
+
     @model_validator(mode="after")
     def validate_payment_method_status(self):
         is_bank_transfer = self.payment_method == SupplierPaymentMethod.BANK_TRANSFER
@@ -85,6 +105,9 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
         transaction_required = event_required
         if transaction_required != (self.bank_transaction is not None):
             raise ValueError("Reconciliation event and bank transaction evidence are inconsistent")
+
+        if self.bank_transaction is not None and self.bank_transaction.currency_code != self.currency_code:
+            raise ValueError("Bank transaction and supplier payment currencies do not match")
 
         link_required = self.status in {
             "LINKED_TO_POSTED_ENTRY",
