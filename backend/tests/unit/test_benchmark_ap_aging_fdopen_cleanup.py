@@ -39,7 +39,6 @@ def test_fdopen_failure_is_not_masked_by_descriptor_close_failure(
     assert list(tmp_path.iterdir()) == []
 
 
-
 def test_fdopen_failure_closes_descriptor_and_preserves_primary_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
