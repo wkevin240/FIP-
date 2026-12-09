@@ -21,7 +21,7 @@ class SupplierPaymentReconciliationBankTransactionStatus(BaseModel):
     @classmethod
     def normalize_currency_code(cls, value: object) -> object:
         if not isinstance(value, str):
-            return value
+            raise ValueError("Currency code must be a string")
         value = value.strip().upper()
         if not value.isascii() or len(value) != 3 or not value.isalpha():
             raise ValueError("Currency code must be a three-letter ASCII code")
@@ -73,7 +73,7 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
     @classmethod
     def normalize_currency_code(cls, value: object) -> object:
         if not isinstance(value, str):
-            return value
+            raise ValueError("Currency code must be a string")
         value = value.strip().upper()
         if not value.isascii() or len(value) != 3 or not value.isalpha():
             raise ValueError("Currency code must be a three-letter ASCII code")
