@@ -86,6 +86,9 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
         if transaction_required != (self.bank_transaction is not None):
             raise ValueError("Reconciliation event and bank transaction evidence are inconsistent")
 
+        if self.bank_transaction is not None and self.bank_transaction.currency_code != self.currency_code:
+            raise ValueError("Bank transaction and supplier payment currencies do not match")
+
         link_required = self.status in {
             "LINKED_TO_POSTED_ENTRY",
             "LINKED_ENTRY_REVERSED",
