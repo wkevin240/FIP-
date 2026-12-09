@@ -292,3 +292,18 @@ def test_reconciliation_status_rejects_coerced_ledger_link_sequence(sequence):
     payload["latest_ledger_link"]["link_sequence"] = sequence
     with pytest.raises(ValidationError):
         SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_reconciliation_status_rejects_bank_transaction_currency_mismatch():
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    payload["bank_transaction"]["currency_code"] = "EUR"
+
+    with pytest.raises(ValidationError, match="currencies do not match"):
+        SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+
+def test_reconciliation_status_accepts_matching_bank_transaction_currency():
+    payload = _persisted_reconciliation_payload("LINKED_TO_POSTED_ENTRY", "POSTED")
+    result = SupplierPaymentReconciliationStatusResponse.model_validate(payload)
+
+    assert result.currency_code == result.bank_transaction.currency_code
