@@ -40,7 +40,7 @@ class SupplierPaymentCreate(BaseModel):
     @classmethod
     def normalize_currency_code(cls, value: object) -> object:
         if not isinstance(value, str):
-            return value
+            raise ValueError("Currency code must be a string")
         value = value.strip().upper()
         if not re.fullmatch(r"[A-Z]{3}", value):
             raise ValueError("Currency code must be a three-letter ASCII code")
