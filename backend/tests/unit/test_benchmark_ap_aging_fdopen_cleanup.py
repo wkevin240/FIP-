@@ -45,13 +45,25 @@ def test_fdopen_failure_closes_descriptor_and_preserves_primary_error(
 ) -> None:
     target = tmp_path / "fdopen-close.json"
     closed_descriptors: list[int] = []
+    original_close = os.close
+    original_mkstemp = benchmark_module.tempfile.mkstemp
+    owned_descriptor: int | None = None
+
+    def tracked_mkstemp(*args, **kwargs):
+        nonlocal owned_descriptor
+        descriptor, name = original_mkstemp(*args, **kwargs)
+        owned_descriptor = descriptor
+        return descriptor, name
 
     def fail_fdopen(*args, **kwargs):
         raise OSError("primary stream setup failure")
 
     def record_close(descriptor: int) -> None:
-        closed_descriptors.append(descriptor)
+        if descriptor == owned_descriptor:
+            closed_descriptors.append(descriptor)
+        original_close(descriptor)
 
+    monkeypatch.setattr(benchmark_module.tempfile, "mkstemp", tracked_mkstemp)
     monkeypatch.setattr(benchmark_module.os, "fdopen", fail_fdopen)
     monkeypatch.setattr(benchmark_module.os, "close", record_close)
 
