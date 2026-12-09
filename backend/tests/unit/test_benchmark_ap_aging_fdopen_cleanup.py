@@ -37,3 +37,29 @@ def test_fdopen_failure_is_not_masked_by_descriptor_close_failure(
     )
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+
+def test_fdopen_failure_closes_descriptor_and_preserves_primary_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "fdopen-close.json"
+    closed_descriptors: list[int] = []
+
+    def fail_fdopen(*args, **kwargs):
+        raise OSError("primary stream setup failure")
+
+    def record_close(descriptor: int) -> None:
+        closed_descriptors.append(descriptor)
+
+    monkeypatch.setattr(benchmark_module.os, "fdopen", fail_fdopen)
+    monkeypatch.setattr(benchmark_module.os, "close", record_close)
+
+    with pytest.raises(OSError, match="primary stream setup failure") as exc_info:
+        benchmark_module.write_private_json(target, {"must_not_publish": True})
+
+    assert len(closed_descriptors) == 1
+    assert exc_info.value.__notes__ == []
+    assert not target.exists()
+    assert list(tmp_path.iterdir()) == []
