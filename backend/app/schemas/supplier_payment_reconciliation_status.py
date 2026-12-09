@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.supplier_payment import SupplierPaymentMethod
 from app.schemas.supplier_payment import SupplierPaymentBankReconciliationEventResponse
@@ -16,6 +16,16 @@ class SupplierPaymentReconciliationBankTransactionStatus(BaseModel):
     currency_code: str
     external_id: str
     reference: str | None
+
+    @field_validator("currency_code", mode="before")
+    @classmethod
+    def normalize_currency_code(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        value = value.strip().upper()
+        if not value.isascii() or len(value) != 3 or not value.isalpha():
+            raise ValueError("Currency code must be a three-letter ASCII code")
+        return value
 
     model_config = ConfigDict(extra="forbid")
 
@@ -58,6 +68,16 @@ class SupplierPaymentReconciliationStatusResponse(BaseModel):
     bank_transaction: SupplierPaymentReconciliationBankTransactionStatus | None
     latest_event: SupplierPaymentBankReconciliationEventResponse | None
     latest_ledger_link: SupplierPaymentReconciliationLedgerLinkStatus | None
+
+    @field_validator("currency_code", mode="before")
+    @classmethod
+    def normalize_currency_code(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        value = value.strip().upper()
+        if not value.isascii() or len(value) != 3 or not value.isalpha():
+            raise ValueError("Currency code must be a three-letter ASCII code")
+        return value
 
     @model_validator(mode="after")
     def validate_payment_method_status(self):
