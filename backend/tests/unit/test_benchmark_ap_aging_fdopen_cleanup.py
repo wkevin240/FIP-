@@ -78,6 +78,6 @@ def test_fdopen_failure_closes_descriptor_and_preserves_primary_error(
         benchmark_module.write_private_json(target, {"must_not_publish": True})
 
     assert closed_descriptors == [owned_descriptor]
-    assert exc_info.value.__notes__ == []
+    assert getattr(exc_info.value, "__notes__", []) == []
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
