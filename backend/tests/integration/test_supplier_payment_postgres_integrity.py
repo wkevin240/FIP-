@@ -4036,7 +4036,6 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
     lock_transaction = blocker.transaction()
     lock_released = False
     tasks = []
-    first_request_read_completed = asyncio.Event()
     contender_backend_pids: set[int] = set()
 
     try:
@@ -4094,32 +4093,11 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             organization_id, payment_id,
         )
 
-        async def signal_first_read(session):
-            original_scalar = session.scalar
-            first_call = True
-
-            class FirstReadBarrier:
-                def __init__(self, wrapped):
-                    self._wrapped = wrapped
-
-                async def scalar(self, statement, *args, **kwargs):
-                    nonlocal first_call
-                    result = await original_scalar(statement, *args, **kwargs)
-                    if first_call:
-                        first_call = False
-                        first_request_read_completed.set()
-                    return result
-
-                def __getattr__(self, name):
-                    return getattr(self._wrapped, name)
-
-            return FirstReadBarrier(session)
-
         async def allocate():
             async with sessions() as session:
                 backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
                 contender_backend_pids.add(backend_pid)
-                service = SupplierPaymentService(await signal_first_read(session))
+                service = SupplierPaymentService(session)
                 try:
                     result = await service.allocate(
                         organization_id, creator_id, payment_id,
