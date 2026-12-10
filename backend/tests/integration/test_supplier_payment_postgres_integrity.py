@@ -950,7 +950,7 @@ async def test_concurrent_same_key_supplier_payment_reversal_returns_one_persist
                         self._wrapped = wrapped
 
                     async def scalar(self, statement, *args, **kwargs):
-                        nonlocal first_call
+                        nonlocal arrivals, first_call
                         if first_call:
                             first_call = False
                             arrivals += 1
@@ -4114,7 +4114,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             async with sessions() as session:
                 backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
                 contender_backend_pids.add(backend_pid)
-                service = SupplierPaymentService(await signal_first_read(session))
+                service = SupplierPaymentService(session)
                 try:
                     result = await service.reverse(
                         organization_id, manager_id, payment_id,
