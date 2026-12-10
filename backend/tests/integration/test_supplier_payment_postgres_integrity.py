@@ -4194,7 +4194,10 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         assert terminal_state["reason"] == "Concurrent allocation reversal race"
         if allocation_count:
             assert Decimal(terminal_state["allocation_amount"]) == Decimal("40.00")
-            assert terminal_state["allocation_created_at"] <= terminal_state["reversed_at"]
+            # Lock acquisition order is established by the service outcomes above.
+            # Do not compare timestamps: reversed_at uses the application clock,
+            # while allocation.created_at is database-generated, so clock skew
+            # and transaction start times make cross-clock ordering unreliable.
         else:
             assert terminal_state["allocation_amount"] is None
             assert terminal_state["allocation_created_at"] is None
