@@ -4171,6 +4171,34 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             organization_id, payment_id,
         )
         assert allocation_count == (1 if allocation_result[0] == "accepted" else 0)
+
+        # The reversal is the terminal payment state. If allocation won the
+        # payment-row lock first, its immutable history must remain and must
+        # predate the persisted reversal; otherwise no allocation may exist.
+        terminal_state = await blocker.fetchrow(
+            """
+            SELECT reversal.reversed_at,
+                   reversal.reason,
+                   allocation.amount AS allocation_amount,
+                   allocation.created_at AS allocation_created_at
+              FROM supplier_payment_reversals AS reversal
+              LEFT JOIN supplier_payment_allocations AS allocation
+                ON allocation.organization_id = reversal.organization_id
+               AND allocation.payment_id = reversal.payment_id
+             WHERE reversal.organization_id=$1
+               AND reversal.payment_id=$2
+            """,
+            organization_id, payment_id,
+        )
+        assert terminal_state is not None
+        assert terminal_state["reason"] == "Concurrent allocation reversal race"
+        if allocation_count:
+            assert Decimal(terminal_state["allocation_amount"]) == Decimal("40.00")
+            assert terminal_state["allocation_created_at"] <= terminal_state["reversed_at"]
+        else:
+            assert terminal_state["allocation_amount"] is None
+            assert terminal_state["allocation_created_at"] is None
+
         assert await blocker.fetchval(
             """
             SELECT count(*) FROM audit_logs
