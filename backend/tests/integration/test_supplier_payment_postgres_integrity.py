@@ -4001,3 +4001,197 @@ async def test_concurrent_distinct_supplier_payments_cannot_overallocate_one_inv
         finally:
             await blocker.execute("SET session_replication_role = origin")
             await blocker.close()
+
+@pytest.mark.asyncio
+async def test_concurrent_allocation_idempotency_key_cannot_be_reused_across_payments():
+    """One tenant-scoped allocation key must identify at most one allocation under concurrency."""
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    _require_cleanup_identity()
+
+    database_uri = URL.create(
+        "postgresql+asyncpg",
+        username=os.getenv("POSTGRES_USER", "fip_user"),
+        password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+        host=server,
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    suffix = uuid4().hex
+    organization_id = f"allocation-key-race-org-{suffix}"
+    actor_id = f"allocation-key-race-actor-{suffix}"
+    reviewer_id = f"allocation-key-race-reviewer-{suffix}"
+    supplier_id = f"allocation-key-race-supplier-{suffix}"
+    invoice_ids = [f"allocation-key-race-invoice-{index}-{suffix}" for index in (1, 2)]
+    payment_ids = [f"allocation-key-race-payment-{index}-{suffix}" for index in (1, 2)]
+    idempotency_key = f"shared-allocation-key-{suffix}"
+    blocker = await _connection(admin=True)
+    tasks = []
+    barrier = asyncio.Event()
+    arrivals = 0
+
+    try:
+        await blocker.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id, f"Allocation key race {suffix}",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE),
+                   ($3, $4, 'integration-only', TRUE, FALSE)
+            """,
+            actor_id, f"allocation-key-actor-{suffix}@example.test",
+            reviewer_id, f"allocation-key-reviewer-{suffix}@example.test",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, 'Allocation key race supplier', TRUE, $4, $4)
+            """,
+            supplier_id, organization_id, f"K{suffix[:12].upper()}", actor_id,
+        )
+        for index, invoice_id in enumerate(invoice_ids, start=1):
+            await blocker.execute(
+                """
+                INSERT INTO supplier_invoices (
+                    id, organization_id, supplier_id, invoice_number,
+                    invoice_date, due_date, currency_code, subtotal, tax_amount,
+                    total_amount, status, created_by, updated_by, approved_by, approved_at
+                ) VALUES (
+                    $1, $2, $3, $4, DATE '2026-11-01', DATE '2026-11-30',
+                    'XAF', 100, 0, 100, 'APPROVED', $5, $5, $6, now()
+                )
+                """,
+                invoice_id, organization_id, supplier_id,
+                f"INV-KEY-RACE-{index}-{suffix}", actor_id, reviewer_id,
+            )
+            await blocker.execute(
+                """
+                INSERT INTO supplier_payments (
+                    id, organization_id, supplier_id, payment_reference, payment_date,
+                    currency_code, amount, payment_method, idempotency_key, created_by
+                ) VALUES ($1, $2, $3, $4, DATE '2026-11-20',
+                          'XAF', 100, 'BANK_TRANSFER', $5, $6)
+                """,
+                payment_ids[index - 1], organization_id, supplier_id,
+                f"PAY-KEY-RACE-{index}-{suffix}",
+                f"payment-key-{index}-{suffix}", actor_id,
+            )
+
+        async def allocate(payment_id: str, invoice_id: str):
+            nonlocal arrivals
+            async with sessions() as session:
+                backend_pid = (
+                    await session.execute(text("SELECT pg_backend_pid()"))
+                ).scalar_one()
+                original_scalar = session.scalar
+                scalar_calls = 0
+
+                class FirstLookupBarrier:
+                    def __init__(self, wrapped):
+                        self._wrapped = wrapped
+
+                    async def scalar(self, statement, *args, **kwargs):
+                        nonlocal arrivals, scalar_calls
+                        result = await original_scalar(statement, *args, **kwargs)
+                        scalar_calls += 1
+                        if scalar_calls == 1:
+                            arrivals += 1
+                            if arrivals == 2:
+                                barrier.set()
+                            await asyncio.wait_for(barrier.wait(), timeout=10)
+                        return result
+
+                    def __getattr__(self, name):
+                        return getattr(self._wrapped, name)
+
+                service = SupplierPaymentService(FirstLookupBarrier(session))
+                try:
+                    result = await service.allocate(
+                        organization_id,
+                        actor_id,
+                        payment_id,
+                        SupplierPaymentAllocationCreate(
+                            invoice_id=invoice_id,
+                            amount=Decimal("25.00"),
+                        ),
+                        idempotency_key,
+                    )
+                    return ("accepted", result.id, backend_pid)
+                except HTTPException as exc:
+                    return ("rejected", exc.status_code, backend_pid)
+
+        tasks = [
+            asyncio.create_task(allocate(payment_ids[0], invoice_ids[0])),
+            asyncio.create_task(allocate(payment_ids[1], invoice_ids[1])),
+        ]
+        outcomes = await asyncio.gather(*tasks)
+
+        assert outcomes[0][2] != outcomes[1][2], "requests must use independent PostgreSQL backends"
+        assert sorted(outcome[0] for outcome in outcomes) == ["accepted", "rejected"]
+        rejected = next(outcome for outcome in outcomes if outcome[0] == "rejected")
+        assert rejected[1] == 409
+
+        persisted = await blocker.fetchrow(
+            """
+            SELECT count(*) AS allocation_count, count(DISTINCT idempotency_key) AS key_count
+              FROM supplier_payment_allocations
+             WHERE organization_id=$1 AND idempotency_key=$2
+            """,
+            organization_id, idempotency_key,
+        )
+        assert persisted["allocation_count"] == 1
+        assert persisted["key_count"] == 1
+        audit_count = await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+             WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_ALLOCATED'
+               AND request_id=$2
+            """,
+            organization_id, idempotency_key,
+        )
+        assert audit_count == 1
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await engine.dispose()
+        try:
+            await blocker.execute("SET session_replication_role = replica")
+            await blocker.execute(
+                "DELETE FROM audit_logs WHERE organization_id=$1 AND request_id=$2",
+                organization_id, idempotency_key,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payment_allocations WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payments WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_invoices WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM suppliers WHERE organization_id=$1", organization_id
+            )
+            await blocker.execute(
+                "DELETE FROM users WHERE id=ANY($1::text[])", [actor_id, reviewer_id]
+            )
+            await blocker.execute(
+                "DELETE FROM organizations WHERE id=$1", organization_id
+            )
+        finally:
+            await blocker.execute("SET session_replication_role = origin")
+            await blocker.close()
+
