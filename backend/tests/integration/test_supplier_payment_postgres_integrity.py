@@ -4152,7 +4152,6 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         # both legal serialization orders across the two parametrized runs.
         first_task = asyncio.create_task(allocate() if first_lock_owner == "allocation" else reverse())
         tasks.append(first_task)
-        await asyncio.wait_for(first_request_read_completed.wait(), timeout=5)
 
         async def waiting_backend_pids() -> set[int]:
             rows = await blocker.fetch(
@@ -4166,14 +4165,19 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             )
             return {row["pid"] for row in rows}
 
+        # Do not synchronize on an ORM method call: the service may change its
+        # initial read implementation. Observe the actual PostgreSQL lock wait
+        # from the privileged connection, which is the condition this test
+        # needs to establish.
         first_waiting: set[int] = set()
         for _ in range(100):
-            first_waiting = await waiting_backend_pids()
-            if len(first_waiting) == 1:
-                break
+            if len(contender_backend_pids) == 1:
+                first_waiting = await waiting_backend_pids()
+                if first_waiting == contender_backend_pids:
+                    break
             await asyncio.sleep(0.05)
         assert len(contender_backend_pids) == 1
-        assert len(first_waiting) == 1
+        assert first_waiting == contender_backend_pids
 
         second_task = asyncio.create_task(reverse() if first_lock_owner == "allocation" else allocate())
         tasks.append(second_task)
