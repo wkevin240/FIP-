@@ -4037,6 +4037,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
     tasks = []
     both_requests_started = asyncio.Event()
     arrivals = 0
+    contender_backend_pids: set[int] = set()
 
     try:
         await blocker.execute(
@@ -4122,6 +4123,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         async def allocate():
             async with sessions() as session:
                 backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                contender_backend_pids.add(backend_pid)
                 service = SupplierPaymentService(await signal_first_read(session))
                 try:
                     result = await service.allocate(
@@ -4151,6 +4153,28 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
 
         tasks = [asyncio.create_task(allocate()), asyncio.create_task(reverse())]
         await asyncio.wait_for(both_requests_started.wait(), timeout=5)
+
+        # Do not release the blocker merely because both requests completed
+        # their first read. Confirm PostgreSQL reports both independent
+        # backends waiting on a lock while the payment row remains locked.
+        waiting_pids: set[int] = set()
+        for _ in range(100):
+            rows = await blocker.fetch(
+                """
+                SELECT pid
+                  FROM pg_stat_activity
+                 WHERE pid = ANY($1::int[])
+                   AND wait_event_type = 'Lock'
+                """,
+                list(contender_backend_pids),
+            )
+            waiting_pids = {row["pid"] for row in rows}
+            if waiting_pids == contender_backend_pids:
+                break
+            await asyncio.sleep(0.05)
+        assert len(contender_backend_pids) == 2
+        assert waiting_pids == contender_backend_pids
+
         await lock_transaction.commit()
         lock_released = True
         allocation_result, reversal_result = await asyncio.gather(*tasks)
