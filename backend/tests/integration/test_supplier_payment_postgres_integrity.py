@@ -3974,9 +3974,11 @@ async def test_concurrent_distinct_supplier_payments_cannot_overallocate_one_inv
         # Concurrent retries of the winning request must replay the same
         # allocation rather than create another row or append another audit event.
         winner_index = next(index for index, outcome in enumerate(outcomes) if outcome[0] == "accepted")
+        winner_amount = "70.00" if winner_index == 0 else "50.00"
+        winner_key_index = winner_index + 1
         replay_tasks = [
-            asyncio.create_task(allocate(payment_ids[winner_index], invoice_ids[winner_index])),
-            asyncio.create_task(allocate(payment_ids[winner_index], invoice_ids[winner_index])),
+            asyncio.create_task(allocate(payment_ids[winner_index], winner_amount, winner_key_index)),
+            asyncio.create_task(allocate(payment_ids[winner_index], winner_amount, winner_key_index)),
         ]
         replay_outcomes = await asyncio.gather(*replay_tasks)
         assert all(outcome[0] == "accepted" for outcome in replay_outcomes)
@@ -3989,7 +3991,7 @@ async def test_concurrent_distinct_supplier_payments_cannot_overallocate_one_inv
              WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_ALLOCATED'
                AND request_id=$2
             """,
-            organization_id, idempotency_key,
+            organization_id, f"race-allocation-key-{winner_key_index}-{suffix}",
         )
         assert replay_audit_count == 1
     finally:
