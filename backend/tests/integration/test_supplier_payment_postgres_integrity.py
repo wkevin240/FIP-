@@ -950,7 +950,7 @@ async def test_concurrent_same_key_supplier_payment_reversal_returns_one_persist
                         self._wrapped = wrapped
 
                     async def scalar(self, statement, *args, **kwargs):
-                        nonlocal arrivals, first_call
+                        nonlocal first_call
                         if first_call:
                             first_call = False
                             arrivals += 1
@@ -4036,8 +4036,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
     lock_transaction = blocker.transaction()
     lock_released = False
     tasks = []
-    both_requests_started = asyncio.Event()
-    arrivals = 0
+    first_request_read_completed = asyncio.Event()
     contender_backend_pids: set[int] = set()
 
     try:
@@ -4098,7 +4097,6 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         )
 
         async def signal_first_read(session):
-            nonlocal arrivals
             original_scalar = session.scalar
             first_call = True
 
@@ -4111,9 +4109,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
                     result = await original_scalar(statement, *args, **kwargs)
                     if first_call:
                         first_call = False
-                        arrivals += 1
-                        if arrivals == 2:
-                            both_requests_started.set()
+                        first_request_read_completed.set()
                     return result
 
                 def __getattr__(self, name):
@@ -4158,7 +4154,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         # both legal serialization orders across the two parametrized runs.
         first_task = asyncio.create_task(allocate() if first_lock_owner == "allocation" else reverse())
         tasks.append(first_task)
-        await asyncio.wait_for(both_requests_started.wait(), timeout=5)
+        await asyncio.wait_for(first_request_read_completed.wait(), timeout=5)
 
         async def waiting_backend_pids() -> set[int]:
             rows = await blocker.fetch(
@@ -4183,11 +4179,6 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
 
         second_task = asyncio.create_task(reverse() if first_lock_owner == "allocation" else allocate())
         tasks.append(second_task)
-        await asyncio.wait_for(
-            asyncio.gather(both_requests_started.wait(), asyncio.sleep(0)),
-            timeout=5,
-        )
-
         # Confirm both independent backends are queued on the same payment
         # lock before releasing the privileged blocker.
         waiting_pids: set[int] = set()
