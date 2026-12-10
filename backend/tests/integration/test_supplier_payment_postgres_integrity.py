@@ -4001,3 +4001,238 @@ async def test_concurrent_distinct_supplier_payments_cannot_overallocate_one_inv
         finally:
             await blocker.execute("SET session_replication_role = origin")
             await blocker.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialized():
+    """Allocation and reversal on one payment must serialize on the payment row."""
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    _require_cleanup_identity()
+
+    database_uri = URL.create(
+        "postgresql+asyncpg",
+        username=os.getenv("POSTGRES_USER", "fip_user"),
+        password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+        host=server,
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    suffix = uuid4().hex
+    organization_id = f"payment-allocation-reversal-org-{suffix}"
+    creator_id = f"payment-allocation-reversal-creator-{suffix}"
+    manager_id = f"payment-allocation-reversal-manager-{suffix}"
+    supplier_id = f"payment-allocation-reversal-supplier-{suffix}"
+    invoice_id = f"payment-allocation-reversal-invoice-{suffix}"
+    payment_id = f"payment-allocation-reversal-payment-{suffix}"
+    allocation_key = f"allocation-race-key-{suffix}"
+    reversal_key = f"reversal-race-key-{suffix}"
+    blocker = await _connection(admin=True)
+    lock_transaction = blocker.transaction()
+    lock_released = False
+    tasks = []
+    both_requests_started = asyncio.Event()
+    arrivals = 0
+
+    try:
+        await blocker.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id, f"Allocation reversal race {suffix}",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE),
+                   ($3, $4, 'integration-only', TRUE, FALSE)
+            """,
+            creator_id, f"allocation-reversal-creator-{suffix}@example.test",
+            manager_id, f"allocation-reversal-manager-{suffix}@example.test",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, 'Allocation reversal supplier', TRUE, $4, $4)
+            """,
+            supplier_id, organization_id, f"AR{suffix[:10].upper()}", creator_id,
+        )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_invoices (
+                id, organization_id, supplier_id, invoice_number, invoice_date,
+                due_date, currency_code, subtotal, tax_amount, total_amount,
+                status, created_by, updated_by, approved_by, approved_at
+            ) VALUES (
+                $1, $2, $3, $4, DATE '2026-11-01', DATE '2026-12-01',
+                'XAF', 100, 0, 100, 'APPROVED', $5, $5, $6, now()
+            )
+            """,
+            invoice_id, organization_id, supplier_id,
+            f"AR-INV-{suffix}", creator_id, manager_id,
+        )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_payments (
+                id, organization_id, supplier_id, payment_reference, payment_date,
+                currency_code, amount, payment_method, idempotency_key, created_by
+            ) VALUES ($1, $2, $3, $4, DATE '2026-11-29', 'XAF', 100,
+                      'BANK_TRANSFER', $5, $6)
+            """,
+            payment_id, organization_id, supplier_id, f"AR-PAY-{suffix}",
+            f"payment-create-{suffix}", creator_id,
+        )
+
+        # Hold the payment row until both service requests have completed their
+        # initial reads. This forces both independent backends to queue on the
+        # same FOR UPDATE lock instead of relying on scheduler timing.
+        await lock_transaction.start()
+        await blocker.fetchrow(
+            "SELECT id FROM supplier_payments WHERE organization_id=$1 AND id=$2 FOR UPDATE",
+            organization_id, payment_id,
+        )
+
+        async def signal_first_read(session):
+            nonlocal arrivals
+            original_scalar = session.scalar
+            first_call = True
+
+            class FirstReadBarrier:
+                def __init__(self, wrapped):
+                    self._wrapped = wrapped
+
+                async def scalar(self, statement, *args, **kwargs):
+                    nonlocal arrivals, first_call
+                    result = await original_scalar(statement, *args, **kwargs)
+                    if first_call:
+                        first_call = False
+                        arrivals += 1
+                        if arrivals == 2:
+                            both_requests_started.set()
+                    return result
+
+                def __getattr__(self, name):
+                    return getattr(self._wrapped, name)
+
+            return FirstReadBarrier(session)
+
+        async def allocate():
+            async with sessions() as session:
+                backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                service = SupplierPaymentService(await signal_first_read(session))
+                try:
+                    result = await service.allocate(
+                        organization_id, creator_id, payment_id,
+                        SupplierPaymentAllocationCreate(
+                            invoice_id=invoice_id, amount=Decimal("40.00")
+                        ),
+                        allocation_key,
+                    )
+                    return ("accepted", result.id, backend_pid)
+                except HTTPException as exc:
+                    return ("rejected", exc.status_code, backend_pid)
+
+        async def reverse():
+            async with sessions() as session:
+                backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                service = SupplierPaymentService(await signal_first_read(session))
+                try:
+                    result = await service.reverse(
+                        organization_id, manager_id, payment_id,
+                        SupplierPaymentReverse(reason="Concurrent allocation reversal race"),
+                        reversal_key,
+                    )
+                    return ("accepted", result["status"], backend_pid)
+                except HTTPException as exc:
+                    return ("rejected", exc.status_code, backend_pid)
+
+        tasks = [asyncio.create_task(allocate()), asyncio.create_task(reverse())]
+        await asyncio.wait_for(both_requests_started.wait(), timeout=5)
+        await lock_transaction.commit()
+        lock_released = True
+        allocation_result, reversal_result = await asyncio.gather(*tasks)
+
+        assert allocation_result[2] != reversal_result[2]
+        assert reversal_result[0] == "accepted"
+        assert reversal_result[1] == "REVERSED"
+        assert allocation_result[0] in {"accepted", "rejected"}
+        if allocation_result[0] == "rejected":
+            assert allocation_result[1] == 409
+
+        assert await blocker.fetchval(
+            "SELECT count(*) FROM supplier_payment_reversals WHERE organization_id=$1 AND payment_id=$2",
+            organization_id, payment_id,
+        ) == 1
+        allocation_count = await blocker.fetchval(
+            "SELECT count(*) FROM supplier_payment_allocations WHERE organization_id=$1 AND payment_id=$2",
+            organization_id, payment_id,
+        )
+        assert allocation_count == (1 if allocation_result[0] == "accepted" else 0)
+        assert await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+             WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_REVERSED'
+               AND request_id=$2
+            """,
+            organization_id, reversal_key,
+        ) == 1
+        assert await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+             WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_ALLOCATED'
+               AND request_id=$2
+            """,
+            organization_id, allocation_key,
+        ) == allocation_count
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not lock_released:
+            try:
+                await lock_transaction.rollback()
+            except Exception:
+                pass
+        await engine.dispose()
+        try:
+            await blocker.execute("SET session_replication_role = replica")
+            await blocker.execute(
+                "DELETE FROM audit_logs WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payment_allocations WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payment_reversals WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payments WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_invoices WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM suppliers WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM users WHERE id=ANY($1::text[])",
+                [creator_id, manager_id],
+            )
+            await blocker.execute(
+                "DELETE FROM organizations WHERE id=$1",
+                organization_id,
+            )
+        finally:
+            await blocker.execute("SET session_replication_role = origin")
+            await blocker.close()
