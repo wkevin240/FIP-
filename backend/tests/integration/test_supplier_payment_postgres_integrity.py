@@ -4003,8 +4003,9 @@ async def test_concurrent_distinct_supplier_payments_cannot_overallocate_one_inv
             await blocker.close()
 
 
+@pytest.mark.parametrize("first_lock_owner", ["allocation", "reversal"])
 @pytest.mark.asyncio
-async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialized():
+async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialized(first_lock_owner: str):
     """Allocation and reversal on one payment must serialize on the payment row."""
     server = os.getenv("POSTGRES_SERVER")
     if not server:
@@ -4152,14 +4153,14 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
                 except HTTPException as exc:
                     return ("rejected", exc.status_code, backend_pid)
 
-        tasks = [asyncio.create_task(allocate()), asyncio.create_task(reverse())]
+        # Queue the selected first contender before starting the second one.
+        # PostgreSQL's row-lock queue then gives us deterministic coverage of
+        # both legal serialization orders across the two parametrized runs.
+        first_task = asyncio.create_task(allocate() if first_lock_owner == "allocation" else reverse())
+        tasks.append(first_task)
         await asyncio.wait_for(both_requests_started.wait(), timeout=5)
 
-        # Do not release the blocker merely because both requests completed
-        # their first read. Confirm PostgreSQL reports both independent
-        # backends waiting on a lock while the payment row remains locked.
-        waiting_pids: set[int] = set()
-        for _ in range(100):
+        async def waiting_backend_pids() -> set[int]:
             rows = await blocker.fetch(
                 """
                 SELECT pid
@@ -4169,7 +4170,29 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
                 """,
                 list(contender_backend_pids),
             )
-            waiting_pids = {row["pid"] for row in rows}
+            return {row["pid"] for row in rows}
+
+        first_waiting: set[int] = set()
+        for _ in range(100):
+            first_waiting = await waiting_backend_pids()
+            if len(first_waiting) == 1:
+                break
+            await asyncio.sleep(0.05)
+        assert len(contender_backend_pids) == 1
+        assert len(first_waiting) == 1
+
+        second_task = asyncio.create_task(reverse() if first_lock_owner == "allocation" else allocate())
+        tasks.append(second_task)
+        await asyncio.wait_for(
+            asyncio.gather(both_requests_started.wait(), asyncio.sleep(0)),
+            timeout=5,
+        )
+
+        # Confirm both independent backends are queued on the same payment
+        # lock before releasing the privileged blocker.
+        waiting_pids: set[int] = set()
+        for _ in range(100):
+            waiting_pids = await waiting_backend_pids()
             if waiting_pids == contender_backend_pids:
                 break
             await asyncio.sleep(0.05)
@@ -4178,13 +4201,19 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
 
         await lock_transaction.commit()
         lock_released = True
-        allocation_result, reversal_result = await asyncio.gather(*tasks)
+        first_result, second_result = await asyncio.gather(*tasks)
+        if first_lock_owner == "allocation":
+            allocation_result, reversal_result = first_result, second_result
+        else:
+            reversal_result, allocation_result = first_result, second_result
 
         assert allocation_result[2] != reversal_result[2]
         assert reversal_result[0] == "accepted"
         assert reversal_result[1] == "REVERSED"
-        assert allocation_result[0] in {"accepted", "rejected"}
-        if allocation_result[0] == "rejected":
+        if first_lock_owner == "allocation":
+            assert allocation_result[0] == "accepted"
+        else:
+            assert allocation_result[0] == "rejected"
             assert allocation_result[1] == 409
 
         assert await blocker.fetchval(
