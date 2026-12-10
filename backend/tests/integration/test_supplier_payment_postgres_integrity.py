@@ -4037,6 +4037,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
     lock_released = False
     tasks = []
     contender_backend_pids: set[int] = set()
+    backend_pid_queue: asyncio.Queue[int] = asyncio.Queue()
 
     try:
         await blocker.execute(
@@ -4097,6 +4098,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             async with sessions() as session:
                 backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
                 contender_backend_pids.add(backend_pid)
+                backend_pid_queue.put_nowait(backend_pid)
                 service = SupplierPaymentService(session)
                 try:
                     result = await service.allocate(
@@ -4114,6 +4116,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             async with sessions() as session:
                 backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
                 contender_backend_pids.add(backend_pid)
+                backend_pid_queue.put_nowait(backend_pid)
                 service = SupplierPaymentService(session)
                 try:
                     result = await service.reverse(
@@ -4130,6 +4133,8 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         # both legal serialization orders across the two parametrized runs.
         first_task = asyncio.create_task(allocate() if first_lock_owner == "allocation" else reverse())
         tasks.append(first_task)
+        first_backend_pid = await asyncio.wait_for(backend_pid_queue.get(), timeout=10)
+        contender_backend_pids.add(first_backend_pid)
 
         async def waiting_backend_pids() -> set[int]:
             rows = await blocker.fetch(
@@ -4159,6 +4164,9 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
 
         second_task = asyncio.create_task(reverse() if first_lock_owner == "allocation" else allocate())
         tasks.append(second_task)
+        second_backend_pid = await asyncio.wait_for(backend_pid_queue.get(), timeout=10)
+        contender_backend_pids.add(second_backend_pid)
+        assert second_backend_pid != first_backend_pid
         # Confirm both independent backends are queued on the same payment
         # lock before releasing the privileged blocker.
         waiting_pids: set[int] = set()
