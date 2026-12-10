@@ -4140,6 +4140,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         async def reverse():
             async with sessions() as session:
                 backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                contender_backend_pids.add(backend_pid)
                 service = SupplierPaymentService(await signal_first_read(session))
                 try:
                     result = await service.reverse(
