@@ -4087,9 +4087,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             f"payment-create-{suffix}", creator_id,
         )
 
-        # Hold the payment row until both service requests have completed their
-        # initial reads. This forces both independent backends to queue on the
-        # same FOR UPDATE lock instead of relying on scheduler timing.
+        # Hold the payment row while contenders are queued in a controlled order.
         await lock_transaction.start()
         await blocker.fetchrow(
             "SELECT id FROM supplier_payments WHERE organization_id=$1 AND id=$2 FOR UPDATE",
@@ -4105,7 +4103,7 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
                     self._wrapped = wrapped
 
                 async def scalar(self, statement, *args, **kwargs):
-                    nonlocal arrivals, first_call
+                    nonlocal first_call
                     result = await original_scalar(statement, *args, **kwargs)
                     if first_call:
                         first_call = False
@@ -4217,9 +4215,8 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         )
         assert allocation_count == (1 if allocation_result[0] == "accepted" else 0)
 
-        # The reversal is the terminal payment state. If allocation won the
-        # payment-row lock first, its immutable history must remain and must
-        # predate the persisted reversal; otherwise no allocation may exist.
+        # The reversal is terminal. An allocation that acquired the payment
+        # lock first remains immutable history; otherwise no allocation exists.
         terminal_state = await blocker.fetchrow(
             """
             SELECT reversal.reversed_at,
