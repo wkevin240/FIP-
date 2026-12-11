@@ -271,7 +271,7 @@ class SupplierPaymentService:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="limit must be an integer between 1 and 500",
             )
-        position = self._decode_allocation_cursor(cursor, organization_id, payment_id) if cursor else None
+        position = self._decode_allocation_cursor(cursor, organization_id, payment_id) if cursor is not None else None
         statement = (
             select(
                 SupplierPaymentAllocation,
