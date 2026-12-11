@@ -1925,6 +1925,34 @@ async def test_supplier_payment_bank_reconciliation_lifecycle_is_idempotent_and_
         )
         assert confirmation_retry["id"] == confirmation["id"]
 
+        # The database trigger must enforce the same invariant as the service:
+        # an active bank reconciliation cannot be bypassed with a direct reversal insert.
+        from sqlalchemy.exc import DBAPIError
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO supplier_payment_reversals (
+                            id, organization_id, payment_id, idempotency_key,
+                            reason, reversed_by, reversed_at
+                        ) VALUES (
+                            :id, :organization_id, :payment_id, :idempotency_key,
+                            :reason, :reversed_by, now()
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"direct-reversal-blocked-{suffix}",
+                        "organization_id": organization_id,
+                        "payment_id": payment_id,
+                        "idempotency_key": f"direct-reversal-key-{suffix}",
+                        "reason": "Must be blocked while reconciliation is active",
+                        "reversed_by": manager_id,
+                    },
+                )
+
         confirmed_preview = await preview_service.preview(organization_id, payment_id)
         assert confirmed_preview.status == "ALREADY_RECONCILED"
         assert confirmed_preview.requires_human_confirmation is False
