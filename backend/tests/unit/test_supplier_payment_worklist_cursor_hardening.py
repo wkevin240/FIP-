@@ -35,6 +35,54 @@ def test_worklist_cursor_round_trips_canonical_payload():
     ) == (date(2026, 12, 11), "payment-1")
 
 
+def test_worklist_cursor_binds_all_active_filters():
+    filters = {
+        "supplier_id": "supplier-1",
+        "status": "PARTIALLY_ALLOCATED",
+        "payment_method": "BANK_TRANSFER",
+        "start_date": "2026-12-01",
+        "end_date": "2026-12-31",
+    }
+    cursor = SupplierPaymentService._encode_worklist_cursor(
+        "org-1", filters, date(2026, 12, 11), "payment-1"
+    )
+
+    assert SupplierPaymentService._decode_worklist_cursor(
+        cursor, "org-1", filters
+    ) == (date(2026, 12, 11), "payment-1")
+
+
+@pytest.mark.parametrize(
+    ("filter_name", "changed_value"),
+    [
+        ("supplier_id", "supplier-2"),
+        ("status", "FULLY_ALLOCATED"),
+        ("payment_method", "CASH"),
+        ("start_date", "2026-12-02"),
+        ("end_date", "2026-12-30"),
+    ],
+)
+def test_worklist_cursor_rejects_reuse_with_changed_filter(filter_name, changed_value):
+    filters = {
+        "supplier_id": "supplier-1",
+        "status": "PARTIALLY_ALLOCATED",
+        "payment_method": "BANK_TRANSFER",
+        "start_date": "2026-12-01",
+        "end_date": "2026-12-31",
+    }
+    cursor = SupplierPaymentService._encode_worklist_cursor(
+        "org-1", filters, date(2026, 12, 11), "payment-1"
+    )
+    changed_filters = {**filters, filter_name: changed_value}
+
+    with pytest.raises(HTTPException) as exc:
+        SupplierPaymentService._decode_worklist_cursor(
+            cursor, "org-1", changed_filters
+        )
+
+    assert exc.value.status_code == 422
+
+
 @pytest.mark.parametrize(
     "payload",
     [
