@@ -174,3 +174,21 @@ def test_allocation_cursor_rejects_noncanonical_base64url_signature():
         )
 
     assert exc.value.status_code == 422
+
+
+def test_allocation_cursor_supports_maximum_identifier_lengths():
+    organization_id = "o" * 128
+    payment_id = "p" * 128
+    allocation_id = "a" * 128
+    created_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    cursor = SupplierPaymentService._encode_allocation_cursor(
+        organization_id, payment_id, created_at, allocation_id
+    )
+
+    # The API accepts bounded opaque cursors up to 1024 characters. Valid
+    # identifiers at their documented 128-character limits can exceed 512.
+    assert len(cursor) <= 1024
+    assert SupplierPaymentService._decode_allocation_cursor(
+        cursor, organization_id, payment_id
+    ) == (created_at, allocation_id)
