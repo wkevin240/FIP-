@@ -155,3 +155,22 @@ def test_allocation_cursor_rejects_noncanonical_signed_payloads(raw_payload):
         )
 
     assert exc.value.status_code == 422
+
+def test_allocation_cursor_rejects_noncanonical_base64url_signature():
+    import string
+
+    cursor = SupplierPaymentService._encode_allocation_cursor(
+        "org-1", "payment-1", datetime(2026, 12, 1, tzinfo=timezone.utc), "allocation-a"
+    )
+    encoded, signed = cursor.split(".")
+    alphabet = string.ascii_uppercase + string.ascii_lowercase + string.digits + "-_"
+    last_value = alphabet.index(signed[-1])
+    assert last_value % 4 == 0  # SHA-256's 32-byte encoding has two unused pad bits.
+    alternate = signed[:-1] + alphabet[last_value + 1]
+
+    with pytest.raises(HTTPException) as exc:
+        SupplierPaymentService._decode_allocation_cursor(
+            f"{encoded}.{alternate}", "org-1", "payment-1"
+        )
+
+    assert exc.value.status_code == 422

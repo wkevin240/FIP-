@@ -225,6 +225,13 @@ class SupplierPaymentService:
                 raise ValueError("encoding")
             raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
             signature = base64.b64decode(signed + "=" * (-len(signed) % 4), altchars=b"-_", validate=True)
+            # Reject alternate base64url spellings (including non-zero unused
+            # pad bits). A cursor has one canonical textual representation.
+            if (
+                base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != encoded
+                or base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=") != signed
+            ):
+                raise ValueError("non-canonical base64url")
             if len(signature) != hashlib.sha256().digest_size or not hmac.compare_digest(signature, cls._allocation_cursor_signature(raw)):
                 raise ValueError("signature")
             def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
