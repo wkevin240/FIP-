@@ -156,6 +156,42 @@ def test_allocation_cursor_rejects_noncanonical_signed_payloads(raw_payload):
 
     assert exc.value.status_code == 422
 
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        "2026-12-01T00:00:00Z",
+        "2026-12-01T00:00:00+0000",
+        "2026-12-01T00:00:00.000000+00:00",
+    ],
+)
+def test_allocation_cursor_rejects_noncanonical_timestamp(timestamp):
+    import base64
+    import json
+
+    raw = json.dumps(
+        {
+            "v": 1,
+            "organization_id": "org-1",
+            "payment_id": "payment-1",
+            "created_at": timestamp,
+            "allocation_id": "allocation-a",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    signature = base64.urlsafe_b64encode(
+        SupplierPaymentService._allocation_cursor_signature(raw)
+    ).decode("ascii").rstrip("=")
+
+    with pytest.raises(HTTPException) as exc:
+        SupplierPaymentService._decode_allocation_cursor(
+            f"{encoded}.{signature}", "org-1", "payment-1"
+        )
+
+    assert exc.value.status_code == 422
+
+
 def test_allocation_cursor_rejects_noncanonical_base64url_signature():
     import string
 
