@@ -4137,16 +4137,33 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         contender_backend_pids.add(first_backend_pid)
 
         async def waiting_backend_pids() -> set[int]:
+            # pg_blocking_pids() is the authoritative relationship: it also
+            # covers heavyweight lock waits whose wait_event representation
+            # can vary by PostgreSQL version and lock type.
             rows = await blocker.fetch(
                 """
                 SELECT pid
                   FROM pg_stat_activity
                  WHERE pid = ANY($1::int[])
-                   AND wait_event_type = 'Lock'
+                   AND cardinality(pg_blocking_pids(pid)) > 0
                 """,
                 list(contender_backend_pids),
             )
             return {row["pid"] for row in rows}
+
+        async def contender_diagnostics() -> list[dict]:
+            rows = await blocker.fetch(
+                """
+                SELECT pid, state, wait_event_type, wait_event,
+                       pg_blocking_pids(pid) AS blocking_pids,
+                       left(query, 500) AS query
+                  FROM pg_stat_activity
+                 WHERE pid = ANY($1::int[])
+                 ORDER BY pid
+                """,
+                list(contender_backend_pids),
+            )
+            return [dict(row) for row in rows]
 
         # Do not synchronize on an ORM method call: the service may change its
         # initial read implementation. Observe the actual PostgreSQL lock wait
@@ -4176,7 +4193,10 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
                 break
             await asyncio.sleep(0.05)
         assert len(contender_backend_pids) == 2
-        assert waiting_pids == contender_backend_pids
+        assert waiting_pids == contender_backend_pids, (
+            "both contenders must be blocked by PostgreSQL before releasing "
+            f"the privileged row lock; observed={await contender_diagnostics()!r}"
+        )
 
         await lock_transaction.commit()
         lock_released = True
