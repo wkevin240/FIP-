@@ -445,8 +445,6 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        for contender_session in contender_sessions:
-            await contender_session.close()
         await engine.dispose()
         try:
             await blocker.execute("SET session_replication_role = replica")
@@ -4304,6 +4302,8 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
                 await lock_transaction.rollback()
             except Exception:
                 pass
+        for contender_session in contender_sessions:
+            await contender_session.close()
         await engine.dispose()
         try:
             await blocker.execute("SET session_replication_role = replica")
