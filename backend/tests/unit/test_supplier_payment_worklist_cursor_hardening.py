@@ -88,3 +88,15 @@ def test_worklist_cursor_rejects_malformed_or_oversized_tokens(cursor):
         SupplierPaymentService._decode_worklist_cursor(cursor, "org-1", FILTERS)
 
     assert exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [True, False, 1.0, "1", 0, 101])
+async def test_worklist_rejects_non_integer_or_out_of_range_limit_before_database_access(limit):
+    service = object.__new__(SupplierPaymentService)
+
+    with pytest.raises(HTTPException) as exc:
+        await service.list_payments("org-1", limit=limit)
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail == "limit must be an integer between 1 and 100"
