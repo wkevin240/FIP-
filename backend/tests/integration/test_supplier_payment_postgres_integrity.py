@@ -1925,6 +1925,34 @@ async def test_supplier_payment_bank_reconciliation_lifecycle_is_idempotent_and_
         )
         assert confirmation_retry["id"] == confirmation["id"]
 
+        # The database trigger must enforce the same invariant as the service:
+        # an active bank reconciliation cannot be bypassed with a direct reversal insert.
+        from sqlalchemy.exc import DBAPIError
+
+        with pytest.raises(DBAPIError):
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO supplier_payment_reversals (
+                            id, organization_id, payment_id, idempotency_key,
+                            reason, reversed_by, reversed_at
+                        ) VALUES (
+                            :id, :organization_id, :payment_id, :idempotency_key,
+                            :reason, :reversed_by, now()
+                        )
+                        """
+                    ),
+                    {
+                        "id": f"direct-reversal-blocked-{suffix}",
+                        "organization_id": organization_id,
+                        "payment_id": payment_id,
+                        "idempotency_key": f"direct-reversal-key-{suffix}",
+                        "reason": "Must be blocked while reconciliation is active",
+                        "reversed_by": manager_id,
+                    },
+                )
+
         confirmed_preview = await preview_service.preview(organization_id, payment_id)
         assert confirmed_preview.status == "ALREADY_RECONCILED"
         assert confirmed_preview.requires_human_confirmation is False
@@ -3998,6 +4026,347 @@ async def test_concurrent_distinct_supplier_payments_cannot_overallocate_one_inv
             await blocker.execute("DELETE FROM suppliers WHERE organization_id=$1", organization_id)
             await blocker.execute("DELETE FROM users WHERE id=ANY($1::text[])", [actor_id, reviewer_id])
             await blocker.execute("DELETE FROM organizations WHERE id=$1", organization_id)
+        finally:
+            await blocker.execute("SET session_replication_role = origin")
+            await blocker.close()
+
+
+@pytest.mark.parametrize("first_lock_owner", ["allocation", "reversal"])
+@pytest.mark.asyncio
+async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialized(first_lock_owner: str):
+    """Allocation and reversal on one payment must serialize on the payment row."""
+    server = os.getenv("POSTGRES_SERVER")
+    if not server:
+        pytest.skip("PostgreSQL integration environment is not configured")
+    _require_cleanup_identity()
+
+    database_uri = URL.create(
+        "postgresql+asyncpg",
+        username=os.getenv("POSTGRES_USER", "fip_user"),
+        password=os.getenv("POSTGRES_PASSWORD", "fip_password"),
+        host=server,
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        database=os.getenv("POSTGRES_DB", "fip_db"),
+    )
+    engine = create_async_engine(database_uri, pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    suffix = uuid4().hex
+    organization_id = f"payment-allocation-reversal-org-{suffix}"
+    creator_id = f"payment-allocation-reversal-creator-{suffix}"
+    manager_id = f"payment-allocation-reversal-manager-{suffix}"
+    supplier_id = f"payment-allocation-reversal-supplier-{suffix}"
+    invoice_id = f"payment-allocation-reversal-invoice-{suffix}"
+    payment_id = f"payment-allocation-reversal-payment-{suffix}"
+    allocation_key = f"allocation-race-key-{suffix}"
+    reversal_key = f"reversal-race-key-{suffix}"
+    blocker = await _connection(admin=True)
+    lock_transaction = blocker.transaction()
+    lock_released = False
+    tasks = []
+    contender_sessions = [sessions(), sessions()]
+    contender_backend_pids: set[int] = set()
+    backend_pid_queue: asyncio.Queue[int] = asyncio.Queue()
+    prepared_backend_pids: list[int] = []
+
+    try:
+        await blocker.execute(
+            "INSERT INTO organizations (id, name, is_active) VALUES ($1, $2, TRUE)",
+            organization_id, f"Allocation reversal race {suffix}",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO users (id, email, hashed_password, is_active, is_superuser)
+            VALUES ($1, $2, 'integration-only', TRUE, FALSE),
+                   ($3, $4, 'integration-only', TRUE, FALSE)
+            """,
+            creator_id, f"allocation-reversal-creator-{suffix}@example.test",
+            manager_id, f"allocation-reversal-manager-{suffix}@example.test",
+        )
+        await blocker.execute(
+            """
+            INSERT INTO suppliers (
+                id, organization_id, code, legal_name, is_active, created_by, updated_by
+            ) VALUES ($1, $2, $3, 'Allocation reversal supplier', TRUE, $4, $4)
+            """,
+            supplier_id, organization_id, f"AR{suffix[:10].upper()}", creator_id,
+        )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_invoices (
+                id, organization_id, supplier_id, invoice_number, invoice_date,
+                due_date, currency_code, subtotal, tax_amount, total_amount,
+                status, created_by, updated_by, approved_by, approved_at
+            ) VALUES (
+                $1, $2, $3, $4, DATE '2026-11-01', DATE '2026-12-01',
+                'XAF', 100, 0, 100, 'APPROVED', $5, $5, $6, now()
+            )
+            """,
+            invoice_id, organization_id, supplier_id,
+            f"AR-INV-{suffix}", creator_id, manager_id,
+        )
+        await blocker.execute(
+            """
+            INSERT INTO supplier_payments (
+                id, organization_id, supplier_id, payment_reference, payment_date,
+                currency_code, amount, payment_method, idempotency_key, created_by
+            ) VALUES ($1, $2, $3, $4, DATE '2026-11-29', 'XAF', 100,
+                      'BANK_TRANSFER', $5, $6)
+            """,
+            payment_id, organization_id, supplier_id, f"AR-PAY-{suffix}",
+            f"payment-create-{suffix}", creator_id,
+        )
+
+        # Acquire and warm both independent SQLAlchemy/asyncpg connections before
+        # introducing contention. asyncpg may perform PostgreSQL type-catalog
+        # introspection on a connection's first typed query; doing that after
+        # the blocker is held can make the second backend wait on catalog work
+        # rather than on the supplier-payment row under test.
+        for contender_session in contender_sessions:
+            backend_pid = (await contender_session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+            await contender_session.execute(
+                text("SELECT * FROM supplier_payments WHERE organization_id=:organization_id AND id=:payment_id"),
+                {"organization_id": organization_id, "payment_id": payment_id},
+            )
+            prepared_backend_pids.append(backend_pid)
+        assert len(set(prepared_backend_pids)) == 2
+
+        # Hold the payment row while already-warmed contenders are queued in a
+        # controlled order.
+        await lock_transaction.start()
+        await blocker.fetchrow(
+            "SELECT id FROM supplier_payments WHERE organization_id=$1 AND id=$2 FOR UPDATE",
+            organization_id, payment_id,
+        )
+
+        async def allocate(session, backend_pid: int):
+            contender_backend_pids.add(backend_pid)
+            backend_pid_queue.put_nowait(backend_pid)
+            service = SupplierPaymentService(session)
+            try:
+                result = await service.allocate(
+                    organization_id, creator_id, payment_id,
+                    SupplierPaymentAllocationCreate(
+                        invoice_id=invoice_id, amount=Decimal("40.00")
+                    ),
+                    allocation_key,
+                )
+                return ("accepted", result.id, backend_pid)
+            except HTTPException as exc:
+                return ("rejected", exc.status_code, backend_pid)
+
+        async def reverse(session, backend_pid: int):
+            contender_backend_pids.add(backend_pid)
+            backend_pid_queue.put_nowait(backend_pid)
+            service = SupplierPaymentService(session)
+            try:
+                result = await service.reverse(
+                    organization_id, manager_id, payment_id,
+                    SupplierPaymentReverse(reason="Concurrent allocation reversal race"),
+                    reversal_key,
+                )
+                return ("accepted", result["status"], backend_pid)
+            except HTTPException as exc:
+                return ("rejected", exc.status_code, backend_pid)
+
+        # Queue the selected first contender before starting the second one.
+        # PostgreSQL's row-lock queue then gives us deterministic coverage of
+        # both legal serialization orders across the two parametrized runs.
+        first_task = asyncio.create_task(
+            allocate(contender_sessions[0], prepared_backend_pids[0])
+            if first_lock_owner == "allocation"
+            else reverse(contender_sessions[0], prepared_backend_pids[0])
+        )
+        tasks.append(first_task)
+        first_backend_pid = await asyncio.wait_for(backend_pid_queue.get(), timeout=10)
+        contender_backend_pids.add(first_backend_pid)
+
+        async def waiting_backend_pids() -> set[int]:
+            # pg_blocking_pids() is the authoritative relationship: it also
+            # covers heavyweight lock waits whose wait_event representation
+            # can vary by PostgreSQL version and lock type.
+            rows = await blocker.fetch(
+                """
+                SELECT pid
+                  FROM pg_stat_activity
+                 WHERE pid = ANY($1::int[])
+                   AND cardinality(pg_blocking_pids(pid)) > 0
+                """,
+                list(contender_backend_pids),
+            )
+            return {row["pid"] for row in rows}
+
+        async def contender_diagnostics() -> list[dict]:
+            rows = await blocker.fetch(
+                """
+                SELECT pid, state, wait_event_type, wait_event,
+                       pg_blocking_pids(pid) AS blocking_pids,
+                       left(query, 500) AS query
+                  FROM pg_stat_activity
+                 WHERE pid = ANY($1::int[])
+                 ORDER BY pid
+                """,
+                list(contender_backend_pids),
+            )
+            return [dict(row) for row in rows]
+
+        # Do not synchronize on an ORM method call: the service may change its
+        # initial read implementation. Observe the actual PostgreSQL lock wait
+        # from the privileged connection, which is the condition this test
+        # needs to establish.
+        first_waiting: set[int] = set()
+        for _ in range(100):
+            if len(contender_backend_pids) == 1:
+                first_waiting = await waiting_backend_pids()
+                if first_waiting == contender_backend_pids:
+                    break
+            await asyncio.sleep(0.05)
+        assert len(contender_backend_pids) == 1
+        assert first_waiting == contender_backend_pids
+
+        second_task = asyncio.create_task(
+            reverse(contender_sessions[1], prepared_backend_pids[1])
+            if first_lock_owner == "allocation"
+            else allocate(contender_sessions[1], prepared_backend_pids[1])
+        )
+        tasks.append(second_task)
+        second_backend_pid = await asyncio.wait_for(backend_pid_queue.get(), timeout=10)
+        contender_backend_pids.add(second_backend_pid)
+        assert second_backend_pid != first_backend_pid
+        # Confirm both independent backends are queued on the same payment
+        # lock before releasing the privileged blocker.
+        waiting_pids: set[int] = set()
+        for _ in range(100):
+            waiting_pids = await waiting_backend_pids()
+            if waiting_pids == contender_backend_pids:
+                break
+            await asyncio.sleep(0.05)
+        assert len(contender_backend_pids) == 2
+        assert waiting_pids == contender_backend_pids, (
+            "both contenders must be blocked by PostgreSQL before releasing "
+            f"the privileged row lock; observed={await contender_diagnostics()!r}"
+        )
+
+        await lock_transaction.commit()
+        lock_released = True
+        first_result, second_result = await asyncio.gather(*tasks)
+        if first_lock_owner == "allocation":
+            allocation_result, reversal_result = first_result, second_result
+        else:
+            reversal_result, allocation_result = first_result, second_result
+
+        assert allocation_result[2] != reversal_result[2]
+        assert reversal_result[0] == "accepted"
+        assert reversal_result[1] == "REVERSED"
+        if first_lock_owner == "allocation":
+            assert allocation_result[0] == "accepted"
+        else:
+            assert allocation_result[0] == "rejected"
+            assert allocation_result[1] == 409
+
+        assert await blocker.fetchval(
+            "SELECT count(*) FROM supplier_payment_reversals WHERE organization_id=$1 AND payment_id=$2",
+            organization_id, payment_id,
+        ) == 1
+        allocation_count = await blocker.fetchval(
+            "SELECT count(*) FROM supplier_payment_allocations WHERE organization_id=$1 AND payment_id=$2",
+            organization_id, payment_id,
+        )
+        assert allocation_count == (1 if allocation_result[0] == "accepted" else 0)
+
+        # The reversal is terminal. An allocation that acquired the payment
+        # lock first remains immutable history; otherwise no allocation exists.
+        terminal_state = await blocker.fetchrow(
+            """
+            SELECT reversal.reversed_at,
+                   reversal.reason,
+                   allocation.amount AS allocation_amount,
+                   allocation.created_at AS allocation_created_at
+              FROM supplier_payment_reversals AS reversal
+              LEFT JOIN supplier_payment_allocations AS allocation
+                ON allocation.organization_id = reversal.organization_id
+               AND allocation.payment_id = reversal.payment_id
+             WHERE reversal.organization_id=$1
+               AND reversal.payment_id=$2
+            """,
+            organization_id, payment_id,
+        )
+        assert terminal_state is not None
+        assert terminal_state["reason"] == "Concurrent allocation reversal race"
+        if allocation_count:
+            assert Decimal(terminal_state["allocation_amount"]) == Decimal("40.00")
+            # Lock acquisition order is established by the service outcomes above.
+            # Do not compare timestamps: reversed_at uses the application clock,
+            # while allocation.created_at is database-generated, so clock skew
+            # and transaction start times make cross-clock ordering unreliable.
+        else:
+            assert terminal_state["allocation_amount"] is None
+            assert terminal_state["allocation_created_at"] is None
+
+        assert await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+             WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_REVERSED'
+               AND request_id=$2
+            """,
+            organization_id, reversal_key,
+        ) == 1
+        assert await blocker.fetchval(
+            """
+            SELECT count(*) FROM audit_logs
+             WHERE organization_id=$1 AND action='SUPPLIER_PAYMENT_ALLOCATED'
+               AND request_id=$2
+            """,
+            organization_id, allocation_key,
+        ) == allocation_count
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not lock_released:
+            try:
+                await lock_transaction.rollback()
+            except Exception:
+                pass
+        for contender_session in contender_sessions:
+            await contender_session.close()
+        await engine.dispose()
+        try:
+            await blocker.execute("SET session_replication_role = replica")
+            await blocker.execute(
+                "DELETE FROM audit_logs WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payment_allocations WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payment_reversals WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_payments WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM supplier_invoices WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM suppliers WHERE organization_id=$1",
+                organization_id,
+            )
+            await blocker.execute(
+                "DELETE FROM users WHERE id=ANY($1::text[])",
+                [creator_id, manager_id],
+            )
+            await blocker.execute(
+                "DELETE FROM organizations WHERE id=$1",
+                organization_id,
+            )
         finally:
             await blocker.execute("SET session_replication_role = origin")
             await blocker.close()
