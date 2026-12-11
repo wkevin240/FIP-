@@ -260,6 +260,8 @@ class SupplierPaymentService:
             ):
                 raise ValueError("scope")
             created_at = datetime.fromisoformat(payload["created_at"])
+            if created_at.isoformat() != payload["created_at"]:
+                raise ValueError("non-canonical timestamp")
             allocation_id = payload["allocation_id"]
             if created_at.tzinfo is None or not isinstance(allocation_id, str) or not allocation_id or len(allocation_id) > 128:
                 raise ValueError("position")
