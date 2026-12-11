@@ -148,7 +148,7 @@ async def allocate_supplier_payment(
 async def list_supplier_payment_allocations(
     payment_id: str,
     limit: int = Query(default=100, ge=1, le=500),
-    cursor: str | None = Query(default=None, max_length=512),
+    cursor: str | None = Query(default=None, max_length=1024),
     tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
     service: SupplierPaymentService = Depends(get_supplier_payment_service),
 ):
