@@ -118,3 +118,26 @@ async def test_list_allocations_rejects_allocation_with_unavailable_invoice():
 
     assert exc.value.status_code == 409
     session.scalar.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "raw_payload",
+    [
+        b'{"v":true,"organization_id":"org-1","payment_id":"payment-1","created_at":"2026-12-01T00:00:00+00:00","allocation_id":"allocation-a"}',
+        b'{"v":1,"organization_id":"org-1","payment_id":"payment-1","created_at":"2026-12-01T00:00:00+00:00","allocation_id":"allocation-a","extra":"ignored"}',
+        b'{"v":1,"v":1,"organization_id":"org-1","payment_id":"payment-1","created_at":"2026-12-01T00:00:00+00:00","allocation_id":"allocation-a"}',
+    ],
+)
+def test_allocation_cursor_rejects_noncanonical_signed_payloads(raw_payload):
+    import base64
+
+    signature = SupplierPaymentService._allocation_cursor_signature(raw_payload)
+    encoded = base64.urlsafe_b64encode(raw_payload).decode("ascii").rstrip("=")
+    signed = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+
+    with pytest.raises(HTTPException) as exc:
+        SupplierPaymentService._decode_allocation_cursor(
+            f"{encoded}.{signed}", "org-1", "payment-1"
+        )
+
+    assert exc.value.status_code == 422
