@@ -132,14 +132,16 @@ class SupplierPaymentService:
             allocated_raw,
             count_raw,
         ) = row
+        historical_allocated = Decimal(allocated_raw or 0).quantize(CENT)
+        historical_allocation_count = int(count_raw or 0)
         if reversed_at is not None:
             allocated = Decimal("0.00")
             allocation_count = 0
             unapplied = Decimal("0.00")
             payment_status = "REVERSED"
         else:
-            allocated = Decimal(allocated_raw or 0).quantize(CENT)
-            allocation_count = int(count_raw or 0)
+            allocated = historical_allocated
+            allocation_count = historical_allocation_count
             unapplied = (Decimal(payment.amount) - allocated).quantize(CENT)
             if unapplied < 0:
                 raise HTTPException(
@@ -176,6 +178,10 @@ class SupplierPaymentService:
             "allocated_amount": allocated,
             "unapplied_amount": unapplied,
             "allocation_count": allocation_count,
+            "active_allocated_amount": allocated,
+            "active_allocation_count": allocation_count,
+            "historical_allocated_amount": historical_allocated,
+            "historical_allocation_count": historical_allocation_count,
             "reversed_at": reversed_at,
             "reversal_id": reversal_id,
             "reversal_reason": reversal_reason,
