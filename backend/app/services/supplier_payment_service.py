@@ -227,12 +227,24 @@ class SupplierPaymentService:
             signature = base64.b64decode(signed + "=" * (-len(signed) % 4), altchars=b"-_", validate=True)
             if len(signature) != hashlib.sha256().digest_size or not hmac.compare_digest(signature, cls._allocation_cursor_signature(raw)):
                 raise ValueError("signature")
-            payload = json.loads(raw.decode("utf-8"))
+            def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate key")
+                    result[key] = value
+                return result
+
+            payload = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+            expected_keys = {"v", "organization_id", "payment_id", "created_at", "allocation_id"}
             if (
                 not isinstance(payload, dict)
-                or payload.get("v") != 1
+                or set(payload) != expected_keys
+                or type(payload.get("v")) is not int
+                or payload["v"] != 1
                 or payload.get("organization_id") != organization_id
                 or payload.get("payment_id") != payment_id
+                or not isinstance(payload.get("created_at"), str)
             ):
                 raise ValueError("scope")
             created_at = datetime.fromisoformat(payload["created_at"])
