@@ -445,6 +445,8 @@ async def test_concurrent_same_key_supplier_payment_returns_one_persisted_paymen
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for contender_session in contender_sessions:
+            await contender_session.close()
         await engine.dispose()
         try:
             await blocker.execute("SET session_replication_role = replica")
@@ -4036,8 +4038,10 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
     lock_transaction = blocker.transaction()
     lock_released = False
     tasks = []
+    contender_sessions = [sessions(), sessions()]
     contender_backend_pids: set[int] = set()
     backend_pid_queue: asyncio.Queue[int] = asyncio.Queue()
+    prepared_backend_pids: list[int] = []
 
     try:
         await blocker.execute(
@@ -4087,51 +4091,66 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
             f"payment-create-{suffix}", creator_id,
         )
 
-        # Hold the payment row while contenders are queued in a controlled order.
+        # Acquire and warm both independent SQLAlchemy/asyncpg connections before
+        # introducing contention. asyncpg may perform PostgreSQL type-catalog
+        # introspection on a connection's first typed query; doing that after
+        # the blocker is held can make the second backend wait on catalog work
+        # rather than on the supplier-payment row under test.
+        for contender_session in contender_sessions:
+            backend_pid = (await contender_session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+            await contender_session.execute(
+                text("SELECT * FROM supplier_payments WHERE organization_id=:organization_id AND id=:payment_id"),
+                {"organization_id": organization_id, "payment_id": payment_id},
+            )
+            prepared_backend_pids.append(backend_pid)
+        assert len(set(prepared_backend_pids)) == 2
+
+        # Hold the payment row while already-warmed contenders are queued in a
+        # controlled order.
         await lock_transaction.start()
         await blocker.fetchrow(
             "SELECT id FROM supplier_payments WHERE organization_id=$1 AND id=$2 FOR UPDATE",
             organization_id, payment_id,
         )
 
-        async def allocate():
-            async with sessions() as session:
-                backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
-                contender_backend_pids.add(backend_pid)
-                backend_pid_queue.put_nowait(backend_pid)
-                service = SupplierPaymentService(session)
-                try:
-                    result = await service.allocate(
-                        organization_id, creator_id, payment_id,
-                        SupplierPaymentAllocationCreate(
-                            invoice_id=invoice_id, amount=Decimal("40.00")
-                        ),
-                        allocation_key,
-                    )
-                    return ("accepted", result.id, backend_pid)
-                except HTTPException as exc:
-                    return ("rejected", exc.status_code, backend_pid)
+        async def allocate(session, backend_pid: int):
+            contender_backend_pids.add(backend_pid)
+            backend_pid_queue.put_nowait(backend_pid)
+            service = SupplierPaymentService(session)
+            try:
+                result = await service.allocate(
+                    organization_id, creator_id, payment_id,
+                    SupplierPaymentAllocationCreate(
+                        invoice_id=invoice_id, amount=Decimal("40.00")
+                    ),
+                    allocation_key,
+                )
+                return ("accepted", result.id, backend_pid)
+            except HTTPException as exc:
+                return ("rejected", exc.status_code, backend_pid)
 
-        async def reverse():
-            async with sessions() as session:
-                backend_pid = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
-                contender_backend_pids.add(backend_pid)
-                backend_pid_queue.put_nowait(backend_pid)
-                service = SupplierPaymentService(session)
-                try:
-                    result = await service.reverse(
-                        organization_id, manager_id, payment_id,
-                        SupplierPaymentReverse(reason="Concurrent allocation reversal race"),
-                        reversal_key,
-                    )
-                    return ("accepted", result["status"], backend_pid)
-                except HTTPException as exc:
-                    return ("rejected", exc.status_code, backend_pid)
+        async def reverse(session, backend_pid: int):
+            contender_backend_pids.add(backend_pid)
+            backend_pid_queue.put_nowait(backend_pid)
+            service = SupplierPaymentService(session)
+            try:
+                result = await service.reverse(
+                    organization_id, manager_id, payment_id,
+                    SupplierPaymentReverse(reason="Concurrent allocation reversal race"),
+                    reversal_key,
+                )
+                return ("accepted", result["status"], backend_pid)
+            except HTTPException as exc:
+                return ("rejected", exc.status_code, backend_pid)
 
         # Queue the selected first contender before starting the second one.
         # PostgreSQL's row-lock queue then gives us deterministic coverage of
         # both legal serialization orders across the two parametrized runs.
-        first_task = asyncio.create_task(allocate() if first_lock_owner == "allocation" else reverse())
+        first_task = asyncio.create_task(
+            allocate(contender_sessions[0], prepared_backend_pids[0])
+            if first_lock_owner == "allocation"
+            else reverse(contender_sessions[0], prepared_backend_pids[0])
+        )
         tasks.append(first_task)
         first_backend_pid = await asyncio.wait_for(backend_pid_queue.get(), timeout=10)
         contender_backend_pids.add(first_backend_pid)
@@ -4179,7 +4198,11 @@ async def test_concurrent_supplier_payment_allocation_and_reversal_are_serialize
         assert len(contender_backend_pids) == 1
         assert first_waiting == contender_backend_pids
 
-        second_task = asyncio.create_task(reverse() if first_lock_owner == "allocation" else allocate())
+        second_task = asyncio.create_task(
+            reverse(contender_sessions[1], prepared_backend_pids[1])
+            if first_lock_owner == "allocation"
+            else allocate(contender_sessions[1], prepared_backend_pids[1])
+        )
         tasks.append(second_task)
         second_backend_pid = await asyncio.wait_for(backend_pid_queue.get(), timeout=10)
         contender_backend_pids.add(second_backend_pid)
