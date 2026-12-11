@@ -213,6 +213,11 @@ class SupplierPaymentService:
     def _decode_allocation_cursor(
         cls, cursor: str, organization_id: str, payment_id: str
     ) -> tuple[datetime, str]:
+        if not isinstance(cursor, str) or not cursor or len(cursor) > 1024:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid or incompatible supplier payment allocation cursor",
+            )
         try:
             encoded, signed = cursor.split(".")
             alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
