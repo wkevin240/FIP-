@@ -104,6 +104,10 @@ class SupplierPaymentResponse(BaseModel):
     allocated_amount: Decimal
     unapplied_amount: Decimal
     allocation_count: int
+    active_allocated_amount: Decimal
+    active_allocation_count: int
+    historical_allocated_amount: Decimal
+    historical_allocation_count: int
     reversed_at: datetime | None
     reversal_id: str | None = None
     reversal_reason: str | None = None
