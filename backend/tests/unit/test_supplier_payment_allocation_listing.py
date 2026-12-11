@@ -120,6 +120,20 @@ async def test_list_allocations_rejects_allocation_with_unavailable_invoice():
     session.scalar.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_list_allocations_rejects_empty_cursor_before_query():
+    session = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock())
+
+    with pytest.raises(HTTPException) as exc:
+        await SupplierPaymentService(session).list_allocations(
+            "org-1", "payment-1", cursor=""
+        )
+
+    assert exc.value.status_code == 422
+    session.execute.assert_not_awaited()
+    session.scalar.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "raw_payload",
     [
