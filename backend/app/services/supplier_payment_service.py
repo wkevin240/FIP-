@@ -188,7 +188,7 @@ class SupplierPaymentService:
     @staticmethod
     def _allocation_cursor_signature(payload: bytes) -> bytes:
         key = settings.SECRET_KEY.encode("utf-8")
-        return hmac.new(key, b"fip:supplier-payment-allocations:v1\\x00" + payload, hashlib.sha256).digest()
+        return hmac.new(key, b"fip:supplier-payment-allocations:v1\x00" + payload, hashlib.sha256).digest()
 
     @classmethod
     def _encode_allocation_cursor(
@@ -215,9 +215,17 @@ class SupplierPaymentService:
     ) -> tuple[datetime, str]:
         try:
             encoded, signed = cursor.split(".")
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            if (
+                not encoded
+                or not signed
+                or any(character not in alphabet for character in encoded)
+                or any(character not in alphabet for character in signed)
+            ):
+                raise ValueError("encoding")
             raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
             signature = base64.b64decode(signed + "=" * (-len(signed) % 4), altchars=b"-_", validate=True)
-            if not hmac.compare_digest(signature, cls._allocation_cursor_signature(raw)):
+            if len(signature) != hashlib.sha256().digest_size or not hmac.compare_digest(signature, cls._allocation_cursor_signature(raw)):
                 raise ValueError("signature")
             payload = json.loads(raw.decode("utf-8"))
             if (
