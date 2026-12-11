@@ -211,6 +211,10 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
     assert reversed_payment["status"] == "REVERSED"
     assert reversed_payment["allocated_amount"] == Decimal("0.00")
     assert reversed_payment["allocation_count"] == 0
+    assert reversed_payment["active_allocated_amount"] == Decimal("0.00")
+    assert reversed_payment["active_allocation_count"] == 0
+    assert reversed_payment["historical_allocated_amount"] == Decimal("100.00")
+    assert reversed_payment["historical_allocation_count"] == 2
     assert reversed_payment["reversal_id"] is not None
     assert reversed_payment["reversal_reason"] == "Duplicate bank instruction"
     assert reversed_payment["reversed_by"] == manager.id
