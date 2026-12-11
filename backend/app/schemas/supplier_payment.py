@@ -131,6 +131,13 @@ class SupplierPaymentAllocationResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class SupplierPaymentAllocationPage(BaseModel):
+    items: list[SupplierPaymentAllocationResponse]
+    next_cursor: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class SupplierPaymentAllocationCreatedResponse(BaseModel):
     """Response for allocation creation, preserving the original ORM-backed contract."""
 

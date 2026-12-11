@@ -185,29 +185,105 @@ class SupplierPaymentService:
     async def get(self, organization_id: str, payment_id: str) -> dict:
         return await self._payment_response(organization_id, payment_id)
 
+    @staticmethod
+    def _allocation_cursor_signature(payload: bytes) -> bytes:
+        key = settings.SECRET_KEY.encode("utf-8")
+        return hmac.new(key, b"fip:supplier-payment-allocations:v1\x00" + payload, hashlib.sha256).digest()
+
+    @classmethod
+    def _encode_allocation_cursor(
+        cls, organization_id: str, payment_id: str, created_at: datetime, allocation_id: str
+    ) -> str:
+        payload = json.dumps(
+            {
+                "v": 1,
+                "organization_id": organization_id,
+                "payment_id": payment_id,
+                "created_at": created_at.isoformat(),
+                "allocation_id": allocation_id,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        signature = base64.urlsafe_b64encode(cls._allocation_cursor_signature(payload)).decode("ascii").rstrip("=")
+        return f"{encoded}.{signature}"
+
+    @classmethod
+    def _decode_allocation_cursor(
+        cls, cursor: str, organization_id: str, payment_id: str
+    ) -> tuple[datetime, str]:
+        if not isinstance(cursor, str) or not cursor or len(cursor) > 1024:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid or incompatible supplier payment allocation cursor",
+            )
+        try:
+            encoded, signed = cursor.split(".")
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            if (
+                not encoded
+                or not signed
+                or any(character not in alphabet for character in encoded)
+                or any(character not in alphabet for character in signed)
+            ):
+                raise ValueError("encoding")
+            raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+            signature = base64.b64decode(signed + "=" * (-len(signed) % 4), altchars=b"-_", validate=True)
+            # Reject alternate base64url spellings (including non-zero unused
+            # pad bits). A cursor has one canonical textual representation.
+            if (
+                base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != encoded
+                or base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=") != signed
+            ):
+                raise ValueError("non-canonical base64url")
+            if len(signature) != hashlib.sha256().digest_size or not hmac.compare_digest(signature, cls._allocation_cursor_signature(raw)):
+                raise ValueError("signature")
+            def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate key")
+                    result[key] = value
+                return result
+
+            payload = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+            expected_keys = {"v", "organization_id", "payment_id", "created_at", "allocation_id"}
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != expected_keys
+                or type(payload.get("v")) is not int
+                or payload["v"] != 1
+                or payload.get("organization_id") != organization_id
+                or payload.get("payment_id") != payment_id
+                or not isinstance(payload.get("created_at"), str)
+            ):
+                raise ValueError("scope")
+            created_at = datetime.fromisoformat(payload["created_at"])
+            allocation_id = payload["allocation_id"]
+            if created_at.tzinfo is None or not isinstance(allocation_id, str) or not allocation_id or len(allocation_id) > 128:
+                raise ValueError("position")
+            return created_at, allocation_id
+        except (ValueError, TypeError, KeyError, UnicodeDecodeError, binascii.Error):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid or incompatible supplier payment allocation cursor",
+            ) from None
+
     async def list_allocations(
         self,
         organization_id: str,
         payment_id: str,
         *,
         limit: int = 100,
-        offset: int = 0,
-    ) -> list[dict]:
-        # bool is an int subclass in Python, and numeric values such as 1.5
-        # can otherwise pass range checks before reaching SQLAlchemy. Reject
-        # non-integer inputs at the service boundary to avoid backend-dependent
-        # LIMIT/OFFSET coercion.
-        if (
-            type(limit) is not int
-            or type(offset) is not int
-            or limit < 1
-            or limit > 500
-            or offset < 0
-        ):
+        cursor: str | None = None,
+    ) -> dict:
+        if type(limit) is not int or limit < 1 or limit > 500:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="limit must be an integer between 1 and 500 and offset must be a non-negative integer",
+                detail="limit must be an integer between 1 and 500",
             )
+        position = self._decode_allocation_cursor(cursor, organization_id, payment_id) if cursor is not None else None
         statement = (
             select(
                 SupplierPaymentAllocation,
@@ -235,14 +311,25 @@ class SupplierPaymentService:
                 SupplierPaymentAllocation.organization_id == organization_id,
                 SupplierPaymentAllocation.payment_id == payment_id,
             )
-            .order_by(
-                SupplierPaymentAllocation.created_at.asc(),
-                SupplierPaymentAllocation.id.asc(),
-            )
-            .limit(limit)
-            .offset(offset)
         )
+        if position is not None:
+            position_created_at, position_id = position
+            statement = statement.where(
+                or_(
+                    SupplierPaymentAllocation.created_at > position_created_at,
+                    and_(
+                        SupplierPaymentAllocation.created_at == position_created_at,
+                        SupplierPaymentAllocation.id > position_id,
+                    ),
+                )
+            )
+        statement = statement.order_by(
+            SupplierPaymentAllocation.created_at.asc(),
+            SupplierPaymentAllocation.id.asc(),
+        ).limit(limit + 1)
         rows = (await self.session.execute(statement)).all()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
         # An inner join would silently hide an allocation whose invoice is
         # missing or belongs to another tenant. Keep the allocation visible and
         # fail closed instead of presenting an incomplete payment history.
@@ -263,7 +350,7 @@ class SupplierPaymentService:
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Supplier payment not found",
                 )
-        return [
+        items = [
             {
                 "id": allocation.id,
                 "organization_id": allocation.organization_id,
@@ -282,6 +369,13 @@ class SupplierPaymentService:
             }
             for allocation, invoice_number, invoice_date, due_date, currency_code, invoice_status in rows
         ]
+        next_cursor = None
+        if has_more and rows:
+            last_allocation = rows[-1][0]
+            next_cursor = self._encode_allocation_cursor(
+                organization_id, payment_id, last_allocation.created_at, last_allocation.id
+            )
+        return {"items": items, "next_cursor": next_cursor}
 
     @staticmethod
     def _worklist_cursor_filters(

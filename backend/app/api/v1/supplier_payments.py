@@ -18,6 +18,7 @@ from app.schemas.supplier_payment import (
     SupplierPaymentAllocationCreate,
     SupplierPaymentAllocationCreatedResponse,
     SupplierPaymentAllocationResponse,
+    SupplierPaymentAllocationPage,
     SupplierPaymentCreate,
     SupplierPaymentBankReconciliationProposalCreate,
     SupplierPaymentBankReconciliationConfirmCreate,
@@ -142,17 +143,17 @@ async def allocate_supplier_payment(
 
 @router.get(
     "/{payment_id}/allocations",
-    response_model=list[SupplierPaymentAllocationResponse],
+    response_model=SupplierPaymentAllocationPage,
 )
 async def list_supplier_payment_allocations(
     payment_id: str,
     limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    cursor: str | None = Query(default=None, max_length=1024),
     tenant: CurrentTenant = Depends(require_permission("supplier_payment:read")),
     service: SupplierPaymentService = Depends(get_supplier_payment_service),
 ):
     return await service.list_allocations(
-        tenant.organization_id, payment_id, limit=limit, offset=offset
+        tenant.organization_id, payment_id, limit=limit, cursor=cursor
     )
 
 
