@@ -464,6 +464,12 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert legacy_detail["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
     first_page = await service.list_payments(organization.id, limit=2)
 
+    # Detail and worklist must expose the same active and historical allocation facts.
+    assert legacy_detail["active_allocated_amount"] == first_page["items"][0]["active_allocated_amount"]
+    assert legacy_detail["active_allocation_count"] == first_page["items"][0]["active_allocation_count"]
+    assert legacy_detail["historical_allocated_amount"] == first_page["items"][0]["historical_allocated_amount"]
+    assert legacy_detail["historical_allocation_count"] == first_page["items"][0]["historical_allocation_count"]
+
     assert [item["id"] for item in first_page["items"]] == [
         "worklist-payment-1",
         "worklist-payment-2",
@@ -502,6 +508,13 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
     assert second_page["items"][0]["historical_allocation_count"] == 1
     assert second_page["items"][0]["reversal_id"] == "worklist-reversal-3"
+
+    reversed_detail = await service.get(organization.id, payments[2].id)
+    assert reversed_detail["status"] == second_page["items"][0]["status"] == "REVERSED"
+    assert reversed_detail["active_allocated_amount"] == second_page["items"][0]["active_allocated_amount"] == Decimal("0.00")
+    assert reversed_detail["active_allocation_count"] == second_page["items"][0]["active_allocation_count"] == 0
+    assert reversed_detail["historical_allocated_amount"] == second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
+    assert reversed_detail["historical_allocation_count"] == second_page["items"][0]["historical_allocation_count"] == 1
     worklist_item = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
     assert worklist_item.historical_allocated_amount == Decimal("40.00")
     assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
