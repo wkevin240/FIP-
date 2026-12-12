@@ -23,7 +23,7 @@ Reversal is joined by both organization and payment. The database constraints an
 
 ## Pagination
 
-The worklist uses descending keyset order on `(payment_date, id)`. Its signed cursor is bound to the organization and normalized filter set. Clients must treat the cursor as opaque and pass it unchanged to retrieve the next page.
+The worklist uses descending keyset order on `(payment_date, id)`. Its signed cursor is bound to the organization and normalized filter set. Clients must treat the cursor as opaque and pass it unchanged to retrieve the next page. A row inserted ahead of an already-issued cursor remains before that cursor and is not repeated on subsequent pages; this is keyset traversal, not a point-in-time snapshot. Rows inserted behind the cursor may be observed by later pages.
 
 ## Validation boundary
 
