@@ -19,7 +19,7 @@ All amount fields are represented at the application's currency precision. Histo
 
 The worklist scopes the payment query and its allocation aggregate to the requested organization. The allocation aggregate is grouped by organization and payment before it is joined to the payment rows. This prevents invoice-level joins or unrelated tenants from multiplying or leaking allocation totals.
 
-Reversal is joined by both organization and payment. The database constraints and transactional service operations remain authoritative for persistence and lifecycle transitions; this read model only projects their persisted state.
+Reversal is joined by both organization and payment. The database constraints and transactional service operations remain authoritative for persistence and lifecycle transitions; this read model only projects their persisted state. When reversal checks the latest bank-reconciliation event, the event sequence is reduced per `(organization_id, bank_transaction_id)` and the latest-event join includes the organization key. A sequence from another tenant therefore cannot mask the current tenant's latest event.
 
 ## Pagination
 
