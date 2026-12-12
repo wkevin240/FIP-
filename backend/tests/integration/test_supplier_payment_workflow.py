@@ -480,18 +480,19 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     # Exercise the exact keyset boundary between two rows sharing a payment
     # date: the last row on page one and the first row on page two are ordered
     # by the descending payment id tie-breaker.
-    tied_date_page = await service.list_payments(organization.id, limit=4)
+    tied_date_page = await service.list_payments(organization.id, limit=3)
     assert [item["id"] for item in tied_date_page["items"]] == [
         "worklist-payment-1",
         "worklist-payment-2",
         "worklist-payment-3",
-        "worklist-payment-0",
     ]
     assert tied_date_page["next_cursor"] is not None
     tied_date_continuation = await service.list_payments(
         organization.id, limit=1, cursor=tied_date_page["next_cursor"]
     )
-    assert tied_date_continuation["items"] == []
+    assert [item["id"] for item in tied_date_continuation["items"]] == [
+        "worklist-payment-0"
+    ]
     assert tied_date_continuation["next_cursor"] is None
 
     # Detail and worklist must expose the same active and historical allocation facts.
