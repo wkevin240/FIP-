@@ -499,10 +499,10 @@ class SupplierPaymentService:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="start_date must not be after end_date",
             )
-        if limit < 1 or limit > 100:
+        if type(limit) is not int or limit < 1 or limit > 100:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="limit must be between 1 and 100",
+                detail="limit must be an integer between 1 and 100",
             )
 
         supplier_filter = supplier_id.strip() if supplier_id is not None else None
@@ -673,6 +673,10 @@ class SupplierPaymentService:
                     "allocated_amount": allocated,
                     "unapplied_amount": unapplied,
                     "allocation_count": allocation_count,
+                    "active_allocated_amount": allocated,
+                    "active_allocation_count": allocation_count,
+                    "historical_allocated_amount": historical_allocated,
+                    "historical_allocation_count": historical_allocation_count,
                     "reversed_at": reversed_at,
                     "reversal_id": reversal_id,
                     "reversal_reason": reversal_reason,
