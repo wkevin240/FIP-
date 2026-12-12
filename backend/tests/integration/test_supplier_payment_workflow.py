@@ -575,6 +575,14 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
         "Supplier payment allocations exceed its recorded amount"
     )
 
+    # The payment detail read model must enforce the same historical invariant.
+    with pytest.raises(HTTPException) as inconsistent_reversed_detail:
+        await service.get(organization.id, payments[2].id)
+    assert inconsistent_reversed_detail.value.status_code == 409
+    assert inconsistent_reversed_detail.value.detail == (
+        "Supplier payment allocations exceed its recorded amount"
+    )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [True, False, 1.0, "1", 0, 101])
