@@ -489,7 +489,13 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
     assert second_page["items"][0]["unapplied_amount"] == Decimal("0.00")
     assert second_page["items"][0]["allocation_count"] == 0
+    assert second_page["items"][0]["active_allocated_amount"] == Decimal("0.00")
+    assert second_page["items"][0]["active_allocation_count"] == 0
+    assert second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
+    assert second_page["items"][0]["historical_allocation_count"] == 1
     assert second_page["items"][0]["reversal_id"] == "worklist-reversal-3"
+    worklist_item = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
+    assert worklist_item.historical_allocated_amount == Decimal("40.00")
     assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
     assert second_page["items"][0]["reversed_by"] == manager.id
     worklist_response = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
