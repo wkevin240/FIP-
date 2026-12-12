@@ -493,6 +493,24 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert first_page["items"][0]["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
     assert first_page["next_cursor"] is not None
 
+    # A payment inserted ahead of the cursor after page one must not shift
+    # the continuation or appear again in the already-traversed range.
+    db_session.add(
+        SupplierPayment(
+            id="worklist-payment-inserted-after-page-one",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            payment_reference="WORKLIST-PAY-INSERTED",
+            payment_date=date(2026, 11, 21),
+            currency_code="XAF",
+            amount=Decimal("5.00"),
+            payment_method=SupplierPaymentMethod.CHEQUE.value,
+            idempotency_key="worklist-payment-key-inserted",
+            created_by=creator.id,
+        )
+    )
+    await db_session.commit()
+
     second_page = await service.list_payments(
         organization.id,
         limit=2,
