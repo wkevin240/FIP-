@@ -569,33 +569,45 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
         "worklist-payment-3",
         "worklist-payment-0",
     ]
-    # Equal payment dates are ordered by descending payment id, so the
-    # continuation remains deterministic at a tied date boundary.
-    assert second_page["items"][1]["status"] == "UNAPPLIED"
-    assert second_page["items"][1]["amount"] == Decimal("15.00")
-    assert second_page["items"][1]["active_allocated_amount"] == Decimal("0.00")
-    assert second_page["items"][1]["historical_allocated_amount"] == Decimal("0.00")
-    assert second_page["items"][0]["status"] == "REVERSED"
-    assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
-    assert second_page["items"][0]["unapplied_amount"] == Decimal("0.00")
-    assert second_page["items"][0]["allocation_count"] == 0
-    assert second_page["items"][0]["active_allocated_amount"] == Decimal("0.00")
-    assert second_page["items"][0]["active_allocation_count"] == 0
-    assert second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
-    assert second_page["items"][0]["historical_allocation_count"] == 1
-    assert second_page["items"][0]["reversal_id"] == "worklist-reversal-3"
+    # The new older row is visible behind the cursor; equal-date rows then
+    # follow the descending payment-id tie-breaker.
+    inserted_behind = second_page["items"][0]
+    assert inserted_behind["id"] == "worklist-payment-zz-inserted-behind-cursor"
+    assert inserted_behind["status"] == "UNAPPLIED"
+    assert inserted_behind["amount"] == Decimal("7.00")
+    assert inserted_behind["active_allocated_amount"] == Decimal("0.00")
+    assert inserted_behind["historical_allocated_amount"] == Decimal("0.00")
+
+    reversed_item = second_page["items"][1]
+    assert reversed_item["status"] == "REVERSED"
+    assert reversed_item["allocated_amount"] == Decimal("0.00")
+    assert reversed_item["unapplied_amount"] == Decimal("0.00")
+    assert reversed_item["allocation_count"] == 0
+    assert reversed_item["active_allocated_amount"] == Decimal("0.00")
+    assert reversed_item["active_allocation_count"] == 0
+    assert reversed_item["historical_allocated_amount"] == Decimal("40.00")
+    assert reversed_item["historical_allocation_count"] == 1
+    assert reversed_item["reversal_id"] == "worklist-reversal-3"
+
+    # The final same-date row is the unapplied payment with the lower id.
+    final_item = second_page["items"][2]
+    assert final_item["id"] == "worklist-payment-0"
+    assert final_item["status"] == "UNAPPLIED"
+    assert final_item["amount"] == Decimal("15.00")
+    assert final_item["active_allocated_amount"] == Decimal("0.00")
+    assert final_item["historical_allocated_amount"] == Decimal("0.00")
 
     reversed_detail = await service.get(organization.id, payments[2].id)
-    assert reversed_detail["status"] == second_page["items"][0]["status"] == "REVERSED"
-    assert reversed_detail["active_allocated_amount"] == second_page["items"][0]["active_allocated_amount"] == Decimal("0.00")
-    assert reversed_detail["active_allocation_count"] == second_page["items"][0]["active_allocation_count"] == 0
-    assert reversed_detail["historical_allocated_amount"] == second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
-    assert reversed_detail["historical_allocation_count"] == second_page["items"][0]["historical_allocation_count"] == 1
-    worklist_item = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
+    assert reversed_detail["status"] == reversed_item["status"] == "REVERSED"
+    assert reversed_detail["active_allocated_amount"] == reversed_item["active_allocated_amount"] == Decimal("0.00")
+    assert reversed_detail["active_allocation_count"] == reversed_item["active_allocation_count"] == 0
+    assert reversed_detail["historical_allocated_amount"] == reversed_item["historical_allocated_amount"] == Decimal("40.00")
+    assert reversed_detail["historical_allocation_count"] == reversed_item["historical_allocation_count"] == 1
+    worklist_item = SupplierPaymentWorklistItem.model_validate(reversed_item)
     assert worklist_item.historical_allocated_amount == Decimal("40.00")
-    assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
-    assert second_page["items"][0]["reversed_by"] == manager.id
-    worklist_response = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
+    assert reversed_item["reversal_reason"] == "Duplicate instruction"
+    assert reversed_item["reversed_by"] == manager.id
+    worklist_response = SupplierPaymentWorklistItem.model_validate(reversed_item)
     assert worklist_response.reversal_reason == "Duplicate instruction"
     assert second_page["next_cursor"] is None
 
