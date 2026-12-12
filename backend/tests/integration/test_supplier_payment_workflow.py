@@ -540,14 +540,32 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
             created_by=creator.id,
         )
     )
+    # A row inserted behind the issued cursor is eligible for a later page.
+    # Keep its date older than the cursor boundary; it must not disturb the
+    # already-traversed first page, but it may be observed during continuation.
+    db_session.add(
+        SupplierPayment(
+            id="worklist-payment-zz-inserted-behind-cursor",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            payment_reference="WORKLIST-PAY-INSERTED-BEHIND",
+            payment_date=date(2026, 11, 18),
+            currency_code="XAF",
+            amount=Decimal("7.00"),
+            payment_method=SupplierPaymentMethod.CHEQUE.value,
+            idempotency_key="worklist-payment-key-inserted-behind",
+            created_by=creator.id,
+        )
+    )
     await db_session.commit()
 
     second_page = await service.list_payments(
         organization.id,
-        limit=2,
+        limit=3,
         cursor=first_page["next_cursor"],
     )
     assert [item["id"] for item in second_page["items"]] == [
+        "worklist-payment-zz-inserted-behind-cursor",
         "worklist-payment-3",
         "worklist-payment-0",
     ]
