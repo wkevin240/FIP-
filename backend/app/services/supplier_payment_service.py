@@ -656,15 +656,17 @@ class SupplierPaymentService:
             count_raw,
             payment_status,
         ) in page_rows:
+            historical_allocated = Decimal(allocated_raw or 0).quantize(CENT)
+            historical_allocation_count = int(count_raw or 0)
             if reversed_at is not None:
                 allocated = Decimal("0.00")
                 unapplied = Decimal("0.00")
                 allocation_count = 0
                 effective_status = "REVERSED"
             else:
-                allocated = Decimal(allocated_raw or 0).quantize(CENT)
+                allocated = historical_allocated
                 unapplied = (Decimal(payment.amount) - allocated).quantize(CENT)
-                allocation_count = int(count_raw or 0)
+                allocation_count = historical_allocation_count
                 if unapplied < 0:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -694,8 +696,8 @@ class SupplierPaymentService:
                     "allocation_count": allocation_count,
                     "active_allocated_amount": allocated,
                     "active_allocation_count": allocation_count,
-                    "historical_allocated_amount": Decimal(allocated_raw or 0).quantize(CENT),
-                    "historical_allocation_count": int(count_raw or 0),
+                    "historical_allocated_amount": historical_allocated,
+                    "historical_allocation_count": historical_allocation_count,
                     "reversed_at": reversed_at,
                     "reversal_id": reversal_id,
                     "reversal_reason": reversal_reason,
