@@ -564,6 +564,16 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     ).all()
     assert len(audit_after) == len(audit_before)
 
+    # Reproduce a legacy/persisted inconsistency: reversal must not bypass
+    # the invariant that retained allocation history cannot exceed payment amount.
+    allocations[2].amount = Decimal("101.00")
+    await db_session.commit()
+    with pytest.raises(HTTPException) as inconsistent_reversed_payment:
+        await service.list_payments(organization.id, limit=100)
+    assert inconsistent_reversed_payment.value.status_code == 409
+    assert inconsistent_reversed_payment.value.detail == (
+        "Supplier payment allocations exceed its recorded amount"
+    )
 
 
 @pytest.mark.asyncio
