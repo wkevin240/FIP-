@@ -33,15 +33,21 @@ from app.services.supplier_payment_service import SupplierPaymentService
 
 
 def test_latest_reconciliation_event_aggregate_is_tenant_scoped():
-    from sqlalchemy.dialects import postgresql
-
     latest = SupplierPaymentService._latest_reconciliation_events("organization-1")
-    sql = str(latest.select().compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    statement = latest.element
+    grouped_columns = tuple(column.key for column in statement._group_by_clauses)
+    tenant_predicate = statement.whereclause
 
-    assert "GROUP BY" in sql
-    assert "organization_id" in sql
-    assert "bank_transaction_id" in sql
-    assert "organization-1" in sql
+    # Assert the SQLAlchemy expression contract directly: a broad substring
+    # check could pass even if organization_id disappeared from GROUP BY.
+    assert tuple(latest.c.keys()) == (
+        "organization_id",
+        "bank_transaction_id",
+        "event_sequence",
+    )
+    assert grouped_columns == ("organization_id", "bank_transaction_id")
+    assert tenant_predicate.left.key == "organization_id"
+    assert tenant_predicate.right.value == "organization-1"
 
 
 @pytest.mark.asyncio
