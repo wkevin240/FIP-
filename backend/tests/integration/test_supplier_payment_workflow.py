@@ -36,7 +36,7 @@ def test_latest_reconciliation_event_aggregate_is_tenant_scoped():
     from sqlalchemy.dialects import postgresql
 
     latest = SupplierPaymentService._latest_reconciliation_events("organization-1")
-    sql = str(latest.select().compile(dialect=postgresql.dialect()))
+    sql = str(latest.select().compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
 
     assert "GROUP BY" in sql
     assert "organization_id" in sql
