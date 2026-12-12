@@ -134,6 +134,12 @@ class SupplierPaymentService:
         ) = row
         historical_allocated = Decimal(allocated_raw or 0).quantize(CENT)
         historical_allocation_count = int(count_raw or 0)
+        payment_amount = Decimal(payment.amount).quantize(CENT)
+        if historical_allocated > payment_amount:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Supplier payment allocations exceed its recorded amount",
+            )
         if reversed_at is not None:
             allocated = Decimal("0.00")
             allocation_count = 0
