@@ -64,6 +64,23 @@ class SupplierPaymentService:
     def _same_reversal(reversal: SupplierPaymentReversal, payment_id: str, data: SupplierPaymentReverse) -> bool:
         return reversal.payment_id == payment_id and reversal.reason == data.reason
 
+    @staticmethod
+    def _latest_reconciliation_events(organization_id: str):
+        """Return the latest reconciliation event per bank transaction within one tenant."""
+        return (
+            select(
+                SupplierPaymentBankReconciliationEvent.organization_id.label("organization_id"),
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id.label("bank_transaction_id"),
+                func.max(SupplierPaymentBankReconciliationEvent.event_sequence).label("event_sequence"),
+            )
+            .where(SupplierPaymentBankReconciliationEvent.organization_id == organization_id)
+            .group_by(
+                SupplierPaymentBankReconciliationEvent.organization_id,
+                SupplierPaymentBankReconciliationEvent.bank_transaction_id,
+            )
+            .subquery()
+        )
+
     async def _payment_response(self, organization_id: str, payment_id: str) -> dict:
         allocation_summary = (
             select(
@@ -1080,20 +1097,14 @@ class SupplierPaymentService:
                 )
             return await self._payment_response(organization_id, payment_id)
 
-        latest_reconciliation_events = (
-            select(
-                SupplierPaymentBankReconciliationEvent.bank_transaction_id.label("bank_transaction_id"),
-                func.max(SupplierPaymentBankReconciliationEvent.event_sequence).label("event_sequence"),
-            )
-            .where(SupplierPaymentBankReconciliationEvent.organization_id == organization_id)
-            .group_by(SupplierPaymentBankReconciliationEvent.bank_transaction_id)
-            .subquery()
-        )
+        latest_reconciliation_events = self._latest_reconciliation_events(organization_id)
         active_reconciliation = await self.session.scalar(
             select(SupplierPaymentBankReconciliationEvent.id)
             .join(
                 latest_reconciliation_events,
                 and_(
+                    latest_reconciliation_events.c.organization_id
+                    == SupplierPaymentBankReconciliationEvent.organization_id,
                     latest_reconciliation_events.c.bank_transaction_id
                     == SupplierPaymentBankReconciliationEvent.bank_transaction_id,
                     latest_reconciliation_events.c.event_sequence
