@@ -32,6 +32,18 @@ from app.services.supplier_invoice_service import SupplierInvoiceService
 from app.services.supplier_payment_service import SupplierPaymentService
 
 
+def test_latest_reconciliation_event_aggregate_is_tenant_scoped():
+    from sqlalchemy.dialects import postgresql
+
+    latest = SupplierPaymentService._latest_reconciliation_events("organization-1")
+    sql = str(latest.select().compile(dialect=postgresql.dialect()))
+
+    assert "GROUP BY" in sql
+    assert "organization_id" in sql
+    assert "bank_transaction_id" in sql
+    assert "organization-1" in sql
+
+
 @pytest.mark.asyncio
 async def test_record_payment_rechecks_idempotency_after_supplier_lock():
     payment_date = date(2026, 11, 29)
