@@ -28,3 +28,7 @@ The worklist uses descending keyset order on `(payment_date, id)`. Its signed cu
 ## Validation boundary
 
 PostgreSQL integration tests exercise disposable fixtures and database constraints. A passing CI run validates the configured test environment at the exact commit only; it does not verify production records, bank settlement, or accounting treatment. No accounting entry is created or changed by this read model.
+
+## Verified CI evidence
+
+The follow-up that makes the latest-reconciliation aggregate and join explicitly tenant-keyed was validated by GitHub Actions FIP CI run #2553 on commit `28e617106c2d5242ebdb7f9a4aed426e89e4c4de`. The run completed successfully on 2026-12-12. This evidence applies to that exact commit and the configured CI environment; it is not a production-database or production-concurrency certification. Any later commit requires its own validation.
