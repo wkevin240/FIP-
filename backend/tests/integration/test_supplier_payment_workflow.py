@@ -382,6 +382,19 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
             idempotency_key="worklist-payment-key-3",
             created_by=creator.id,
         ),
+        # Same-date row exercises the payment-id tie-breaker in keyset order.
+        SupplierPayment(
+            id="worklist-payment-0",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            payment_reference="WORKLIST-PAY-000",
+            payment_date=date(2026, 11, 18),
+            currency_code="XAF",
+            amount=Decimal("15.00"),
+            payment_method=SupplierPaymentMethod.CASH.value,
+            idempotency_key="worklist-payment-key-0",
+            created_by=creator.id,
+        ),
         SupplierPayment(
             id="worklist-other-tenant-payment",
             organization_id=other_organization.id,
@@ -516,7 +529,16 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
         limit=2,
         cursor=first_page["next_cursor"],
     )
-    assert [item["id"] for item in second_page["items"]] == ["worklist-payment-3"]
+    assert [item["id"] for item in second_page["items"]] == [
+        "worklist-payment-3",
+        "worklist-payment-0",
+    ]
+    # Equal payment dates are ordered by descending payment id, so the
+    # continuation remains deterministic at a tied date boundary.
+    assert second_page["items"][1]["status"] == "UNAPPLIED"
+    assert second_page["items"][1]["amount"] == Decimal("15.00")
+    assert second_page["items"][1]["active_allocated_amount"] == Decimal("0.00")
+    assert second_page["items"][1]["historical_allocated_amount"] == Decimal("0.00")
     assert second_page["items"][0]["status"] == "REVERSED"
     assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
     assert second_page["items"][0]["unapplied_amount"] == Decimal("0.00")
