@@ -456,6 +456,11 @@ class SupplierPaymentService:
                 altchars=b"-_",
                 validate=True,
             )
+            if (
+                base64.urlsafe_b64encode(payload_raw).decode("ascii").rstrip("=") != payload_part
+                or base64.urlsafe_b64encode(supplied_signature).decode("ascii").rstrip("=") != signature_part
+            ):
+                raise ValueError("Non-canonical cursor encoding")
             expected_signature = SupplierPaymentService._worklist_cursor_signature(payload_raw)
             if (
                 len(supplied_signature) != hashlib.sha256().digest_size
@@ -463,15 +468,29 @@ class SupplierPaymentService:
             ):
                 raise ValueError("Cursor signature mismatch")
 
-            payload = json.loads(payload_raw.decode("utf-8"))
+            def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("Duplicate cursor key")
+                    result[key] = value
+                return result
+
+            payload = json.loads(payload_raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
+            expected_keys = {"version", "organization_id", "filters", "payment_date", "payment_id"}
             if (
                 not isinstance(payload, dict)
-                or payload.get("version") != 2
+                or set(payload) != expected_keys
+                or type(payload.get("version")) is not int
+                or payload["version"] != 2
                 or payload.get("organization_id") != organization_id
                 or payload.get("filters") != filters
+                or not isinstance(payload.get("payment_date"), str)
             ):
                 raise ValueError("Cursor scope mismatch")
             payment_date = date.fromisoformat(payload["payment_date"])
+            if payment_date.isoformat() != payload["payment_date"]:
+                raise ValueError("Non-canonical cursor date")
             payment_id = payload["payment_id"]
             if not isinstance(payment_id, str) or not payment_id or len(payment_id) > 128:
                 raise ValueError("Invalid cursor payment id")
