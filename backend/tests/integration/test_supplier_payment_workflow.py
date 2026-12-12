@@ -211,6 +211,10 @@ async def test_supplier_payment_allocation_reversal_and_net_ap_exposure(db_sessi
     assert reversed_payment["status"] == "REVERSED"
     assert reversed_payment["allocated_amount"] == Decimal("0.00")
     assert reversed_payment["allocation_count"] == 0
+    assert reversed_payment["active_allocated_amount"] == Decimal("0.00")
+    assert reversed_payment["active_allocation_count"] == 0
+    assert reversed_payment["historical_allocated_amount"] == Decimal("100.00")
+    assert reversed_payment["historical_allocation_count"] == 2
     assert reversed_payment["reversal_id"] is not None
     assert reversed_payment["reversal_reason"] == "Duplicate bank instruction"
     assert reversed_payment["reversed_by"] == manager.id
@@ -467,9 +471,17 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert first_page["items"][0]["status"] == "FULLY_ALLOCATED"
     assert first_page["items"][0]["allocated_amount"] == Decimal("100.00")
     assert first_page["items"][0]["unapplied_amount"] == Decimal("0.00")
+    assert first_page["items"][0]["active_allocated_amount"] == Decimal("100.00")
+    assert first_page["items"][0]["active_allocation_count"] == 1
+    assert first_page["items"][0]["historical_allocated_amount"] == Decimal("100.00")
+    assert first_page["items"][0]["historical_allocation_count"] == 1
     assert first_page["items"][1]["status"] == "PARTIALLY_ALLOCATED"
     assert first_page["items"][1]["allocated_amount"] == Decimal("20.00")
     assert first_page["items"][1]["unapplied_amount"] == Decimal("40.00")
+    assert first_page["items"][1]["active_allocated_amount"] == Decimal("20.00")
+    assert first_page["items"][1]["active_allocation_count"] == 1
+    assert first_page["items"][1]["historical_allocated_amount"] == Decimal("20.00")
+    assert first_page["items"][1]["historical_allocation_count"] == 1
     assert first_page["items"][0]["supplier_name"] == supplier.legal_name
     assert first_page["items"][0]["supplier_code"] == supplier.code
     assert first_page["items"][0]["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
@@ -485,6 +497,10 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert second_page["items"][0]["allocated_amount"] == Decimal("0.00")
     assert second_page["items"][0]["unapplied_amount"] == Decimal("0.00")
     assert second_page["items"][0]["allocation_count"] == 0
+    assert second_page["items"][0]["active_allocated_amount"] == Decimal("0.00")
+    assert second_page["items"][0]["active_allocation_count"] == 0
+    assert second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
+    assert second_page["items"][0]["historical_allocation_count"] == 1
     assert second_page["items"][0]["reversal_id"] == "worklist-reversal-3"
     assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
     assert second_page["items"][0]["reversed_by"] == manager.id
