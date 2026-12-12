@@ -556,7 +556,20 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     ).all()
     assert len(audit_after) == len(audit_before)
 
-\n\n@pytest.mark.asyncio\n@pytest.mark.parametrize("limit", [True, False, 1.0, "1", 0, 101])\nasync def test_supplier_payment_worklist_rejects_invalid_limit_before_database_access(limit):\n    session = SimpleNamespace(execute=AsyncMock())\n    service = SupplierPaymentService(session)\n\n    with pytest.raises(HTTPException) as invalid_limit:\n        await service.list_payments("organization-1", limit=limit)\n\n    assert invalid_limit.value.status_code == 422\n    session.execute.assert_not_awaited()\n
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [True, False, 1.0, "1", 0, 101])
+async def test_supplier_payment_worklist_rejects_invalid_limit_before_database_access(limit):
+    session = SimpleNamespace(execute=AsyncMock())
+    service = SupplierPaymentService(session)
+
+    with pytest.raises(HTTPException) as invalid_limit:
+        await service.list_payments("organization-1", limit=limit)
+
+    assert invalid_limit.value.status_code == 422
+    session.execute.assert_not_awaited()
+
 
 def test_supplier_payment_worklist_cursor_is_signed_and_rejects_tampering():
     filters = SupplierPaymentService._worklist_cursor_filters(
