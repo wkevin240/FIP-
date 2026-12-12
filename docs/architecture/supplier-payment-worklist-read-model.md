@@ -31,4 +31,7 @@ PostgreSQL integration tests exercise disposable fixtures and database constrain
 
 ## Verified CI evidence
 
-The follow-up that makes the latest-reconciliation aggregate and join explicitly tenant-keyed was validated by GitHub Actions FIP CI run #2553 on commit `28e617106c2d5242ebdb7f9a4aed426e89e4c4de`. The run completed successfully on 2026-12-12. This evidence applies to that exact commit and the configured CI environment; it is not a production-database or production-concurrency certification. Any later commit requires its own validation.
+- GitHub Actions FIP CI run #2555 (run ID `49036257735`) completed successfully for exact commit `47468722f6f941d869effbd510f36dd487637ce6`.
+- Its single `test` job completed all 55 substantive validation steps, including unit tests, PostgreSQL migrations and invariants, supplier invoice/payment contracts, migration downgrade/re-upgrade, migration drift, runtime-role separation, strict preflight, and inherited TRUNCATE-grant checks.
+- Workflow: https://github.com/wkevin240/FIP-/actions/runs/49036257735
+- This evidence applies only to that exact commit and configured CI environment. It is not a production-database, production-load, or production-concurrency certification. Any later commit requires its own validation.
