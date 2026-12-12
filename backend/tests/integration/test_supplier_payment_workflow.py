@@ -464,6 +464,12 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert legacy_detail["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
     first_page = await service.list_payments(organization.id, limit=2)
 
+    # Detail and worklist must expose the same active and historical allocation facts.
+    assert legacy_detail["active_allocated_amount"] == first_page["items"][0]["active_allocated_amount"]
+    assert legacy_detail["active_allocation_count"] == first_page["items"][0]["active_allocation_count"]
+    assert legacy_detail["historical_allocated_amount"] == first_page["items"][0]["historical_allocated_amount"]
+    assert legacy_detail["historical_allocation_count"] == first_page["items"][0]["historical_allocation_count"]
+
     assert [item["id"] for item in first_page["items"]] == [
         "worklist-payment-1",
         "worklist-payment-2",
@@ -487,6 +493,24 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert first_page["items"][0]["supplier_identity_source"] == "CURRENT_SUPPLIER_MASTER"
     assert first_page["next_cursor"] is not None
 
+    # A payment inserted ahead of the cursor after page one must not shift
+    # the continuation or appear again in the already-traversed range.
+    db_session.add(
+        SupplierPayment(
+            id="worklist-payment-inserted-after-page-one",
+            organization_id=organization.id,
+            supplier_id=supplier.id,
+            payment_reference="WORKLIST-PAY-INSERTED",
+            payment_date=date(2026, 11, 21),
+            currency_code="XAF",
+            amount=Decimal("5.00"),
+            payment_method=SupplierPaymentMethod.CHEQUE.value,
+            idempotency_key="worklist-payment-key-inserted",
+            created_by=creator.id,
+        )
+    )
+    await db_session.commit()
+
     second_page = await service.list_payments(
         organization.id,
         limit=2,
@@ -502,6 +526,15 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     assert second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
     assert second_page["items"][0]["historical_allocation_count"] == 1
     assert second_page["items"][0]["reversal_id"] == "worklist-reversal-3"
+
+    reversed_detail = await service.get(organization.id, payments[2].id)
+    assert reversed_detail["status"] == second_page["items"][0]["status"] == "REVERSED"
+    assert reversed_detail["active_allocated_amount"] == second_page["items"][0]["active_allocated_amount"] == Decimal("0.00")
+    assert reversed_detail["active_allocation_count"] == second_page["items"][0]["active_allocation_count"] == 0
+    assert reversed_detail["historical_allocated_amount"] == second_page["items"][0]["historical_allocated_amount"] == Decimal("40.00")
+    assert reversed_detail["historical_allocation_count"] == second_page["items"][0]["historical_allocation_count"] == 1
+    worklist_item = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
+    assert worklist_item.historical_allocated_amount == Decimal("40.00")
     assert second_page["items"][0]["reversal_reason"] == "Duplicate instruction"
     assert second_page["items"][0]["reversed_by"] == manager.id
     worklist_response = SupplierPaymentWorklistItem.model_validate(second_page["items"][0])
@@ -562,6 +595,61 @@ async def test_supplier_payment_worklist_is_tenant_scoped_keyset_paginated_and_r
     ).all()
     assert len(audit_after) == len(audit_before)
 
+    # Reproduce a legacy/persisted inconsistency: reversal must not bypass
+    # the invariant that retained allocation history cannot exceed payment amount.
+    allocations[2].amount = Decimal("101.00")
+    await db_session.commit()
+    with pytest.raises(HTTPException) as inconsistent_reversed_payment:
+        await service.list_payments(organization.id, limit=100)
+    assert inconsistent_reversed_payment.value.status_code == 409
+    assert inconsistent_reversed_payment.value.detail == (
+        "Supplier payment allocations exceed its recorded amount"
+    )
+
+    # The payment detail read model must enforce the same historical invariant.
+    with pytest.raises(HTTPException) as inconsistent_reversed_detail:
+        await service.get(organization.id, payments[2].id)
+    assert inconsistent_reversed_detail.value.status_code == 409
+    assert inconsistent_reversed_detail.value.detail == (
+        "Supplier payment allocations exceed its recorded amount"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [True, False, 1.0, "1", 0, 101])
+async def test_supplier_payment_worklist_rejects_invalid_limit_before_database_access(limit):
+    session = SimpleNamespace(execute=AsyncMock())
+    service = SupplierPaymentService(session)
+
+    with pytest.raises(HTTPException) as invalid_limit:
+        await service.list_payments("organization-1", limit=limit)
+
+    assert invalid_limit.value.status_code == 422
+    session.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"version":2,"version":2,"organization_id":"cursor-org","filters":{},"payment_date":"2026-11-29","payment_id":"payment-123"}',
+        b'{"version":2,"organization_id":"cursor-org","filters":{},"payment_date":"20261129","payment_id":"payment-123"}',
+        b'{"version":true,"organization_id":"cursor-org","filters":{},"payment_date":"2026-11-29","payment_id":"payment-123"}',
+    ],
+)
+def test_supplier_payment_worklist_cursor_rejects_ambiguous_signed_payload(payload):
+    signature = SupplierPaymentService._worklist_cursor_signature(payload)
+    payload_part = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    signature_part = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+    cursor = f"{payload_part}.{signature_part}"
+    filters = SupplierPaymentService._worklist_cursor_filters(
+        supplier_id=None, status_filter=None, payment_method=None,
+        start_date=None, end_date=None,
+    )
+
+    with pytest.raises(HTTPException) as invalid_cursor:
+        SupplierPaymentService._decode_worklist_cursor(cursor, "cursor-org", filters)
+
+    assert invalid_cursor.value.status_code == 422
 
 
 def test_supplier_payment_worklist_cursor_is_signed_and_rejects_tampering():
