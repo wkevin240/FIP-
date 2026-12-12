@@ -1,4 +1,5 @@
 import base64
+import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -577,6 +578,30 @@ async def test_supplier_payment_worklist_rejects_invalid_limit_before_database_a
 
     assert invalid_limit.value.status_code == 422
     session.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"version":2,"version":2,"organization_id":"cursor-org","filters":{},"payment_date":"2026-11-29","payment_id":"payment-123"}',
+        b'{"version":2,"organization_id":"cursor-org","filters":{},"payment_date":"20261129","payment_id":"payment-123"}',
+        b'{"version":true,"organization_id":"cursor-org","filters":{},"payment_date":"2026-11-29","payment_id":"payment-123"}',
+    ],
+)
+def test_supplier_payment_worklist_cursor_rejects_ambiguous_signed_payload(payload):
+    signature = SupplierPaymentService._worklist_cursor_signature(payload)
+    payload_part = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    signature_part = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+    cursor = f"{payload_part}.{signature_part}"
+    filters = SupplierPaymentService._worklist_cursor_filters(
+        supplier_id=None, status_filter=None, payment_method=None,
+        start_date=None, end_date=None,
+    )
+
+    with pytest.raises(HTTPException) as invalid_cursor:
+        SupplierPaymentService._decode_worklist_cursor(cursor, "cursor-org", filters)
+
+    assert invalid_cursor.value.status_code == 422
 
 
 def test_supplier_payment_worklist_cursor_is_signed_and_rejects_tampering():
