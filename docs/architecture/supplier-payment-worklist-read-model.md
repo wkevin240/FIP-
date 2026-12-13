@@ -37,3 +37,11 @@ PostgreSQL integration tests exercise disposable fixtures and database constrain
 - Earlier implementation commits `47468722f6f941d869effbd510f36dd487637ce6` and `b2de52fc3b5bd7cb289984862de8b3f4bee010d4` were independently validated by runs #2555 and #2556.
 - Workflow links: https://github.com/wkevin240/FIP-/actions/runs/49062840358, https://github.com/wkevin240/FIP-/actions/runs/49041498813, and https://github.com/wkevin240/FIP-/actions/runs/49036257735.
 - Each result applies only to its exact commit and configured CI environment. It is not a production-database, production-load, or production-concurrency certification. Any later commit requires its own validation.
+
+
+## Exact-head validation — cursor hardening
+
+- GitHub Actions FIP CI run #2563 (run ID `49067989180`) completed with **SUCCESS** for exact branch head `55fc41053d37b1b9d391a4e54804137d4c76171a`.
+- The single `test` job completed all 55 configured validation steps. In particular, step 42 (`Verify supplier invoice and payment PostgreSQL contracts`) succeeded, as did unit tests, migration apply/downgrade/re-upgrade, migration drift, PostgreSQL runtime-role separation, strict preflight, and inherited TRUNCATE-grant checks.
+- The exact-head lookup for the `pull_request` event returned no workflow run; the successful run was triggered by `push`.
+- This validates the configured CI environment at this exact SHA only. It is not a production database, production-load, or independent production-concurrency certification. No local pytest run is claimed.
