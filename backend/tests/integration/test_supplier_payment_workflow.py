@@ -716,8 +716,9 @@ async def test_supplier_payment_worklist_rejects_invalid_limit_before_database_a
     session.execute.assert_not_awaited()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cursor", [1, "", "x" * 1025])
-def test_supplier_payment_worklist_rejects_invalid_cursor_before_database_access(cursor):
+async def test_supplier_payment_worklist_rejects_invalid_cursor_before_database_access(cursor):
     session = SimpleNamespace(execute=AsyncMock())
     service = SupplierPaymentService(session)
 
