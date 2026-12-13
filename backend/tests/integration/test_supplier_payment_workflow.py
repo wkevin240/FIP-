@@ -798,3 +798,82 @@ def test_supplier_payment_worklist_cursor_is_signed_and_rejects_tampering():
             legacy_unsigned_cursor, "cursor-org", filters
         )
     assert legacy_cursor.value.status_code == 422
+
+
+@pytest.mark.parametrize("cursor_suffix", ["=", ".extra"])
+def test_supplier_payment_worklist_cursor_rejects_noncanonical_framing(cursor_suffix):
+    filters = SupplierPaymentService._worklist_cursor_filters(
+        supplier_id=None,
+        status_filter=None,
+        payment_method=None,
+        start_date=None,
+        end_date=None,
+    )
+    cursor = SupplierPaymentService._encode_worklist_cursor(
+        "cursor-org", filters, date(2026, 11, 29), "payment-123"
+    )
+
+    with pytest.raises(HTTPException) as invalid_cursor:
+        SupplierPaymentService._decode_worklist_cursor(
+            cursor + cursor_suffix, "cursor-org", filters
+        )
+
+    assert invalid_cursor.value.status_code == 422
+
+
+def test_supplier_payment_worklist_cursor_is_bound_to_tenant_and_filters():
+    filters = SupplierPaymentService._worklist_cursor_filters(
+        supplier_id=None,
+        status_filter=None,
+        payment_method=None,
+        start_date=None,
+        end_date=None,
+    )
+    cursor = SupplierPaymentService._encode_worklist_cursor(
+        "cursor-org", filters, date(2026, 11, 29), "payment-123"
+    )
+    other_filters = SupplierPaymentService._worklist_cursor_filters(
+        supplier_id="supplier-2",
+        status_filter=None,
+        payment_method=None,
+        start_date=None,
+        end_date=None,
+    )
+
+    for organization_id, requested_filters in (
+        ("another-org", filters),
+        ("cursor-org", other_filters),
+    ):
+        with pytest.raises(HTTPException) as invalid_cursor:
+            SupplierPaymentService._decode_worklist_cursor(
+                cursor, organization_id, requested_filters
+            )
+        assert invalid_cursor.value.status_code == 422
+
+
+def test_supplier_payment_worklist_cursor_rejects_duplicate_nested_json_keys():
+    payload = (
+        b'{"version":2,"organization_id":"cursor-org",'
+        b'"filters":{"supplier_id":null,"supplier_id":null,"status":null,'
+        b'"payment_method":null,"start_date":null,"end_date":null},'
+        b'"payment_date":"2026-11-29","payment_id":"payment-123"}'
+    )
+    payload_part = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    signature_part = base64.urlsafe_b64encode(
+        SupplierPaymentService._worklist_cursor_signature(payload)
+    ).decode("ascii").rstrip("=")
+    cursor = f"{payload_part}.{signature_part}"
+    filters = SupplierPaymentService._worklist_cursor_filters(
+        supplier_id=None,
+        status_filter=None,
+        payment_method=None,
+        start_date=None,
+        end_date=None,
+    )
+
+    with pytest.raises(HTTPException) as invalid_cursor:
+        SupplierPaymentService._decode_worklist_cursor(
+            cursor, "cursor-org", filters
+        )
+
+    assert invalid_cursor.value.status_code == 422
