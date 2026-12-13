@@ -45,3 +45,13 @@ PostgreSQL integration tests exercise disposable fixtures and database constrain
 - The single `test` job completed all 55 configured validation steps. In particular, step 42 (`Verify supplier invoice and payment PostgreSQL contracts`) succeeded, as did unit tests, migration apply/downgrade/re-upgrade, migration drift, PostgreSQL runtime-role separation, strict preflight, and inherited TRUNCATE-grant checks.
 - The exact-head lookup for the `pull_request` event returned no workflow run; the successful run was triggered by `push`.
 - This validates the configured CI environment at this exact SHA only. It is not a production database, production-load, or independent production-concurrency certification. No local pytest run is claimed.
+
+## Payment reversal and reconciliation concurrency boundary
+
+The payment reversal service acquires a row-level `FOR UPDATE` lock on the tenant-scoped supplier payment before it reads the latest reconciliation event and decides whether reversal is allowed. The latest-event lookup is scoped and grouped by `(organization_id, bank_transaction_id)`, and its join carries both keys.
+
+The separate PostgreSQL integration coverage on PR #266 exercises allocation-versus-reversal contention with two independent SQLAlchemy sessions and both queue orders. It also attempts a direct insert into `supplier_payment_reversals` while a reconciliation is active and expects the database guard to reject it. The exact PR #266 head recorded in that PR is `72809c41ff49cf9ffafcf1b747239d228a19edea`; CI run #2488 completed successfully for that exact head.
+
+These checks establish the tested allocation/reversal serialization and the tested rejection of a reversal while an active reconciliation already exists. They do **not**, by themselves, prove serialization of a simultaneous reconciliation-confirmation write against payment reversal. The reconciliation-event writer and its lock order must be inspected, and a two-session race test must be added at that boundary before claiming that guarantee. No new lock or database trigger is inferred from the read-side code.
+
+This distinction is intentional: the worklist and payment read models report persisted state; they are not the authority for concurrent state transitions.
