@@ -55,3 +55,10 @@ The separate PostgreSQL integration coverage on PR #266 exercises allocation-ver
 These checks establish the tested allocation/reversal serialization and the tested rejection of a reversal while an active reconciliation already exists. They do **not**, by themselves, prove serialization of a simultaneous reconciliation-confirmation write against payment reversal. The reconciliation-event writer and its lock order must be inspected, and a two-session race test must be added at that boundary before claiming that guarantee. No new lock or database trigger is inferred from the read-side code.
 
 This distinction is intentional: the worklist and payment read models report persisted state; they are not the authority for concurrent state transitions.
+
+
+## Reconciliation confirmation versus payment reversal — lock-order audit
+
+The reconciliation lifecycle writer currently acquires the bank-transaction row lock first and the supplier-payment row lock second in both proposal and decision paths. Payment reversal acquires the supplier-payment row lock before reading the latest reconciliation event. The shared supplier-payment row is therefore the serialization point for confirmation versus reversal: if confirmation obtains it first, reversal waits and then observes the committed CONFIRMED event; if reversal obtains it first while the latest event is PROPOSED, the active-reconciliation check rejects reversal and releases the payment lock, after which confirmation can continue. The database reversal guard remains an independent persistence boundary for direct SQL writes.
+
+This is a code-level lock-order analysis, not a concurrency proof. The existing PostgreSQL concurrency test on PR #266 covers allocation versus reversal, while the reconciliation lifecycle test on PR #150 exercises confirmation and reversal sequentially. A dedicated two-session confirmation-versus-payment-reversal race test is still required before claiming that interleaving has been empirically verified. No additional lock or migration is justified by the current inspection alone.
