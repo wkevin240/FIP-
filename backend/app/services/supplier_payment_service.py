@@ -459,6 +459,8 @@ class SupplierPaymentService:
         filters: dict,
     ) -> tuple[date, str]:
         try:
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 1024:
+                raise ValueError("Invalid cursor length or type")
             payload_part, signature_part = cursor.split(".")
             alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
             if (
