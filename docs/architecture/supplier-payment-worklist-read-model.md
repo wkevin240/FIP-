@@ -31,7 +31,9 @@ PostgreSQL integration tests exercise disposable fixtures and database constrain
 
 ## Verified CI evidence
 
-- GitHub Actions FIP CI run #2555 (run ID `49036257735`) completed successfully for exact commit `47468722f6f941d869effbd510f36dd487637ce6`.
-- Its single `test` job completed all 55 substantive validation steps, including unit tests, PostgreSQL migrations and invariants, supplier invoice/payment contracts, migration downgrade/re-upgrade, migration drift, runtime-role separation, strict preflight, and inherited TRUNCATE-grant checks.
-- Workflow: https://github.com/wkevin240/FIP-/actions/runs/49036257735
-- This evidence applies only to that exact commit and configured CI environment. It is not a production-database, production-load, or production-concurrency certification. Any later commit requires its own validation.
+- GitHub Actions FIP CI run #2556 (run ID `49041498813`) completed successfully for exact commit `b2de52fc3b5bd7cb289984862de8b3f4bee010d4`.
+- Run #2556 was triggered by a push and is the exact-head validation for the documentation follow-up commit that records the earlier implementation evidence.
+- The earlier implementation commit `47468722f6f941d869effbd510f36dd487637ce6` was independently validated by run #2555 (run ID `49036257735`).
+- Run #2555's single `test` job completed all 55 substantive validation steps, including unit tests, PostgreSQL migrations and invariants, supplier invoice/payment contracts, migration downgrade/re-upgrade, migration drift, runtime-role separation, strict preflight, and inherited TRUNCATE-grant checks.
+- Workflow links: https://github.com/wkevin240/FIP-/actions/runs/49041498813 and https://github.com/wkevin240/FIP-/actions/runs/49036257735
+- Each result applies only to its exact commit and configured CI environment. It is not a production-database, production-load, or production-concurrency certification. Any later commit requires its own validation.
